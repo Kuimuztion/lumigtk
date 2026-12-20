@@ -1,0 +1,99 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+plugins {
+  id("com.android.application")
+  id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+  namespace = "dev.lumigtk.app"
+  compileSdk {
+    version = release(37)
+  }
+  buildToolsVersion = "36.0.0"
+
+  defaultConfig {
+    applicationId = "dev.lumigtk.app"
+    minSdk = 26
+    targetSdk = 36
+    versionCode = 2
+    versionName = "1.1.0"
+
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      isUniversalApk = true
+    }
+  }
+
+  buildTypes {
+    release {
+      isMinifyEnabled = false
+      signingConfig = signingConfigs.getByName("debug")
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+      )
+    }
+    debug {
+      isMinifyEnabled = false
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+  }
+
+  buildFeatures {
+    compose = true
+  }
+
+  packaging {
+    jniLibs {
+      // youtubedl-android 需要将 Python 与 FFmpeg 可执行库解压至 nativeLibraryDir
+      useLegacyPackaging = true
+    }
+    resources {
+      excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+  }
+}
+
+dependencies {
+  val composeBom = platform("androidx.compose:compose-bom:2026.06.01")
+  implementation(composeBom)
+
+  implementation("androidx.core:core-ktx:1.19.1")
+  implementation("androidx.activity:activity-compose:1.13.1")
+  implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+  implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+  implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+
+  implementation("androidx.compose.ui:ui")
+  implementation("androidx.compose.ui:ui-graphics")
+  implementation("androidx.compose.ui:ui-tooling-preview")
+  implementation("androidx.compose.material3:material3")
+  implementation("androidx.compose.material:material-icons-extended")
+
+  // Media3 ExoPlayer 与后台 MediaSession 播放服务
+  val media3Version = "1.11.1"
+  implementation("androidx.media3:media3-exoplayer:$media3Version")
+  implementation("androidx.media3:media3-session:$media3Version")
+  implementation("androidx.media3:media3-common:$media3Version")
+
+  // 端侧 yt-dlp 与 FFmpeg（支持 B 站 / 抖音 / 快手下载并转码为无损 FLAC）
+  val ytdlVersion = "0.18.1"
+  implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVersion")
+  implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVersion")
+
+  // 异步壁纸解码与缓存
+  implementation("io.coil-kt:coil-compose:2.7.0")
+
+  testImplementation("junit:junit:4.13.2")
+  debugImplementation("androidx.compose.ui:ui-tooling")
+}

@@ -1,73 +1,72 @@
-# LUMIGTK (Linux)
+# LUMIGTK (Android)
 
 LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
-基于 GTK4 与 GStreamer 的 Linux 本地音乐播放器，支持从剪贴板导入 B 站、抖音、快手的视频链接，下载后使用 `ffmpeg` 转换为无损 FLAC 音频。
+面向 Android 8.0+（API 26+）的原生本地音乐播放器，采用 Kotlin + Jetpack Compose + Material Design 3 Expressive + Media3（ExoPlayer / MediaSession）与端侧 `yt-dlp` / `FFmpeg` 构建。支持直接粘贴或分享 B 站、抖音、快手视频链接，在本地离线转码提取无损 FLAC 音频。
 
-> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
 
 ## 分支说明
 
-- `main`：Linux 端（GTK4 + GStreamer，当前分支）
+- `main`：Linux 端（GTK4 + GStreamer）
 - `windows`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
-- `android`：Android 端（Kotlin + Jetpack Compose + Media3）
+- `android`：Android 端（Kotlin + Jetpack Compose + Media3，当前分支）
 
 ## 功能特性
 
-- **剪贴板一键导入**：自动从剪贴板文本中识别 B 站、抖音、快手链接，后台调用 `yt-dlp` 与 `ffmpeg` 提取无损 FLAC 音频，并在底部实时显示进度。
-- **本地播放控制**：支持顺序播放、列表循环、单曲循环与随机播放；支持上一首、下一首、进度条拖动（拖动时自动静音，松开后从目标位置续播）。
-- **曲库管理**：单击曲目播放，右键菜单支持重命名曲目。
-- **个性化外观**：支持浅色 / 深色主题切换、自定义背景壁纸（自动提取壁纸主色调配色）、面板不透明度调节，以及导入后自动播放开关。
+- **Material Design 3 Expressive 与 OKLCH Monet 取色**：
+  - 支持浅色 / 深色主题切换、5 套内置精选主题色与第 6 个自定义 HSV / HEX 取色盘色球。
+  - 支持选择本地图片作为边缘到边缘壁纸，并自动从壁纸提取主色调。
+  - 面板不透明度支持平滑实时拖动调节。
+- **无损音频播放与后台媒体控制**：
+  - 基于 Media3 ExoPlayer，支持通知栏、锁屏与耳机线控切歌，搭配动态波浪进度条（拖动时自动静音寻址）。
+  - 支持顺序播放（单曲库时自动连续续播）、列表循环、单曲循环，以及**纯随机遍历**（每轮重新随机洗牌且跨轮不连续重复）。
+  - 支持播放倍速（`0.75x` – `2.0x`）、睡眠定时关闭（15 / 30 / 60 分钟）与保持屏幕常亮。
+- **视频链接与本地音频导入**：
+  - 复制 B 站、抖音、快手链接后点击右上角“导入”，或在对应 App 中直接通过系统“分享”发送到 LumiGTK，端侧自动提取无损 `.flac`。
+  - 支持导入本地音频文件、导入 Netscape 格式 `cookies.txt` 以及在线更新端侧 `yt-dlp` 引擎。
+- **曲库管理与数据保留**：
+  - 长按曲目右侧 `⋮` 按钮即可拖拽调整曲目播放顺序，单击 `⋮` 可重命名、分享或删除曲目。
+  - 同签名覆盖安装更新时完整保留全部配置项、壁纸、Cookie 与本地音乐库。
 
-## 依赖安装
+## 开发与编译环境
 
-### Fedora / RHEL（推荐）
+- Android Studio（或独立 Android SDK + JDK 17+，本项目 Gradle Wrapper 为 `9.9.4`，AGP `9.5.3`）
+- Android SDK：Compile SDK 37，Build Tools `36.0.0`，Min SDK 26，Target SDK 36
 
-```bash
-sudo dnf install gcc make pkgconf-pkg-config gtk4-devel gstreamer1-devel \
-	gstreamer1-plugins-base gstreamer1-plugins-good yt-dlp curl
-sudo dnf install ffmpeg        # 需要先启用 RPM Fusion (free)
+## 从源码构建
+
+在根目录配置 `local.properties` 指向本机 Android SDK（或设置环境变量 `ANDROID_HOME`）：
+
+```properties
+sdk.dir=/path/to/Android/Sdk
 ```
 
-### Arch Linux / Manjaro
+随后运行 Gradle 任务：
 
 ```bash
-sudo pacman -S --needed base-devel gtk4 gstreamer \
-	gst-plugins-base gst-plugins-good yt-dlp curl ffmpeg
+# 运行单元测试
+./gradlew testDebugUnitTest
+
+# 编译 Debug APK
+./gradlew assembleDebug
+
+# 编译按 ABI 拆分的签名 APK（arm64-v8a / armeabi-v7a / x86_64 / universal）
+./gradlew assembleRelease
 ```
 
-### Debian / Ubuntu
+Windows PowerShell 下将 `./gradlew` 替换为 `.\gradlew.bat` 即可。
 
-```bash
-sudo apt update
-sudo apt install -y build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev \
-	libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good yt-dlp curl ffmpeg
-```
+## 数据目录约定
 
-## 编译与安装
-
-```bash
-make
-sudo make install          # 安装二进制、桌面文件与图标，不触碰用户数据
-lumigtk
-sudo make uninstall        # 卸载
-```
-
-## 目录约定
-
-- 视频临时文件：`/tmp/lumigtk/video/`
-- 音频目录（`.flac`）：`~/.config/lumigtk/audio/`（重新编译或重新安装不会覆盖或删除）
-- 设置文件：`~/.config/lumigtk/settings.ini`
-- Cookie（可选）：`~/.config/lumigtk/cookies.txt`（Netscape 格式）
+- 音频曲库（`.flac` 等）：`Android/data/dev.lumigtk.app/files/audio/`
+- 偏好设置与曲目顺序：应用私有 `SharedPreferences`（`lumigtk_settings`）
+- 背景壁纸与可选 `cookies.txt`：应用私有内部存储目录
+- 临时下载缓存：应用缓存目录（可在设置中一键清理，不影响曲库与配置）
 
 ## 使用说明
 
-1. 在任意程序中复制包含视频链接的文本（连同标题一起复制即可）。
-2. 点击窗口右上角“导入”，程序自动从剪贴板提取链接并转换为无损 FLAC 音频。
-3. 在曲目列表中单击即可播放，右键可重命名曲目（正在播放的曲目重命名时会先停止播放）。
-4. 在底部控制栏切换播放模式、切歌或拖动进度条。
-5. 点击右下角“设置”可调整主题、壁纸、面板不透明度及导入后自动播放选项。
-
-## 图标说明
-
-`data/dev.lumigtk.app.svg` 基于 `gnome-music.svg` 制作，原始图标的授权以其上游来源为准。
+1. 点击右上角“导入”粘贴 B 站 / 抖音 / 快手链接，或在对应 App 中分享到 LumiGTK。
+2. 在曲目列表中单击播放；单击右侧 `⋮` 打开重命名 / 分享 / 删除菜单；长按右侧 `⋮` 上下拖动调整曲目顺序。
+3. 在底部控制栏切换播放模式、切歌或拖动波浪进度条。
+4. 点击左上角 **LumiGTK** 标题栏区域即可打开设置页，调整主题、自定义取色盘、壁纸、不透明度、倍速、睡眠定时、本地音频导入与 `cookies.txt`。

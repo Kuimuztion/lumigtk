@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=LUMIGTK
-Comment=Local music player with video link import
-Exec=lumigtk
-Icon=dev.lumigtk.app
-StartupWMClass=dev.lumigtk.app
-Terminal=false
-Categories=AudioVideo;Audio;Player;

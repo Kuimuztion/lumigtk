@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<paths>
+  <external-files-path name="audio" path="audio/" />
+  <files-path name="internal_audio" path="audio/" />
+</paths>
