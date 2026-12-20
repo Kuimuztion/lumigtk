@@ -1,28 +1,43 @@
-# LUMIGTK
+# LUMIGTK (Linux)
 
 LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
-基于 GTK4 与 GStreamer 的本地音乐播放器，目标环境为 Fedora（Plasma 桌面）。
-支持从剪贴板导入 B 站、抖音、快手的视频链接，下载后用 ffmpeg 转换为无损 FLAC 音频。
+基于 GTK4 与 GStreamer 的 Linux 本地音乐播放器，支持从剪贴板导入 B 站、抖音、快手的视频链接，下载后使用 `ffmpeg` 转换为无损 FLAC 音频。
 
-许可证：GPL-3.0-only，详见 [LICENSE](LICENSE)。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。
 
-## 依赖
+## 分支说明
 
-# Fedora / RHEL (推荐)
+- `main`：Linux 端（GTK4 + GStreamer，当前分支）
+- `windows`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
+- `android`：Android 端（Kotlin + Jetpack Compose + Media3）
+
+## 功能特性
+
+- **剪贴板一键导入**：自动从剪贴板文本中识别 B 站、抖音、快手链接，后台调用 `yt-dlp` 与 `ffmpeg` 提取无损 FLAC 音频，并在底部实时显示进度。
+- **本地播放控制**：支持顺序播放、列表循环、单曲循环与随机播放；支持上一首、下一首、进度条拖动（拖动时自动静音，松开后从目标位置续播）。
+- **曲库管理**：单击曲目播放，右键菜单支持重命名曲目。
+- **个性化外观**：支持浅色 / 深色主题切换、自定义背景壁纸（自动提取壁纸主色调配色）、面板不透明度调节，以及导入后自动播放开关。
+
+## 依赖安装
+
+### Fedora / RHEL（推荐）
+
 ```bash
 sudo dnf install gcc make pkgconf-pkg-config gtk4-devel gstreamer1-devel \
 	gstreamer1-plugins-base gstreamer1-plugins-good yt-dlp curl
 sudo dnf install ffmpeg        # 需要先启用 RPM Fusion (free)
 ```
 
-# ArchLinux / Manjaro
-``` bash
+### Arch Linux / Manjaro
+
+```bash
 sudo pacman -S --needed base-devel gtk4 gstreamer \
 	gst-plugins-base gst-plugins-good yt-dlp curl ffmpeg
 ```
 
-# Debian / Ubuntu
+### Debian / Ubuntu
+
 ```bash
 sudo apt update
 sudo apt install -y build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev \
@@ -41,18 +56,18 @@ sudo make uninstall        # 卸载
 ## 目录约定
 
 - 视频临时文件：`/tmp/lumigtk/video/`
-- 音频（flac）：`~/.config/lumigtk/audio/`，重新编译或安装不会覆盖或删除
-- 设置：`~/.config/lumigtk/settings.ini`
-- Cookie（可选）：`~/.config/lumigtk/cookies.txt`，Netscape 格式
+- 音频目录（`.flac`）：`~/.config/lumigtk/audio/`（重新编译或重新安装不会覆盖或删除）
+- 设置文件：`~/.config/lumigtk/settings.ini`
+- Cookie（可选）：`~/.config/lumigtk/cookies.txt`（Netscape 格式）
 
-## 使用
+## 使用说明
 
-1. 在任意程序中复制包含视频链接的文字（标题可以一起复制）。
-2. 点击窗口右上角“导入”，程序从剪贴板中提取链接，下载并转换为音频。进度显示在底部进度条中。
-3. 在列表中单击播放，右键重命名。正在播放的歌曲被重命名时播放会停止。
-4. 底部可选择顺序播放、列表循环、单曲循环、随机播放，并可上一首、下一首、拖动进度条。拖动进度条时会静音，松开后从新位置继续播放。
-5. 点击右下角“设置”：切换浅色 / 深色主题，选择图片作为壁纸（自动提取粉、绿等两到三色配色），调整面板不透明度，设置导入后是否自动播放。
+1. 在任意程序中复制包含视频链接的文本（连同标题一起复制即可）。
+2. 点击窗口右上角“导入”，程序自动从剪贴板提取链接并转换为无损 FLAC 音频。
+3. 在曲目列表中单击即可播放，右键可重命名曲目（正在播放的曲目重命名时会先停止播放）。
+4. 在底部控制栏切换播放模式、切歌或拖动进度条。
+5. 点击右下角“设置”可调整主题、壁纸、面板不透明度及导入后自动播放选项。
 
-## 图标
+## 图标说明
 
-`data/dev.lumigtk.app.svg` 基于 `gnome-music.svg` 制作。原始图标的授权以其来源为准，发布前请确认其授权条款，必要时替换为自己的图标。
+`data/dev.lumigtk.app.svg` 基于 `gnome-music.svg` 制作，原始图标的授权以其上游来源为准。
