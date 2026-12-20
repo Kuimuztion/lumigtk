@@ -1,0 +1,587 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#define COBJMACROS
+#define CINTERFACE
+
+#include <wincodec.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include "win_settings.h"
+
+#define HUE_BINS	12	/* 每 30 度一个色相区间 */
+#define SAMPLE_SIZE	64
+#define MIN_SAT		0.25
+#define MIN_VAL		0.20
+
+static const int default_colors[3][3] = {
+	{ 251, 114, 153 },	/* 粉 */
+	{ 95, 201, 160 },	/* 绿 */
+	{ 255, 209, 102 },	/* 黄 */
+};
+
+static void set_default_colors(struct win_settings *s)
+{
+	memcpy(s->colors, default_colors, sizeof(default_colors));
+}
+
+static bool settings_path(wchar_t *out, size_t cap)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	int n;
+
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return false;
+	n = _snwprintf(out, cap, L"%ls\\settings.ini", dir);
+	return n > 0 && (size_t)n < cap;
+}
+
+/* 解析 GLib GKeyFile 转义字符串（如 "\\" -> "\"） */
+static void unescape_keyfile_value(const char *src, char *dst, size_t cap)
+{
+	size_t o = 0;
+	size_t i;
+
+	for (i = 0; src[i] && o + 1 < cap; ++i) {
+		if (src[i] == '\\' && src[i + 1]) {
+			char nxt = src[++i];
+
+			switch (nxt) {
+			case '\\':
+				dst[o++] = '\\';
+				break;
+			case 's':
+				dst[o++] = ' ';
+				break;
+			case 'n':
+				dst[o++] = '\n';
+				break;
+			case 't':
+				dst[o++] = '\t';
+				break;
+			case 'r':
+				dst[o++] = '\r';
+				break;
+			default:
+				dst[o++] = nxt;
+				break;
+			}
+		} else {
+			dst[o++] = src[i];
+		}
+	}
+	dst[o] = '\0';
+}
+
+static void write_escaped_keyfile(FILE *fp, const char *s)
+{
+	for (; *s; ++s) {
+		if (*s == '\\')
+			fputs("\\\\", fp);
+		else
+			fputc(*s, fp);
+	}
+}
+
+static char *trim_inplace(char *s)
+{
+	size_t len;
+
+	while (*s && isspace((unsigned char)*s))
+		++s;
+	len = strlen(s);
+	while (len > 0 && isspace((unsigned char)s[len - 1]))
+		s[--len] = '\0';
+	return s;
+}
+
+static void apply_ini_kv(struct win_settings *s, const char *sec,
+			 const char *k, const char *v)
+{
+	if (strcmp(sec, "ui") == 0) {
+		if (strcmp(k, "mode") == 0) {
+			s->mode = strcmp(v, "dark") == 0 ? WIN_THEME_DARK
+							 : WIN_THEME_LIGHT;
+		} else if (strcmp(k, "wallpaper") == 0) {
+			char unesc[WIN_PATH_CAP * 3];
+			wchar_t *wp;
+
+			unescape_keyfile_value(v, unesc, sizeof(unesc));
+			wp = win_utf8_to_wide(unesc);
+			if (wp && win_is_regular_file(wp))
+				_snwprintf(s->wallpaper, WIN_PATH_CAP,
+					   L"%ls", wp);
+			free(wp);
+		} else if (strcmp(k, "panel_alpha") == 0) {
+			s->panel_alpha = strtod(v, NULL);
+			if (s->panel_alpha < 0.3)
+				s->panel_alpha = 0.3;
+			if (s->panel_alpha > 1.0)
+				s->panel_alpha = 1.0;
+		}
+		return;
+	}
+	if (strcmp(sec, "player") == 0) {
+		if (strcmp(k, "play_mode") == 0) {
+			s->play_mode = atoi(v);
+			if (s->play_mode < 0 || s->play_mode > 3)
+				s->play_mode = 0;
+		} else if (strcmp(k, "autoplay_import") == 0) {
+			s->autoplay_import = strcmp(v, "true") == 0 ||
+					     strcmp(v, "1") == 0;
+		}
+		return;
+	}
+	if (strcmp(sec, "palette") == 0 && strncmp(k, "color", 5) == 0) {
+		int idx = k[5] - '1';
+		unsigned int ur = 0;
+		unsigned int ug = 0;
+		unsigned int ub = 0;
+
+		if (idx >= 0 && idx < 3 &&
+		    sscanf(v, "#%2x%2x%2x", &ur, &ug, &ub) == 3) {
+			s->colors[idx][0] = (int)ur;
+			s->colors[idx][1] = (int)ug;
+			s->colors[idx][2] = (int)ub;
+		}
+	}
+}
+
+void win_settings_load(struct win_settings *s)
+{
+	wchar_t path[WIN_PATH_CAP];
+	char line[4096];
+	char section[64] = "";
+	FILE *fp;
+
+	memset(s, 0, sizeof(*s));
+	s->panel_alpha = 0.88;
+	s->play_mode = 0;
+	set_default_colors(s);
+
+	if (!settings_path(path, WIN_PATH_CAP))
+		return;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return;
+
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = trim_inplace(line);
+		char *eq;
+
+		if (!*p || *p == '#' || *p == ';')
+			continue;
+		if (*p == '[') {
+			char *end = strchr(p, ']');
+
+			if (end) {
+				*end = '\0';
+				snprintf(section, sizeof(section), "%s", p + 1);
+			}
+			continue;
+		}
+		eq = strchr(p, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		apply_ini_kv(s, section, trim_inplace(p), trim_inplace(eq + 1));
+	}
+	fclose(fp);
+}
+
+void win_settings_save(const struct win_settings *s)
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+	int i;
+
+	if (!settings_path(path, WIN_PATH_CAP))
+		return;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return;
+
+	fprintf(fp, "[ui]\nmode=%s\n",
+		s->mode == WIN_THEME_DARK ? "dark" : "light");
+	if (s->wallpaper[0]) {
+		char *u8 = win_wide_to_utf8(s->wallpaper);
+
+		if (u8) {
+			fputs("wallpaper=", fp);
+			write_escaped_keyfile(fp, u8);
+			fputc('\n', fp);
+			free(u8);
+		}
+	}
+	fprintf(fp, "panel_alpha=%.6f\n\n", s->panel_alpha);
+	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n\n",
+		s->play_mode, s->autoplay_import ? "true" : "false");
+	fputs("[palette]\n", fp);
+	for (i = 0; i < 3; ++i)
+		fprintf(fp, "color%d=#%02x%02x%02x\n", i + 1,
+			s->colors[i][0], s->colors[i][1], s->colors[i][2]);
+	fclose(fp);
+	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
+/* ---------- HSV 与色相分箱 ---------- */
+
+static void rgb_to_hsv(double r, double g, double b, double *h, double *s,
+		       double *v)
+{
+	double mx = r > g ? r : g;
+	double mn = r < g ? r : g;
+	double d;
+
+	mx = mx > b ? mx : b;
+	mn = mn < b ? mn : b;
+	d = mx - mn;
+	*v = mx;
+	*s = mx > 0.0 ? d / mx : 0.0;
+	if (d <= 0.0) {
+		*h = 0.0;
+		return;
+	}
+	if (mx == r)
+		*h = 60.0 * ((g - b) / d);
+	else if (mx == g)
+		*h = 60.0 * ((b - r) / d + 2.0);
+	else
+		*h = 60.0 * ((r - g) / d + 4.0);
+	if (*h < 0.0)
+		*h += 360.0;
+}
+
+static void hsv_to_rgb(double h, double s, double v, int out[3])
+{
+	double sector = h / 60.0;
+	int i = (int)sector;
+	double f = sector - i;
+	double p = v * (1.0 - s);
+	double q = v * (1.0 - s * f);
+	double t = v * (1.0 - s * (1.0 - f));
+	double r, g, b;
+
+	if (i < 0)
+		i = 0;
+	if (i > 5)
+		i = 5;
+	switch (i) {
+	case 0:
+		r = v; g = t; b = p;
+		break;
+	case 1:
+		r = q; g = v; b = p;
+		break;
+	case 2:
+		r = p; g = v; b = t;
+		break;
+	case 3:
+		r = p; g = q; b = v;
+		break;
+	case 4:
+		r = t; g = p; b = v;
+		break;
+	default:
+		r = v; g = p; b = q;
+		break;
+	}
+	out[0] = (int)(r * 255.0 + 0.5);
+	out[1] = (int)(g * 255.0 + 0.5);
+	out[2] = (int)(b * 255.0 + 0.5);
+}
+
+static int hue_bin(double h)
+{
+	int bin = (int)(h / 30.0);
+
+	return bin >= HUE_BINS ? HUE_BINS - 1 : bin;
+}
+
+static int bin_distance(int a, int b)
+{
+	int d = a > b ? a - b : b - a;
+
+	return d > HUE_BINS / 2 ? HUE_BINS - d : d;
+}
+
+static bool far_enough(int bin, const int *chosen, int n)
+{
+	int i;
+
+	for (i = 0; i < n; ++i) {
+		if (bin_distance(bin, chosen[i]) < 2)
+			return false;
+	}
+	return true;
+}
+
+static bool pick_palette(const double acc[HUE_BINS][4], int out[3][3])
+{
+	int order[HUE_BINS];
+	int chosen[3];
+	double hue[3], sat[3], val[3];
+	double total = 0.0;
+	int n = 0;
+	int i, j;
+
+	for (i = 0; i < HUE_BINS; ++i) {
+		order[i] = i;
+		total += acc[i][3];
+	}
+	if (total <= 0.0)
+		return false;
+
+	for (i = 0; i < HUE_BINS; ++i) {
+		for (j = i + 1; j < HUE_BINS; ++j) {
+			if (acc[order[j]][3] > acc[order[i]][3]) {
+				int tmp = order[i];
+
+				order[i] = order[j];
+				order[j] = tmp;
+			}
+		}
+	}
+
+	for (i = 0; i < HUE_BINS && n < 3; ++i) {
+		int b = order[i];
+		double w = acc[b][3];
+
+		if (w < total * 0.03)
+			break;
+		if (n > 0 && !far_enough(b, chosen, n))
+			continue;
+		chosen[n] = b;
+		rgb_to_hsv(acc[b][0] / w, acc[b][1] / w, acc[b][2] / w,
+			   &hue[n], &sat[n], &val[n]);
+		++n;
+	}
+	if (n == 0)
+		return false;
+
+	for (i = n; i < 3; ++i) {
+		hue[i] = hue[0] + 120.0 * i;
+		if (hue[i] >= 360.0)
+			hue[i] -= 360.0;
+		sat[i] = sat[0];
+		val[i] = val[0];
+	}
+
+	for (i = 0; i < 3; ++i) {
+		if (sat[i] < 0.55)
+			sat[i] = 0.55;
+		if (val[i] < 0.60)
+			val[i] = 0.60;
+		if (val[i] > 0.95)
+			val[i] = 0.95;
+		hsv_to_rgb(hue[i], sat[i], val[i], out[i]);
+	}
+	return true;
+}
+
+/* ---------- WIC 图片解码与缩略缩放 ---------- */
+
+bool win_decode_wallpaper(const wchar_t *path, uint32_t max_dim,
+			  struct win_image_buf *out)
+{
+	IWICImagingFactory *wic = NULL;
+	IWICBitmapDecoder *dec = NULL;
+	IWICBitmapFrameDecode *frame = NULL;
+	IWICBitmapScaler *scaler = NULL;
+	IWICFormatConverter *conv = NULL;
+	IWICBitmapSource *src = NULL;
+	UINT w = 0;
+	UINT h = 0;
+	uint8_t *buf = NULL;
+	size_t bytes;
+	HRESULT hr;
+	bool ok = false;
+
+	if (!path || !*path || !out)
+		return false;
+	memset(out, 0, sizeof(*out));
+
+	hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL,
+			      CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory,
+			      (void **)&wic);
+	if (FAILED(hr) || !wic)
+		return false;
+
+	hr = IWICImagingFactory_CreateDecoderFromFilename(
+		wic, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnLoad,
+		&dec);
+	if (FAILED(hr) || !dec) {
+		/* 打开图片失败：释放 WIC 工厂 */
+		goto out_wic;
+	}
+
+	hr = IWICBitmapDecoder_GetFrame(dec, 0, &frame);
+	if (FAILED(hr) || !frame) {
+		/* 取帧失败：释放解码器 */
+		goto out_dec;
+	}
+
+	hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
+	if (FAILED(hr) || w == 0 || h == 0) {
+		/* 尺寸非法：释放帧 */
+		goto out_frame;
+	}
+
+	src = (IWICBitmapSource *)frame;
+	if (max_dim > 0 && (w > max_dim || h > max_dim)) {
+		UINT nw = w;
+		UINT nh = h;
+
+		if (w >= h) {
+			nw = max_dim;
+			nh = (UINT)((uint64_t)h * max_dim / w);
+		} else {
+			nh = max_dim;
+			nw = (UINT)((uint64_t)w * max_dim / h);
+		}
+		if (nw == 0)
+			nw = 1;
+		if (nh == 0)
+			nh = 1;
+		hr = IWICImagingFactory_CreateBitmapScaler(wic, &scaler);
+		if (FAILED(hr) || !scaler) {
+			/* 创建缩放器失败 */
+			goto out_frame;
+		}
+		hr = IWICBitmapScaler_Initialize(
+			scaler, src, nw, nh, WICBitmapInterpolationModeFant);
+		if (FAILED(hr)) {
+			/* 缩放初始化失败 */
+			goto out_scaler;
+		}
+		src = (IWICBitmapSource *)scaler;
+		w = nw;
+		h = nh;
+	}
+
+	hr = IWICImagingFactory_CreateFormatConverter(wic, &conv);
+	if (FAILED(hr) || !conv) {
+		/* 创建像素格式转换器失败 */
+		goto out_scaler;
+	}
+	hr = IWICFormatConverter_Initialize(
+		conv, src, &GUID_WICPixelFormat32bppPBGRA,
+		WICBitmapDitherTypeNone, NULL, 0.0,
+		WICBitmapPaletteTypeCustom);
+	if (FAILED(hr)) {
+		/* 格式转换初始化失败 */
+		goto out_conv;
+	}
+
+	if ((uint64_t)w * (uint64_t)h > (uint64_t)64 * 1024 * 1024) {
+		/* 防御异常超大尺寸溢出 */
+		goto out_conv;
+	}
+	bytes = (size_t)w * (size_t)h * 4;
+	buf = malloc(bytes);
+	if (!buf) {
+		/* 像素内存分配失败 */
+		goto out_conv;
+	}
+
+	hr = IWICFormatConverter_CopyPixels(conv, NULL, w * 4, (UINT)bytes,
+					    buf);
+	if (FAILED(hr)) {
+		free(buf);
+		/* 读取像素失败 */
+		goto out_conv;
+	}
+
+	out->pixels = buf;
+	out->width = w;
+	out->height = h;
+	out->stride = w * 4;
+	ok = true;
+
+out_conv:
+	/* 释放格式转换器 */
+	if (conv)
+		IWICFormatConverter_Release(conv);
+out_scaler:
+	/* 释放缩放器 */
+	if (scaler)
+		IWICBitmapScaler_Release(scaler);
+out_frame:
+	/* 释放图像帧 */
+	IWICBitmapFrameDecode_Release(frame);
+out_dec:
+	/* 释放解码器 */
+	IWICBitmapDecoder_Release(dec);
+out_wic:
+	/* 释放 WIC 工厂并返回结果 */
+	IWICImagingFactory_Release(wic);
+	return ok;
+}
+
+void win_image_free(struct win_image_buf *img)
+{
+	if (!img)
+		return;
+	free(img->pixels);
+	memset(img, 0, sizeof(*img));
+}
+
+static bool palette_from_image(const wchar_t *path, int out[3][3])
+{
+	struct win_image_buf img;
+	double acc[HUE_BINS][4];
+	uint32_t x, y;
+	bool ok;
+
+	if (!win_decode_wallpaper(path, SAMPLE_SIZE, &img))
+		return false;
+	memset(acc, 0, sizeof(acc));
+
+	for (y = 0; y < img.height; ++y) {
+		const uint8_t *row = img.pixels + y * img.stride;
+
+		for (x = 0; x < img.width; ++x) {
+			/* PBGRA 顺序：B, G, R, A */
+			const uint8_t *p = row + x * 4;
+			double r = p[2] / 255.0;
+			double g = p[1] / 255.0;
+			double b = p[0] / 255.0;
+			double hue, sat, val, wgt;
+			int k;
+
+			rgb_to_hsv(r, g, b, &hue, &sat, &val);
+			if (sat < MIN_SAT || val < MIN_VAL)
+				continue;
+			wgt = sat * val;
+			k = hue_bin(hue);
+			acc[k][0] += r * wgt;
+			acc[k][1] += g * wgt;
+			acc[k][2] += b * wgt;
+			acc[k][3] += wgt;
+		}
+	}
+	win_image_free(&img);
+	ok = pick_palette((const double (*)[4])acc, out);
+	return ok;
+}
+
+void win_settings_set_wallpaper(struct win_settings *s, const wchar_t *path)
+{
+	int colors[3][3];
+
+	_snwprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path ? path : L"");
+	s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
+	if (palette_from_image(s->wallpaper, colors))
+		memcpy(s->colors, colors, sizeof(colors));
+	else
+		set_default_colors(s);
+}
+
+void win_settings_clear_wallpaper(struct win_settings *s)
+{
+	s->wallpaper[0] = L'\0';
+}

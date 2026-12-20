@@ -1,38 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-only
-APP_ID := dev.lumigtk.app
-TARGET := lumigtk
-PREFIX ?= /usr/local
-CC ?= cc
-SRCS := src/main.c src/common.c src/settings.c src/player.c src/importer.c
-OBJS := $(SRCS:.c=.o)
-PKGS := gtk4 gstreamer-1.0 gdk-pixbuf-2.0
+DEBUG ?= 0
+ifeq ($(origin CC),default)
+CC := gcc
+endif
+WINDRES ?= windres
 
-CFLAGS += -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter \
-	$(shell pkg-config --cflags $(PKGS))
-LDLIBS += $(shell pkg-config --libs $(PKGS))
+TARGET := lumigtk.exe
+BUILD_DIR := build/win
+SRCS := src/win32/win_main.c src/win32/win_common.c \
+	src/win32/win_settings.c src/win32/win_player.c \
+	src/win32/win_importer.c src/win32/win_monet.c \
+	src/win32/win_draw.c src/win32/win_dialogs.c
+OBJS := $(patsubst src/win32/%.c,$(BUILD_DIR)/%.o,$(SRCS))
+RES := $(BUILD_DIR)/lumigtk.res
+
+CFLAGS += -std=c17 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc/win32
+ifeq ($(DEBUG),1)
+CFLAGS += -g -O0 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 \
+	-Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations \
+	-Wundef
+else
+CFLAGS += -O2 -Wall -Wextra
+LDFLAGS += -s
+endif
+LDFLAGS += -municode -mwindows -static-libgcc
+LDLIBS += -ld2d1 -ldwrite -lwindowscodecs -ldwmapi \
+	-lmfplay -lmfplat -lmfuuid -lole32 -lshell32 -luuid \
+	-luser32 -lgdi32 -lm
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS)
-		$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(TARGET): $(OBJS) $(RES)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
-$(OBJS): $(wildcard src/*.h)
+$(OBJS): $(wildcard src/win32/*.h) | $(BUILD_DIR)
 
-%.o: %.c
-		$(CC) $(CFLAGS) -c -o $@ $<
+$(BUILD_DIR)/%.o: src/win32/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
 
-install: $(TARGET)
-		install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
-		install -Dm644 data/$(APP_ID).desktop $(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop
-		install -Dm644 data/$(APP_ID).svg $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg
-		-gtk-update-icon-cache -q -t $(DESTDIR)$(PREFIX)/share/icons/hicolor 2>/dev/null
+$(RES): data/lumigtk.rc data/lumigtk.ico | $(BUILD_DIR)
+	$(WINDRES) -I data -O coff -o $@ $<
 
-uninstall:
-		rm -f $(DESTDIR)$(PREFIX)/bin/$(TARGET)
-		rm -f $(DESTDIR)$(PREFIX)/share/applications/$(APP_ID).desktop
-		rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/$(APP_ID).svg
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
 
 clean:
-		rm -f $(OBJS) $(TARGET)
+	rm -rf $(BUILD_DIR) $(TARGET)
 
-.PHONY: all install uninstall clean
+.PHONY: all clean

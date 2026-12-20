@@ -1,0 +1,82 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#ifndef LUMIGTK_WIN_PLAYER_H
+#define LUMIGTK_WIN_PLAYER_H
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+/*
+ * win_player_init - 初始化 Media Foundation 播放后端并绑定消息目标窗口
+ * @notify_hwnd: 接收 WM_APP_PLAYER_EOS 的主窗口句柄，可为 NULL
+ *
+ * 返回值: true 成功；false COM 或 Media Foundation 启动失败。
+ * 线程安全: 否，须在主线程调用。
+ */
+bool win_player_init(HWND notify_hwnd);
+
+/*
+ * win_player_shutdown - 停止播放并释放 Media Foundation 资源
+ *
+ * 线程安全: 否，须在主线程调用。
+ */
+void win_player_shutdown(void);
+
+/*
+ * win_player_is_current_gen - 校验 WM_APP_PLAYER_EOS 携带的播放代次是否有效
+ * @gen: 消息中 wParam 传入的播放代次
+ *
+ * 返回值: true 为当前曲目的有效结束事件；false 为切歌或停止前的过期事件。
+ */
+bool win_player_is_current_gen(uintptr_t gen);
+
+/*
+ * win_player_open - 打开并立即播放本地宽字符路径音频（支持 FLAC）
+ * @path: UTF-16 音频文件路径，非 NULL
+ *
+ * 返回值: true 已开始播放；false 打开或启动失败。
+ * 线程安全: 否，须在主线程调用。
+ */
+bool win_player_open(const wchar_t *path);
+
+/*
+ * win_player_toggle - 在播放与暂停之间切换状态
+ */
+void win_player_toggle(void);
+
+/*
+ * win_player_stop - 停止当前播放并立即释放底层文件句柄
+ */
+void win_player_stop(void);
+
+/*
+ * win_player_is_playing - 查询当前是否处于播放状态
+ *
+ * 返回值: true 正在播放；false 已暂停或已停止。
+ */
+bool win_player_is_playing(void);
+
+/*
+ * win_player_position - 查询当前播放位置（纳秒），不可用时返回 -1
+ */
+int64_t win_player_position(void);
+
+/*
+ * win_player_duration - 查询当前曲目精确时长（纳秒），不可用时返回 -1
+ */
+int64_t win_player_duration(void);
+
+/*
+ * win_player_seek - 跳转到指定播放位置
+ * @ns: 目标位置（纳秒），自动钳制至 [0, duration]
+ */
+void win_player_seek(int64_t ns);
+
+/*
+ * win_player_set_mute - 设置静音状态（跨曲目保持）
+ * @mute: true 静音；false 恢复发声
+ */
+void win_player_set_mute(bool mute);
+
+#endif /* LUMIGTK_WIN_PLAYER_H */
