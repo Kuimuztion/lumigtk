@@ -60,29 +60,39 @@ static bool host_supported(const wchar_t *url)
 
 wchar_t *win_importer_extract_url(const wchar_t *text)
 {
-	const wchar_t *p;
-	size_t len = 0;
-	wchar_t *url;
+	const wchar_t *pos;
 
 	if (!text)
 		return NULL;
-	p = wcsstr(text, L"https://");
-	if (!p)
-		p = wcsstr(text, L"http://");
-	if (!p)
-		return NULL;
-	while (is_url_wchar(p[len]))
-		++len;
-	url = malloc((len + 1) * sizeof(*url));
-	if (!url)
-		return NULL;
-	wmemcpy(url, p, len);
-	url[len] = L'\0';
-	if (!host_supported(url)) {
+	pos = text;
+	while (*pos) {
+		const wchar_t *p_https = wcsstr(pos, L"https://");
+		const wchar_t *p_http = wcsstr(pos, L"http://");
+		const wchar_t *p;
+		size_t len = 0;
+		wchar_t *url;
+
+		if (p_https && p_http)
+			p = p_https < p_http ? p_https : p_http;
+		else if (p_https)
+			p = p_https;
+		else if (p_http)
+			p = p_http;
+		else
+			return NULL;
+		while (is_url_wchar(p[len]))
+			++len;
+		url = malloc((len + 1) * sizeof(*url));
+		if (!url)
+			return NULL;
+		wmemcpy(url, p, len);
+		url[len] = L'\0';
+		if (host_supported(url))
+			return url;
 		free(url);
-		return NULL;
+		pos = p + (len > 0 ? len : 1);
 	}
-	return url;
+	return NULL;
 }
 
 static bool is_short_link(const wchar_t *url)
@@ -123,8 +133,10 @@ static void set_job_error(struct import_job *job, const wchar_t *prefix,
 static void resolve_short_link(struct import_job *job)
 {
 	const wchar_t *argv[] = {
-		L"curl", L"-sL", L"-o", L"NUL", L"-w", L"%{url_effective}",
-		L"--max-time", L"20", job->url, NULL,
+		L"curl", L"-sL", L"--proto", L"=http,https",
+		L"--proto-redir", L"=http,https", L"-o", L"NUL",
+		L"-w", L"%{url_effective}", L"--max-time", L"20",
+		job->url, NULL,
 	};
 	char *out = NULL;
 	char *line = NULL;
@@ -135,7 +147,9 @@ static void resolve_short_link(struct import_job *job)
 	if (win_run_command(argv, &out) && out && *out) {
 		line = win_last_line_utf8(out);
 		wurl = line && *line ? win_utf8_to_wide(line) : NULL;
-		if (wurl && *wurl) {
+		if (wurl &&
+		    (_wcsnicmp(wurl, L"https://", 8) == 0 ||
+		     _wcsnicmp(wurl, L"http://", 7) == 0)) {
 			free(job->url);
 			job->url = wurl;
 			wurl = NULL;
@@ -327,16 +341,6 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 		_snwprintf(out, cap, L"未命名音频");
 }
 
-static void unique_audio_path(const wchar_t *dir, const wchar_t *name,
-			      wchar_t *out, size_t cap)
-{
-	int n = 2;
-
-	_snwprintf(out, cap, L"%ls\\%ls.flac", dir, name);
-	while (win_file_exists(out))
-		_snwprintf(out, cap, L"%ls\\%ls (%d).flac", dir, name, n++);
-}
-
 static bool convert_audio(struct import_job *job, const wchar_t *video,
 			  const wchar_t *audio)
 {
@@ -371,7 +375,8 @@ static bool run_import(struct import_job *job)
 		_snwprintf(job->message, 512, L"无法创建音频目录");
 		return false;
 	}
-	unique_audio_path(dir, name, job->audio_path, WIN_PATH_CAP);
+	win_unique_audio_path(dir, name, L"flac", job->audio_path,
+			      WIN_PATH_CAP);
 
 	post_progress(job, 0.90, L"转换为音频");
 	if (!convert_audio(job, video, job->audio_path)) {
@@ -432,6 +437,44 @@ bool win_importer_start(HWND hwnd, const wchar_t *url)
 		free(job);
 		return false;
 	}
+	CloseHandle(th);
+	return true;
+}
+
+static DWORD WINAPI ytdl_update_worker(LPVOID arg)
+{
+	HWND hwnd = (HWND)arg;
+	const wchar_t *argv[] = { L"yt-dlp", L"-U", NULL };
+	char *out = NULL;
+	bool ok = win_run_command(argv, &out);
+	wchar_t *msg;
+
+	if (ok) {
+		if (out && strstr(out, "up to date"))
+			msg = _wcsdup(L"yt-dlp 已经是最新版本");
+		else
+			msg = _wcsdup(L"yt-dlp 已更新至最新版本");
+	} else {
+		msg = win_error_msg(L"yt-dlp 更新失败", out);
+	}
+	free(out);
+	if (!msg)
+		msg = _wcsdup(ok ? L"yt-dlp 更新完成" : L"yt-dlp 更新失败");
+	if (!hwnd || !PostMessageW(hwnd, WM_APP_YTDL_UPDATE_DONE,
+				   (WPARAM)(ok ? 1 : 0), (LPARAM)msg))
+		free(msg);
+	return 0;
+}
+
+bool win_importer_update_ytdl(HWND hwnd)
+{
+	HANDLE th;
+
+	if (!hwnd)
+		return false;
+	th = CreateThread(NULL, 0, ytdl_update_worker, (LPVOID)hwnd, 0, NULL);
+	if (!th)
+		return false;
 	CloseHandle(th);
 	return true;
 }

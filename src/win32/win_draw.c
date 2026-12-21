@@ -869,3 +869,93 @@ void win_draw_icon_win_btn(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
 					       1.5f, g->stroke_round);
 	}
 }
+
+void win_draw_rainbow_ball(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			   ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			   bool active)
+{
+	static const D2D1_GRADIENT_STOP stops[6] = {
+		{ 0.00f, { 1.00f, 0.29f, 0.29f, 1.0f } },
+		{ 0.20f, { 1.00f, 0.76f, 0.03f, 1.0f } },
+		{ 0.40f, { 0.30f, 0.69f, 0.31f, 1.0f } },
+		{ 0.60f, { 0.00f, 0.74f, 0.83f, 1.0f } },
+		{ 0.80f, { 0.25f, 0.32f, 0.71f, 1.0f } },
+		{ 1.00f, { 0.88f, 0.25f, 0.98f, 1.0f } },
+	};
+	ID2D1RenderTarget *base_rt = (ID2D1RenderTarget *)rt;
+	ID2D1GradientStopCollection *gsc = NULL;
+	ID2D1LinearGradientBrush *lgb = NULL;
+	D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lgp = {
+		{ rc.left, rc.top },
+		{ rc.right, rc.bottom },
+	};
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float rx = (rc.right - rc.left) * 0.5f;
+	float ry = (rc.bottom - rc.top) * 0.5f;
+	D2D1_ELLIPSE el = { { cx, cy }, rx, ry };
+	D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+	if (SUCCEEDED(base_rt->lpVtbl->CreateGradientStopCollection(
+			base_rt, stops, 6, D2D1_GAMMA_2_2,
+			D2D1_EXTEND_MODE_CLAMP, &gsc)) && gsc) {
+		if (SUCCEEDED(ID2D1HwndRenderTarget_CreateLinearGradientBrush(
+				rt, &lgp, NULL, gsc, &lgb)) && lgb) {
+			ID2D1HwndRenderTarget_FillEllipse(rt, &el,
+							  (ID2D1Brush *)lgb);
+			ID2D1LinearGradientBrush_Release(lgb);
+		}
+		ID2D1GradientStopCollection_Release(gsc);
+	}
+	if (active) {
+		win_draw_icon_check(rt, g, br, rc, white);
+	} else {
+		/* 绘制简洁 "+" 自定义色盘标记 */
+		D2D1_POINT_2F h0 = { cx - 4.0f, cy };
+		D2D1_POINT_2F h1 = { cx + 4.0f, cy };
+		D2D1_POINT_2F v0 = { cx, cy - 4.0f };
+		D2D1_POINT_2F v1 = { cx, cy + 4.0f };
+
+		ID2D1SolidColorBrush_SetColor(br, &white);
+		ID2D1HwndRenderTarget_DrawLine(rt, h0, h1, (ID2D1Brush *)br,
+					       1.8f, g->stroke_round);
+		ID2D1HwndRenderTarget_DrawLine(rt, v0, v1, (ID2D1Brush *)br,
+					       1.8f, g->stroke_round);
+	}
+}
+
+void win_draw_pill_chip(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			const wchar_t *label, bool selected, bool hovered,
+			const struct win_palette *pal)
+{
+	D2D1_COLOR_F bg = selected ? pal->secondary_container
+				   : pal->surface_highest;
+	D2D1_COLOR_F fg = selected ? pal->on_secondary_container
+				   : pal->on_surface_variant;
+	D2D1_COLOR_F bdr = selected ? pal->primary : pal->outline_variant;
+
+	if (!selected)
+		bdr.a = 0.55f;
+	win_draw_pill_fill(rt, br, rc, bg);
+	if (hovered)
+		win_draw_pill_fill(rt, br, rc, pal->state_hover);
+	win_draw_pill_stroke(rt, br, rc, selected ? 1.3f : 1.0f, bdr);
+	win_draw_text(rt, br, selected ? g->fmt_label : g->fmt_small, label,
+		      rc, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+}
+
+void win_draw_icon_more(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
+			D2D1_RECT_F rc, D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float dy;
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	for (dy = -4.5f; dy <= 4.6f; dy += 4.5f) {
+		D2D1_ELLIPSE dot = { { cx, cy + dy }, 1.5f, 1.5f };
+
+		ID2D1HwndRenderTarget_FillEllipse(rt, &dot, (ID2D1Brush *)br);
+	}
+}

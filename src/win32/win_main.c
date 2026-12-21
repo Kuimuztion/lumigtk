@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LUMIGTK Windows 原生入口：Win32 + Direct2D + DirectWrite + WIC + MFPlay。
+ * LUMIGTK Windows 原生入口（v2，对齐 Android 全功能）：
+ * Win32 + Direct2D + DirectWrite + WIC + MFPlay。
  * Material Design 3 Expressive（Chrome Classic 全自绘风格）：
  * OKLCH Monet 5 级色调表面、正圆主按钮、全跑道胶囊控件、波浪进度条、
- * 径向波纹反馈、自绘 M3 播放模式浮层菜单，并保持标题栏聚焦失焦一致通透。
+ * 径向波纹反馈、自绘 M3 播放模式/曲目操作浮层菜单、拖拽排序、
+ * 纯随机无放回洗牌袋、多格式本地音频导入、播放倍速、睡眠定时、
+ * 屏幕常亮、自定义 HSV 取色器、Cookies/缓存管理与 yt-dlp 在线更新。
  */
 #define COBJMACROS
 #define CINTERFACE
@@ -12,6 +15,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +28,7 @@
 #include "win_importer.h"
 #include "win_messages.h"
 #include "win_player.h"
+#include "win_queue.h"
 #include "win_settings.h"
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -34,28 +39,32 @@
 #endif
 
 #define MAIN_WND_CLASS		L"LumigtkMainWindow"
+#define SINGLE_MUTEX_NAME	L"Local\\dev.lumigtk.app"
 #define TIMER_TICK_ID		1
 #define TIMER_TICK_MS		200
 #define TIMER_ANIM_ID		2
 #define TIMER_ANIM_MS		16
+#define TIMER_SLEEP_ID		3
+#define TIMER_SLEEP_MS		1000
 #define TITLEBAR_H		52.0f
-#define ROW_H			42.0f
+#define ROW_H			44.0f
 #define ROW_GAP			4.0f
+#define ROW_MORE_SZ		30.0f
 #define MENU_ITEM_H		40.0f
 #define MENU_PAD		8.0f
+#define TRACK_MENU_ITEMS	6
+#define TRACK_MENU_W		196.0f
+#define TRACK_MENU_ITEM_H	36.0f
+#define TRACK_MENU_PAD		8.0f
+#define DRAG_THRESHOLD_DIP	8.0f
 #define WP_MAX_DIM		2560
 #define MAX_RIPPLES		4
 #define RIPPLE_MS		320.0f
 
-enum play_mode {
-	MODE_SEQUENTIAL = 0,
-	MODE_LOOP = 1,
-	MODE_REPEAT_ONE = 2,
-	MODE_SHUFFLE = 3,
-};
-
 enum ui_hit {
 	HIT_NONE = 0,
+	HIT_TRACK_MENU_ITEM,
+	HIT_TRACK_MENU_BG,
 	HIT_MENU_ITEM,
 	HIT_MENU_BG,
 	HIT_IMPORT,
@@ -68,12 +77,15 @@ enum ui_hit {
 	HIT_MODE,
 	HIT_SETTINGS,
 	HIT_SEEK,
+	HIT_ROW_MORE,
 	HIT_ROW,
 };
 
 struct track_entry {
-	wchar_t	path[WIN_PATH_CAP];
-	wchar_t	title[WIN_PATH_CAP];
+	wchar_t		path[WIN_PATH_CAP];
+	wchar_t		fname[WIN_PATH_CAP];
+	wchar_t		title[WIN_PATH_CAP];
+	uint64_t	size_bytes;
 };
 
 struct wp_load_req {
@@ -97,6 +109,7 @@ struct app_state {
 	struct win_gfx		gfx;
 	struct win_settings	cfg;
 	struct win_palette	pal;
+	struct win_queue_nav	queue;
 	ID2D1HwndRenderTarget	*rt;
 	ID2D1SolidColorBrush	*br;
 	ID2D1Bitmap		*wp_bmp;
@@ -106,11 +119,17 @@ struct app_state {
 	struct track_entry	*tracks;
 	int			track_count;
 	int			track_cap;
+	uint64_t		total_library_bytes;
 	wchar_t			playing[WIN_PATH_CAP];
 	wchar_t			status[512];
 	bool			importing;
 	double			import_frac;
 	wchar_t			import_text[128];
+
+	/* 睡眠定时与后台解析更新状态 */
+	int			sleep_remaining_sec;
+	int			sleep_selected_min;
+	bool			updating_ytdl;
 
 	float			scroll_y;
 	float			max_scroll;
@@ -119,15 +138,24 @@ struct app_state {
 	int64_t			last_pos;
 	int64_t			last_dur;
 
+	/* 拖拽排序状态 */
+	int			drag_cand_idx;
+	float			drag_start_y;
+	bool			drag_active;
+	int			drag_target_idx;
+
 	enum ui_hit		hover_kind;
 	int			hover_idx;
 	enum ui_hit		press_kind;
 	int			press_idx;
 	bool			tracking_leave;
 
-	/* M3 自绘播放模式浮层菜单与动画状态 */
+	/* M3 自绘播放模式浮层菜单、曲目操作浮层菜单与动画状态 */
 	bool			mode_menu_open;
 	float			mode_menu_anim;
+	bool			track_menu_open;
+	int			track_menu_idx;
+	D2D1_RECT_F		rc_track_menu;
 	float			wave_phase;
 	float			wave_amp;
 	bool			anim_timer_on;
@@ -157,6 +185,7 @@ struct app_state {
 	D2D1_RECT_F		rc_settings;
 	D2D1_RECT_F		rc_prog;
 	D2D1_RECT_F		rc_status;
+	D2D1_RECT_F		rc_status_badge;
 	D2D1_RECT_F		rc_mode_menu;
 };
 
@@ -164,6 +193,15 @@ static struct app_state g_app;
 
 static const wchar_t *const mode_names[4] = {
 	L"顺序播放", L"列表循环", L"单曲循环", L"随机播放",
+};
+
+static const wchar_t *const track_menu_labels[TRACK_MENU_ITEMS] = {
+	L"重命名曲目",
+	L"导出音频文件",
+	L"在资源管理器中定位",
+	L"上移一位",
+	L"下移一位",
+	L"删除曲目",
 };
 
 static float dpi_scale(HWND hwnd)
@@ -240,19 +278,94 @@ static void format_mmss(wchar_t *buf, size_t cap, int64_t ns)
 	int64_t s = ns > 0 ? ns / 1000000000LL : 0;
 
 	_snwprintf(buf, cap, L"%02d:%02d", (int)(s / 60), (int)(s % 60));
+	buf[cap - 1] = L'\0';
 }
 
-/* ---------- 曲库管理 ---------- */
+static void format_speed_label(wchar_t *buf, size_t cap, double speed)
+{
+	if (fabs(speed - 0.75) < 0.01)
+		_snwprintf(buf, cap, L"0.75x");
+	else if (fabs(speed - 1.25) < 0.01)
+		_snwprintf(buf, cap, L"1.25x");
+	else
+		_snwprintf(buf, cap, L"%.1fx", speed);
+	buf[cap - 1] = L'\0';
+}
+
+static void apply_keep_screen_on(bool keep_on)
+{
+	EXECUTION_STATE flags = ES_CONTINUOUS;
+
+	if (keep_on)
+		flags |= ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+	SetThreadExecutionState(flags);
+}
+
+static void build_settings_info(struct win_settings_info *info)
+{
+	wchar_t cpath[WIN_PATH_CAP];
+
+	memset(info, 0, sizeof(*info));
+	info->track_count = g_app.track_count;
+	info->total_library_bytes = g_app.total_library_bytes;
+	info->sleep_remaining_sec = g_app.sleep_remaining_sec;
+	info->sleep_selected_min = g_app.sleep_selected_min;
+	info->has_cookies = win_cookies_path(cpath, WIN_PATH_CAP);
+	info->updating_ytdl = g_app.updating_ytdl;
+}
+
+static void refresh_settings_snapshot(void)
+{
+	struct win_settings_info info;
+
+	build_settings_info(&info);
+	win_settings_refresh(&info);
+}
+
+/* ---------- 曲库扫描、自定义排序与队列同步 ---------- */
 
 static int cmp_tracks(const void *a, const void *b)
 {
 	const struct track_entry *ta = a;
 	const struct track_entry *tb = b;
 
-	return _wcsicmp(ta->path, tb->path);
+	return _wcsicmp(ta->fname, tb->fname);
 }
 
-static void add_track(const wchar_t *dir, const wchar_t *fname)
+static void sync_queue_tracks(void)
+{
+	const wchar_t **paths = NULL;
+	int i;
+
+	if (g_app.track_count > 0) {
+		paths = malloc((size_t)g_app.track_count * sizeof(*paths));
+		if (!paths)
+			return;
+		for (i = 0; i < g_app.track_count; ++i)
+			paths[i] = g_app.tracks[i].path;
+	}
+	win_queue_set_tracks(&g_app.queue, paths, g_app.track_count);
+	free(paths);
+}
+
+static void save_current_track_order(void)
+{
+	const wchar_t **names = NULL;
+	int i;
+
+	if (g_app.track_count > 0) {
+		names = malloc((size_t)g_app.track_count * sizeof(*names));
+		if (!names)
+			return;
+		for (i = 0; i < g_app.track_count; ++i)
+			names[i] = g_app.tracks[i].fname;
+	}
+	win_track_order_save(names, g_app.track_count);
+	free(names);
+}
+
+static void add_track(const wchar_t *dir, const wchar_t *fname,
+		      uint64_t size_bytes)
 {
 	struct track_entry *e;
 	wchar_t *dot;
@@ -269,10 +382,58 @@ static void add_track(const wchar_t *dir, const wchar_t *fname)
 	}
 	e = &g_app.tracks[g_app.track_count++];
 	_snwprintf(e->path, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
+	_snwprintf(e->fname, WIN_PATH_CAP, L"%ls", fname);
 	_snwprintf(e->title, WIN_PATH_CAP, L"%ls", fname);
 	dot = wcsrchr(e->title, L'.');
 	if (dot)
 		*dot = L'\0';
+	e->size_bytes = size_bytes;
+	g_app.total_library_bytes += size_bytes;
+}
+
+static void apply_saved_track_order(void)
+{
+	wchar_t **saved = NULL;
+	int saved_count = 0;
+	struct track_entry *ordered;
+	bool *used;
+	int out = 0;
+	int i, j;
+
+	if (g_app.track_count <= 1)
+		return;
+	win_track_order_load(&saved, &saved_count);
+	if (saved_count <= 0) {
+		win_track_order_free(saved, saved_count);
+		return;
+	}
+	ordered = malloc((size_t)g_app.track_count * sizeof(*ordered));
+	used = calloc((size_t)g_app.track_count, sizeof(*used));
+	if (!ordered || !used) {
+		free(ordered);
+		free(used);
+		win_track_order_free(saved, saved_count);
+		return;
+	}
+	for (i = 0; i < saved_count; ++i) {
+		for (j = 0; j < g_app.track_count; ++j) {
+			if (!used[j] &&
+			    _wcsicmp(g_app.tracks[j].fname, saved[i]) == 0) {
+				ordered[out++] = g_app.tracks[j];
+				used[j] = true;
+				break;
+			}
+		}
+	}
+	for (j = 0; j < g_app.track_count; ++j) {
+		if (!used[j])
+			ordered[out++] = g_app.tracks[j];
+	}
+	memcpy(g_app.tracks, ordered,
+	       (size_t)g_app.track_count * sizeof(*ordered));
+	free(ordered);
+	free(used);
+	win_track_order_free(saved, saved_count);
 }
 
 static void scan_library(void)
@@ -283,21 +444,31 @@ static void scan_library(void)
 	HANDLE h;
 
 	g_app.track_count = 0;
+	g_app.total_library_bytes = 0;
 	if (!win_audio_dir(dir, WIN_PATH_CAP))
 		return;
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*.flac", dir);
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	h = FindFirstFileW(pat, &fd);
 	if (h != INVALID_HANDLE_VALUE) {
 		do {
 			if ((fd.dwFileAttributes &
-			     FILE_ATTRIBUTE_DIRECTORY) == 0)
-				add_track(dir, fd.cFileName);
+			     FILE_ATTRIBUTE_DIRECTORY) != 0)
+				continue;
+			if (!win_is_supported_audio(fd.cFileName))
+				continue;
+			add_track(dir, fd.cFileName,
+				  ((uint64_t)fd.nFileSizeHigh << 32) |
+				  (uint64_t)fd.nFileSizeLow);
 		} while (FindNextFileW(h, &fd));
 		FindClose(h);
 	}
-	if (g_app.track_count > 1)
+	if (g_app.track_count > 1) {
 		qsort(g_app.tracks, (size_t)g_app.track_count,
 		      sizeof(*g_app.tracks), cmp_tracks);
+		apply_saved_track_order();
+	}
+	sync_queue_tracks();
+	refresh_settings_snapshot();
 }
 
 static int find_track(const wchar_t *path)
@@ -385,54 +556,7 @@ static void request_wallpaper_async(void)
 		free(req);
 }
 
-/* ---------- 播放控制 ---------- */
-
-static int random_other(int from)
-{
-	int n = g_app.track_count;
-	int r;
-
-	if (n <= 1)
-		return 0;
-	do {
-		r = rand() % n;
-	} while (r == from);
-	return r;
-}
-
-static int prev_track(int from)
-{
-	int n = g_app.track_count;
-
-	if (n == 0)
-		return -1;
-	if (from < 0)
-		from = 0;
-	switch (g_app.cfg.play_mode) {
-	case MODE_LOOP:
-		return (from + n - 1) % n;
-	case MODE_SHUFFLE:
-		return random_other(from);
-	default:
-		return from > 0 ? from - 1 : 0;
-	}
-}
-
-static int next_track(int from)
-{
-	int n = g_app.track_count;
-
-	if (n == 0)
-		return -1;
-	switch (g_app.cfg.play_mode) {
-	case MODE_LOOP:
-		return (from + 1) % n;
-	case MODE_SHUFFLE:
-		return random_other(from);
-	default:
-		return from + 1 < n ? from + 1 : -1;
-	}
-}
+/* ---------- 播放控制与曲目操作 ---------- */
 
 static void play_track(int idx)
 {
@@ -444,6 +568,7 @@ static void play_track(int idx)
 	}
 	_snwprintf(g_app.playing, WIN_PATH_CAP, L"%ls",
 		   g_app.tracks[idx].path);
+	win_queue_on_selected(&g_app.queue, g_app.tracks[idx].path);
 	g_app.last_pos = 0;
 	g_app.last_dur = win_player_duration();
 	set_status(L"正在播放");
@@ -452,13 +577,11 @@ static void play_track(int idx)
 
 static void handle_eos(uintptr_t gen)
 {
-	int cur;
 	int idx;
 
 	if (!win_player_is_current_gen(gen))
 		return;
-	cur = find_track(g_app.playing);
-	idx = g_app.cfg.play_mode == MODE_REPEAT_ONE ? cur : next_track(cur);
+	idx = win_queue_next(&g_app.queue, true);
 	if (idx < 0) {
 		win_player_stop();
 		set_status(L"播放结束");
@@ -468,27 +591,72 @@ static void handle_eos(uintptr_t gen)
 	play_track(idx);
 }
 
+static void do_move_track(int from, int to)
+{
+	struct track_entry moved;
+	int i;
+
+	if (from < 0 || from >= g_app.track_count ||
+	    to < 0 || to >= g_app.track_count || from == to)
+		return;
+	moved = g_app.tracks[from];
+	if (from < to) {
+		for (i = from; i < to; ++i)
+			g_app.tracks[i] = g_app.tracks[i + 1];
+	} else {
+		for (i = from; i > to; --i)
+			g_app.tracks[i] = g_app.tracks[i - 1];
+	}
+	g_app.tracks[to] = moved;
+	save_current_track_order();
+	sync_queue_tracks();
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
 static void do_rename_track(int idx)
 {
 	wchar_t input[WIN_PATH_CAP] = { 0 };
 	wchar_t clean[WIN_PATH_CAP] = { 0 };
 	wchar_t dir[WIN_PATH_CAP] = { 0 };
+	wchar_t new_fname[WIN_PATH_CAP] = { 0 };
 	wchar_t new_path[WIN_PATH_CAP] = { 0 };
-	const wchar_t *old_path;
+	wchar_t old_path[WIN_PATH_CAP] = { 0 };
+	wchar_t old_fname[WIN_PATH_CAP] = { 0 };
+	wchar_t old_title[WIN_PATH_CAP] = { 0 };
+	const wchar_t *ext_dot;
+	wchar_t ext_buf[32] = L".flac";
 	bool same_entry;
 	bool was_playing;
-	size_t len;
+	size_t in_len, ext_len;
 
 	if (idx < 0 || idx >= g_app.track_count)
 		return;
+	/* 模态框期间后台导入可能刷新曲库，先保存目标路径与标题 */
+	_snwprintf(old_path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	old_path[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(old_fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	old_fname[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(old_title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
+	old_title[WIN_PATH_CAP - 1] = L'\0';
 	if (!win_open_rename_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
-				    g_app.tracks[idx].title,
-				    input, WIN_PATH_CAP))
+				    old_title, input, WIN_PATH_CAP))
+		return;
+	idx = find_track(old_path);
+	if (idx < 0)
 		return;
 
-	len = wcslen(input);
-	if (len > 5 && _wcsicmp(input + len - 5, L".flac") == 0)
-		input[len - 5] = L'\0';
+	ext_dot = wcsrchr(old_fname, L'.');
+	if (ext_dot && wcslen(ext_dot) < 30) {
+		_snwprintf(ext_buf, 32, L"%ls", ext_dot);
+		ext_buf[31] = L'\0';
+	}
+
+	in_len = wcslen(input);
+	ext_len = wcslen(ext_buf);
+	if (in_len > ext_len &&
+	    _wcsicmp(input + in_len - ext_len, ext_buf) == 0)
+		input[in_len - ext_len] = L'\0';
+
 	win_sanitize_filename(input, clean, WIN_PATH_CAP);
 	if (!clean[0]) {
 		set_status(L"名称不能为空");
@@ -496,8 +664,10 @@ static void do_rename_track(int idx)
 	}
 	if (!win_audio_dir(dir, WIN_PATH_CAP))
 		return;
-	_snwprintf(new_path, WIN_PATH_CAP, L"%ls\\%ls.flac", dir, clean);
-	old_path = g_app.tracks[idx].path;
+	_snwprintf(new_fname, WIN_PATH_CAP, L"%ls%ls", clean, ext_buf);
+	new_fname[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(new_path, WIN_PATH_CAP, L"%ls\\%ls", dir, new_fname);
+	new_path[WIN_PATH_CAP - 1] = L'\0';
 	if (wcscmp(new_path, old_path) == 0)
 		return;
 
@@ -512,6 +682,7 @@ static void do_rename_track(int idx)
 		/* 先停止播放释放文件句柄，避免 Windows 重命名冲突 */
 		win_player_stop();
 		g_app.playing[0] = L'\0';
+		win_queue_on_selected(&g_app.queue, NULL);
 		g_app.last_pos = 0;
 		g_app.last_dur = -1;
 		sync_anim_timer();
@@ -520,36 +691,101 @@ static void do_rename_track(int idx)
 		set_status(L"重命名失败");
 		return;
 	}
+	/* 先原地更新文件名并持久化顺序，保持该曲目在列表中的相对位置 */
+	_snwprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls", new_fname);
+	g_app.tracks[idx].fname[WIN_PATH_CAP - 1] = L'\0';
+	save_current_track_order();
 	scan_library();
 	set_status(L"已重命名");
 }
 
-static void start_import_from_clipboard(void)
+static void do_export_track(int idx)
 {
-	HANDLE hdata;
-	const wchar_t *clip;
-	wchar_t *url = NULL;
+	wchar_t src_path[WIN_PATH_CAP] = { 0 };
+	wchar_t src_fname[WIN_PATH_CAP] = { 0 };
+	wchar_t dst[WIN_PATH_CAP] = { 0 };
 
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	_snwprintf(src_path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	src_path[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(src_fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	src_fname[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_pick_export_audio(g_app.hwnd, src_fname, dst, WIN_PATH_CAP))
+		return;
+	if (_wcsicmp(src_path, dst) == 0) {
+		set_status(L"目标路径与原文件相同");
+		return;
+	}
+	if (!CopyFileW(src_path, dst, FALSE)) {
+		set_status(L"导出音频文件失败");
+		return;
+	}
+	set_status(L"已导出音频文件");
+}
+
+static void do_reveal_track(int idx)
+{
+	wchar_t param[WIN_PATH_CAP + 32];
+
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	_snwprintf(param, WIN_PATH_CAP + 32, L"/select,\"%ls\"",
+		   g_app.tracks[idx].path);
+	param[WIN_PATH_CAP + 31] = L'\0';
+	ShellExecuteW(g_app.hwnd, L"open", L"explorer.exe", param,
+		      NULL, SW_SHOWNORMAL);
+}
+
+static void do_delete_track(int idx)
+{
+	bool was_playing;
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t title[WIN_PATH_CAP];
+	int i;
+
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	_snwprintf(path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	path[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
+	title[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_open_delete_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg, title))
+		return;
+	idx = find_track(path);
+	if (idx < 0)
+		return;
+
+	was_playing = g_app.playing[0] &&
+		      _wcsicmp(g_app.playing, path) == 0;
+	if (was_playing) {
+		win_player_stop();
+		g_app.playing[0] = L'\0';
+		win_queue_on_selected(&g_app.queue, NULL);
+		g_app.last_pos = 0;
+		g_app.last_dur = -1;
+		sync_anim_timer();
+	}
+	if (!DeleteFileW(path)) {
+		set_status(L"删除失败：文件可能正被占用");
+		return;
+	}
+	for (i = idx; i + 1 < g_app.track_count; ++i)
+		g_app.tracks[i] = g_app.tracks[i + 1];
+	--g_app.track_count;
+	save_current_track_order();
+	scan_library();
+	set_status(L"已删除曲目");
+}
+
+/* ---------- 在线链接与本地音频导入 ---------- */
+
+static void start_import_url(const wchar_t *url)
+{
+	if (!url || !*url)
+		return;
 	if (g_app.importing) {
 		set_status(L"已有导入任务在进行中");
-		return;
-	}
-	if (!OpenClipboard(g_app.hwnd)) {
-		set_status(L"无法读取剪贴板");
-		return;
-	}
-	hdata = GetClipboardData(CF_UNICODETEXT);
-	if (hdata) {
-		clip = GlobalLock(hdata);
-		if (clip) {
-			url = win_importer_extract_url(clip);
-			GlobalUnlock(hdata);
-		}
-	}
-	CloseClipboard();
-
-	if (!url) {
-		set_status(L"剪贴板中没有受支持的链接（B 站 / 抖音 / 快手）");
 		return;
 	}
 	g_app.importing = true;
@@ -561,7 +797,268 @@ static void start_import_from_clipboard(void)
 	} else {
 		set_status(L"开始导入");
 	}
+}
+
+static void do_import_local_audio(void)
+{
+	wchar_t src[WIN_PATH_CAP] = { 0 };
+	wchar_t dir[WIN_PATH_CAP] = { 0 };
+	wchar_t stem[WIN_PATH_CAP] = { 0 };
+	wchar_t clean[WIN_PATH_CAP] = { 0 };
+	wchar_t dst[WIN_PATH_CAP] = { 0 };
+	const wchar_t *slash1;
+	const wchar_t *slash2;
+	const wchar_t *fname;
+	const wchar_t *dot;
+	const wchar_t *ext;
+	size_t dir_len;
+	int idx;
+
+	if (!win_pick_local_audio(g_app.hwnd, src, WIN_PATH_CAP))
+		return;
+	slash1 = wcsrchr(src, L'\\');
+	slash2 = wcsrchr(src, L'/');
+	fname = src;
+	if (slash1 && slash1 + 1 > fname)
+		fname = slash1 + 1;
+	if (slash2 && slash2 + 1 > fname)
+		fname = slash2 + 1;
+	if (!win_is_supported_audio(fname)) {
+		set_status(L"不支持该音频格式");
+		return;
+	}
+	if (!win_audio_dir(dir, WIN_PATH_CAP))
+		return;
+	/* 若所选音频已在曲库目录内，避免重复拷贝出冗余副本 */
+	dir_len = wcslen(dir);
+	if (_wcsnicmp(src, dir, dir_len) == 0 &&
+	    (src[dir_len] == L'\\' || src[dir_len] == L'/')) {
+		scan_library();
+		idx = find_track(src);
+		if (g_app.cfg.autoplay_import && idx >= 0)
+			play_track(idx);
+		set_status(L"该音频已在曲库中");
+		return;
+	}
+
+	dot = wcsrchr(fname, L'.');
+	ext = (dot && dot[1]) ? dot + 1 : L"flac";
+	_snwprintf(stem, WIN_PATH_CAP, L"%.*ls",
+		   (int)(dot ? (dot - fname) : (ptrdiff_t)wcslen(fname)),
+		   fname);
+	win_sanitize_filename(stem, clean, WIN_PATH_CAP);
+	if (!clean[0])
+		_snwprintf(clean, WIN_PATH_CAP, L"audio");
+
+	win_unique_audio_path(dir, clean, ext, dst, WIN_PATH_CAP);
+	if (!CopyFileW(src, dst, FALSE)) {
+		set_status(L"导入本地音频失败");
+		return;
+	}
+	scan_library();
+	idx = find_track(dst);
+	if (g_app.cfg.autoplay_import && idx >= 0)
+		play_track(idx);
+	set_status(L"已导入本地音频");
+}
+
+static void open_import_dialog_flow(void)
+{
+	wchar_t text[1024] = { 0 };
+	bool pick_local = false;
+	wchar_t *url;
+
+	if (!win_open_import_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				    text, 1024, &pick_local)) {
+		if (pick_local)
+			do_import_local_audio();
+		return;
+	}
+	url = win_importer_extract_url(text);
+	if (!url) {
+		set_status(L"未识别到受支持的链接（B 站 / 抖音 / 快手）");
+		return;
+	}
+	start_import_url(url);
 	free(url);
+}
+
+static void start_import_from_clipboard(bool fallback_dialog)
+{
+	HANDLE hdata;
+	const wchar_t *clip;
+	wchar_t *url = NULL;
+
+	if (g_app.importing) {
+		set_status(L"已有导入任务在进行中");
+		return;
+	}
+	if (OpenClipboard(g_app.hwnd)) {
+		hdata = GetClipboardData(CF_UNICODETEXT);
+		if (hdata) {
+			clip = GlobalLock(hdata);
+			if (clip) {
+				url = win_importer_extract_url(clip);
+				GlobalUnlock(hdata);
+			}
+		}
+		CloseClipboard();
+	}
+	if (!url) {
+		if (fallback_dialog)
+			open_import_dialog_flow();
+		else
+			set_status(L"剪贴板中没有受支持的链接（B 站 / 抖音 / 快手）");
+		return;
+	}
+	start_import_url(url);
+	free(url);
+}
+
+/* ---------- 设置窗口回调 ---------- */
+
+static void on_settings_changed(bool wp_changed, bool persist, void *ctx)
+{
+	(void)ctx;
+	win_palette_compute(&g_app.cfg, &g_app.pal);
+	if (persist)
+		win_settings_save(&g_app.cfg);
+	if (wp_changed) {
+		request_wallpaper_async();
+		set_status(g_app.cfg.wallpaper[0]
+			   ? L"已设置壁纸并提取 Monet 动态配色"
+			   : L"已清除壁纸");
+	}
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void on_speed_changed(double speed, void *ctx)
+{
+	wchar_t sbuf[16];
+	wchar_t buf[64];
+
+	(void)ctx;
+	g_app.cfg.playback_speed = speed;
+	win_settings_save(&g_app.cfg);
+	win_player_set_speed((float)speed);
+	format_speed_label(sbuf, 16, speed);
+	_snwprintf(buf, 64, L"播放倍速已设为 %ls", sbuf);
+	buf[63] = L'\0';
+	set_status(buf);
+}
+
+static void on_keep_screen_changed(bool keep_on, void *ctx)
+{
+	(void)ctx;
+	g_app.cfg.keep_screen_on = keep_on;
+	win_settings_save(&g_app.cfg);
+	apply_keep_screen_on(keep_on);
+	set_status(keep_on ? L"已开启保持屏幕常亮" : L"已关闭保持屏幕常亮");
+}
+
+static void on_sleep_timer_select(int minutes, void *ctx)
+{
+	wchar_t buf[64];
+
+	(void)ctx;
+	if (minutes <= 0) {
+		g_app.sleep_remaining_sec = 0;
+		g_app.sleep_selected_min = 0;
+		KillTimer(g_app.hwnd, TIMER_SLEEP_ID);
+		set_status(L"已关闭定时停止");
+	} else {
+		g_app.sleep_remaining_sec = minutes * 60;
+		g_app.sleep_selected_min = minutes;
+		SetTimer(g_app.hwnd, TIMER_SLEEP_ID, TIMER_SLEEP_MS, NULL);
+		_snwprintf(buf, 64, L"已开启定时停止：%d 分钟", minutes);
+		buf[63] = L'\0';
+		set_status(buf);
+	}
+	refresh_settings_snapshot();
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void on_import_local_cb(void *ctx)
+{
+	(void)ctx;
+	do_import_local_audio();
+}
+
+static void on_clear_temp_cache_cb(void *ctx)
+{
+	uint64_t freed;
+	wchar_t buf[96];
+
+	(void)ctx;
+	freed = win_clear_temp_cache();
+	if (freed == 0) {
+		set_status(L"当前无临时缓存可清理");
+	} else if (freed >= 1024ULL * 1024ULL) {
+		_snwprintf(buf, 96, L"已清理临时缓存 %.1f MB",
+			   (double)freed / (1024.0 * 1024.0));
+		set_status(buf);
+	} else {
+		_snwprintf(buf, 96, L"已清理临时缓存 %.1f KB",
+			   (double)freed / 1024.0);
+		set_status(buf);
+	}
+}
+
+static void on_import_cookies_cb(void *ctx)
+{
+	wchar_t path[WIN_PATH_CAP] = { 0 };
+
+	(void)ctx;
+	if (!win_pick_cookies_file(g_app.hwnd, path, WIN_PATH_CAP))
+		return;
+	if (!win_import_cookies(path)) {
+		set_status(L"导入 Cookies 失败（文件为空或无法读取）");
+		return;
+	}
+	refresh_settings_snapshot();
+	set_status(L"已导入 Cookies，在线解析将自动生效");
+}
+
+static void on_clear_cookies_cb(void *ctx)
+{
+	(void)ctx;
+	win_clear_cookies();
+	refresh_settings_snapshot();
+	set_status(L"已清除 Cookies");
+}
+
+static void on_update_ytdl_cb(void *ctx)
+{
+	(void)ctx;
+	if (g_app.updating_ytdl)
+		return;
+	g_app.updating_ytdl = true;
+	refresh_settings_snapshot();
+	if (!win_importer_update_ytdl(g_app.hwnd)) {
+		g_app.updating_ytdl = false;
+		refresh_settings_snapshot();
+		set_status(L"无法启动解析组件更新线程");
+		return;
+	}
+	set_status(L"正在后台更新 yt-dlp...");
+}
+
+static void open_settings_window(void)
+{
+	struct win_settings_info info;
+	struct win_settings_callbacks cbs = { 0 };
+
+	build_settings_info(&info);
+	cbs.on_changed = on_settings_changed;
+	cbs.on_speed_changed = on_speed_changed;
+	cbs.on_keep_screen_changed = on_keep_screen_changed;
+	cbs.on_sleep_timer_select = on_sleep_timer_select;
+	cbs.on_import_local_audio = on_import_local_cb;
+	cbs.on_clear_temp_cache = on_clear_temp_cache_cb;
+	cbs.on_import_cookies = on_import_cookies_cb;
+	cbs.on_clear_cookies = on_clear_cookies_cb;
+	cbs.on_update_ytdl = on_update_ytdl_cb;
+	win_settings_open(g_app.hwnd, &g_app.gfx, &g_app.cfg, &info, &cbs);
 }
 
 /* ---------- 布局计算 ---------- */
@@ -591,7 +1088,6 @@ static void compute_layout(float w, float h)
 					   28.0f, 28.0f);
 	g_app.rc_brand_text = win_d2d_rect(52.0f, 0.0f, 160.0f, TITLEBAR_H);
 
-	/* 右上角 GM3 正圆窗口控制按钮 + 全跑道导入主按钮 */
 	g_app.rc_close = win_d2d_rect(w - 14.0f - cap_sz, cap_y,
 				      cap_sz, cap_sz);
 	g_app.rc_max = win_d2d_rect(g_app.rc_close.left - cap_gap - cap_sz,
@@ -602,7 +1098,6 @@ static void compute_layout(float w, float h)
 				       (TITLEBAR_H - imp_h) * 0.5f,
 				       imp_w, imp_h);
 
-	/* 底部 M3 Expressive 播放卡片与上方曲库卡片 */
 	g_app.rc_bottom = win_d2d_rect(pad, h - pad - bottom_h,
 				       w - pad * 2.0f, bottom_h);
 	g_app.rc_list_panel = win_d2d_rect(
@@ -622,7 +1117,6 @@ static void compute_layout(float w, float h)
 	if (g_app.scroll_y < 0.0f)
 		g_app.scroll_y = 0.0f;
 
-	/* 底部卡片内部排布 */
 	y = g_app.rc_bottom.top + 14.0f;
 	g_app.rc_time = win_d2d_rect(g_app.rc_bottom.right - 18.0f - 108.0f, y,
 				     108.0f, 24.0f);
@@ -635,7 +1129,6 @@ static void compute_layout(float w, float h)
 				     w - pad * 2.0f - 32.0f, 26.0f);
 	y += 32.0f;
 
-	/* 播放控制行：38x38 正圆上一首 / 44x44 正圆主播放 / 38x38 正圆下一首 */
 	g_app.rc_prev = win_d2d_rect(g_app.rc_bottom.left + 18.0f, y + 3.0f,
 				     38.0f, 38.0f);
 	g_app.rc_play = win_d2d_rect(g_app.rc_prev.right + 10.0f, y,
@@ -652,10 +1145,13 @@ static void compute_layout(float w, float h)
 					     w - pad * 2.0f - 36.0f, 22.0f);
 		y += 28.0f;
 	}
-	g_app.rc_status = win_d2d_rect(g_app.rc_bottom.left + 18.0f, y,
-				       w - pad * 2.0f - 36.0f, 20.0f);
+	g_app.rc_status_badge = win_d2d_rect(
+		g_app.rc_bottom.right - 18.0f - 170.0f, y, 170.0f, 20.0f);
+	g_app.rc_status = win_d2d_rect(
+		g_app.rc_bottom.left + 18.0f, y,
+		(g_app.rc_status_badge.left - (g_app.rc_bottom.left + 18.0f)) -
+		8.0f, 20.0f);
 
-	/* 播放模式浮层菜单向上展开在 rc_mode 正上方 */
 	menu_x = g_app.rc_mode.left;
 	if (menu_x + menu_w > w - pad)
 		menu_x = w - pad - menu_w;
@@ -664,6 +1160,38 @@ static void compute_layout(float w, float h)
 	g_app.rc_mode_menu = win_d2d_rect(menu_x,
 					  g_app.rc_mode.top - 8.0f - menu_h,
 					  menu_w, menu_h);
+}
+
+static D2D1_RECT_F row_more_rect(float ry, float rw)
+{
+	float rx = g_app.rc_list_inner.left + rw - 8.0f - ROW_MORE_SZ;
+
+	return win_d2d_rect(rx, ry + (ROW_H - ROW_MORE_SZ) * 0.5f,
+			    ROW_MORE_SZ, ROW_MORE_SZ);
+}
+
+static void open_track_menu(int idx, float ax, float ay)
+{
+	float mh = TRACK_MENU_ITEMS * TRACK_MENU_ITEM_H + TRACK_MENU_PAD * 2.0f;
+	float mx = ax;
+	float my = ay;
+
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	if (mx + TRACK_MENU_W > g_app.win_w - 12.0f)
+		mx = g_app.win_w - 12.0f - TRACK_MENU_W;
+	if (mx < 12.0f)
+		mx = 12.0f;
+	if (my + mh > g_app.win_h - 12.0f)
+		my = g_app.win_h - 12.0f - mh;
+	if (my < TITLEBAR_H + 8.0f)
+		my = TITLEBAR_H + 8.0f;
+
+	g_app.mode_menu_open = false;
+	g_app.track_menu_open = true;
+	g_app.track_menu_idx = idx;
+	g_app.rc_track_menu = win_d2d_rect(mx, my, TRACK_MENU_W, mh);
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
 /* ---------- 渲染目标与 M3 绘制 ---------- */
@@ -777,7 +1305,6 @@ static void paint_titlebar(void)
 	D2D1_POINT_2F l0 = { 0.0f, TITLEBAR_H - 0.5f };
 	D2D1_POINT_2F l1 = { g_app.win_w, TITLEBAR_H - 0.5f };
 
-	/* 聚焦与失焦始终使用同一半透明 Monet surface_container */
 	ID2D1SolidColorBrush_SetColor(g_app.br, &g_app.pal.panel_titlebar);
 	ID2D1HwndRenderTarget_FillRectangle(g_app.rt, &g_app.rc_titlebar,
 					    (ID2D1Brush *)g_app.br);
@@ -786,7 +1313,6 @@ static void paint_titlebar(void)
 	ID2D1HwndRenderTarget_DrawLine(g_app.rt, l0, l1, (ID2D1Brush *)g_app.br,
 				       1.0f, NULL);
 
-	/* 左侧品牌圆标与句首大写标题 */
 	win_draw_circle_fill(g_app.rt, g_app.br, g_app.rc_brand_icon,
 			     g_app.pal.primary_container);
 	win_draw_icon_note(g_app.rt, &g_app.gfx, g_app.br, g_app.rc_brand_icon,
@@ -795,7 +1321,6 @@ static void paint_titlebar(void)
 		      g_app.rc_brand_text, g_app.pal.on_surface,
 		      DWRITE_TEXT_ALIGNMENT_LEADING);
 
-	/* 右侧全跑道 M3 Filled 导入主按钮 */
 	win_draw_pill_fill(g_app.rt, g_app.br, imp_rc, g_app.pal.primary);
 	if (imp_prs)
 		win_draw_pill_fill(g_app.rt, g_app.br, imp_rc,
@@ -819,11 +1344,28 @@ static void paint_titlebar(void)
 static void paint_track_row(int i, int cur, float ry, float rw)
 {
 	D2D1_RECT_F rc = win_d2d_rect(g_app.rc_list_inner.left, ry, rw, ROW_H);
+	D2D1_RECT_F more_rc = row_more_rect(ry, rw);
 	D2D1_RECT_F trc = rc;
 	D2D1_COLOR_F fg = g_app.pal.on_surface;
+	D2D1_COLOR_F more_fg = g_app.pal.on_surface_variant;
 	IDWriteTextFormat *fmt = g_app.gfx.fmt_regular;
+	bool dragging_me = g_app.drag_active && g_app.drag_cand_idx == i;
+	bool more_hov = g_app.hover_kind == HIT_ROW_MORE &&
+			g_app.hover_idx == i;
+	bool row_hov = (g_app.hover_kind == HIT_ROW ||
+			g_app.hover_kind == HIT_ROW_MORE) &&
+		       g_app.hover_idx == i;
 
-	if (i == cur) {
+	if (dragging_me) {
+		D2D1_COLOR_F dbg = g_app.pal.primary_container;
+
+		dbg.a = 0.72f;
+		win_draw_pill_fill(g_app.rt, g_app.br, rc, dbg);
+		fg = g_app.pal.on_primary_container;
+		more_fg = fg;
+		fmt = g_app.gfx.fmt_label;
+		trc.left += 16.0f;
+	} else if (i == cur) {
 		D2D1_COLOR_F sel = g_app.pal.secondary_container;
 		D2D1_RECT_F ic = win_d2d_rect(rc.left + 12.0f, rc.top,
 					      20.0f, ROW_H);
@@ -831,6 +1373,7 @@ static void paint_track_row(int i, int cur, float ry, float rw)
 		sel.a = 0.88f;
 		win_draw_pill_fill(g_app.rt, g_app.br, rc, sel);
 		fg = g_app.pal.on_secondary_container;
+		more_fg = fg;
 		fmt = g_app.gfx.fmt_label;
 		win_draw_icon_note(g_app.rt, &g_app.gfx, g_app.br, ic, fg);
 		trc.left += 38.0f;
@@ -838,15 +1381,27 @@ static void paint_track_row(int i, int cur, float ry, float rw)
 		if (g_app.press_kind == HIT_ROW && g_app.press_idx == i)
 			win_draw_pill_fill(g_app.rt, g_app.br, rc,
 					   g_app.pal.state_pressed);
-		else if (g_app.hover_kind == HIT_ROW && g_app.hover_idx == i)
+		else if (row_hov)
 			win_draw_pill_fill(g_app.rt, g_app.br, rc,
 					   g_app.pal.state_hover);
 		trc.left += 16.0f;
 	}
 	paint_ripples_for_rect(rc);
-	trc.right -= 16.0f;
+	trc.right = more_rc.left - 8.0f;
 	win_draw_text(g_app.rt, g_app.br, fmt, g_app.tracks[i].title, trc, fg,
 		      DWRITE_TEXT_ALIGNMENT_LEADING);
+
+	/* 行尾三点更多按钮（悬停、当前播放或已打开该行菜单时更醒目） */
+	if (more_hov)
+		win_draw_circle_fill(g_app.rt, g_app.br, more_rc,
+				     g_app.pal.state_pressed);
+	else if (g_app.track_menu_open && g_app.track_menu_idx == i)
+		win_draw_circle_fill(g_app.rt, g_app.br, more_rc,
+				     g_app.pal.state_hover);
+	if (!row_hov && i != cur &&
+	    !(g_app.track_menu_open && g_app.track_menu_idx == i))
+		more_fg.a = 0.55f;
+	win_draw_icon_more(g_app.rt, g_app.br, more_rc, more_fg);
 }
 
 static void paint_track_list(void)
@@ -869,7 +1424,7 @@ static void paint_track_list(void)
 
 	if (g_app.track_count == 0) {
 		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_regular,
-			      L"曲库为空：复制视频链接后点击右上角“导入”",
+			      L"曲库为空：点击右上角“导入”粘贴链接或导入本地音频",
 			      g_app.rc_list_inner,
 			      g_app.pal.on_surface_variant,
 			      DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -883,6 +1438,26 @@ static void paint_track_list(void)
 		if (ry > g_app.rc_list_inner.bottom)
 			break;
 		paint_track_row(i, cur, ry, rw);
+	}
+
+	/* 拖拽排序目标插入线 */
+	if (g_app.drag_active && g_app.drag_target_idx >= 0 &&
+	    g_app.drag_target_idx != g_app.drag_cand_idx) {
+		float rw = row_w - (g_app.max_scroll > 0.0f ? 10.0f : 0.0f);
+		float line_y = y0 + (float)g_app.drag_target_idx *
+			       (ROW_H + ROW_GAP) - ROW_GAP * 0.5f;
+		D2D1_POINT_2F p0 = { g_app.rc_list_inner.left + 8.0f, line_y };
+		D2D1_POINT_2F p1 = { g_app.rc_list_inner.left + rw - 8.0f,
+				     line_y };
+
+		if (g_app.drag_target_idx > g_app.drag_cand_idx)
+			line_y += ROW_H + ROW_GAP;
+		p0.y = line_y;
+		p1.y = line_y;
+		ID2D1SolidColorBrush_SetColor(g_app.br, &g_app.pal.primary);
+		ID2D1HwndRenderTarget_DrawLine(
+			g_app.rt, p0, p1, (ID2D1Brush *)g_app.br, 2.6f,
+			g_app.gfx.stroke_round);
 	}
 
 	if (g_app.max_scroll > 0.0f) {
@@ -945,7 +1520,6 @@ static void paint_control_row(void)
 	D2D1_RECT_F ic;
 	D2D1_RECT_F tx;
 
-	/* 上一首 / 主播放(正圆 Primary) / 下一首 */
 	paint_tonal_circle_btn(g_app.rc_prev, HIT_PREV);
 	win_draw_icon_prev(g_app.rt, g_app.gfx.d2d, g_app.br,
 			   g_app.press_kind == HIT_PREV
@@ -975,7 +1549,6 @@ static void paint_control_row(void)
 			   : g_app.rc_next,
 			   g_app.pal.on_secondary_container);
 
-	/* 播放模式全跑道胶囊选择器（点击弹出自绘 M3 菜单） */
 	mode_bg.a = g_app.mode_menu_open ? 0.95f : 0.78f;
 	win_draw_pill_fill(g_app.rt, g_app.br, mode_rc, mode_bg);
 	if (mode_prs)
@@ -1001,7 +1574,6 @@ static void paint_control_row(void)
 	win_draw_icon_chevron(g_app.rt, &g_app.gfx, g_app.br, ic, mode_fg,
 			      g_app.mode_menu_open);
 
-	/* 设置全跑道 Tonal 胶囊按钮 */
 	win_draw_pill_fill(g_app.rt, g_app.br, set_rc,
 			   g_app.pal.secondary_container);
 	if (set_prs)
@@ -1030,6 +1602,7 @@ static void paint_bottom_panel(void)
 	double frac = 0.0;
 	int64_t show_pos = g_app.last_pos;
 	wchar_t a[16], b[16], tbuf[40];
+	wchar_t badge[64] = { 0 };
 	D2D1_COLOR_F bdr = g_app.pal.outline_variant;
 	D2D1_RECT_F trc = g_app.rc_title;
 
@@ -1097,6 +1670,31 @@ static void paint_bottom_panel(void)
 	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_small, g_app.status,
 		      g_app.rc_status, g_app.pal.on_surface_variant,
 		      DWRITE_TEXT_ALIGNMENT_LEADING);
+
+	/* 右下角显示倍速 / 睡眠定时实时状态徽标 */
+	if (fabs(g_app.cfg.playback_speed - 1.0) > 0.01 &&
+	    g_app.sleep_remaining_sec > 0) {
+		wchar_t sbuf[16];
+
+		format_speed_label(sbuf, 16, g_app.cfg.playback_speed);
+		_snwprintf(badge, 64, L"%ls · 定时 %02d:%02d", sbuf,
+			   g_app.sleep_remaining_sec / 60,
+			   g_app.sleep_remaining_sec % 60);
+	} else if (g_app.sleep_remaining_sec > 0) {
+		_snwprintf(badge, 64, L"定时 %02d:%02d",
+			   g_app.sleep_remaining_sec / 60,
+			   g_app.sleep_remaining_sec % 60);
+	} else if (fabs(g_app.cfg.playback_speed - 1.0) > 0.01) {
+		wchar_t sbuf[16];
+
+		format_speed_label(sbuf, 16, g_app.cfg.playback_speed);
+		_snwprintf(badge, 64, L"倍速 %ls", sbuf);
+	}
+	badge[63] = L'\0';
+	if (badge[0])
+		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_small, badge,
+			      g_app.rc_status_badge, g_app.pal.primary,
+			      DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
 static void paint_mode_menu(void)
@@ -1184,6 +1782,58 @@ static void paint_mode_menu(void)
 	ID2D1HwndRenderTarget_PopAxisAlignedClip(g_app.rt);
 }
 
+static bool track_menu_item_enabled(int item)
+{
+	if (item == 3)
+		return g_app.track_menu_idx > 0;
+	if (item == 4)
+		return g_app.track_menu_idx >= 0 &&
+		       g_app.track_menu_idx + 1 < g_app.track_count;
+	return true;
+}
+
+static void paint_track_menu(void)
+{
+	D2D1_RECT_F mrc = g_app.rc_track_menu;
+	D2D1_COLOR_F bdr = g_app.pal.outline_variant;
+	int i;
+
+	if (!g_app.track_menu_open)
+		return;
+	win_draw_soft_shadow(g_app.rt, g_app.br, mrc, 16.0f,
+			     g_app.cfg.mode == WIN_THEME_DARK);
+	win_draw_round_fill(g_app.rt, g_app.br, mrc, 16.0f, g_app.pal.menu_bg);
+	win_draw_round_stroke(g_app.rt, g_app.br, mrc, 16.0f, 1.0f, bdr);
+
+	for (i = 0; i < TRACK_MENU_ITEMS; ++i) {
+		float iy = mrc.top + TRACK_MENU_PAD +
+			   (float)i * TRACK_MENU_ITEM_H;
+		D2D1_RECT_F irc = win_d2d_rect(
+			mrc.left + TRACK_MENU_PAD, iy + 2.0f,
+			(mrc.right - mrc.left) - TRACK_MENU_PAD * 2.0f,
+			TRACK_MENU_ITEM_H - 4.0f);
+		bool en = track_menu_item_enabled(i);
+		bool hov = en && g_app.hover_kind == HIT_TRACK_MENU_ITEM &&
+			   g_app.hover_idx == i;
+		D2D1_COLOR_F fg = (i == 5) ? g_app.pal.error
+					   : g_app.pal.on_surface;
+		D2D1_RECT_F tx = irc;
+
+		if (!en)
+			fg.a = 0.38f;
+		if (hov)
+			win_draw_round_fill(g_app.rt, g_app.br, irc, 10.0f,
+					    g_app.pal.state_hover);
+		tx.left += 12.0f;
+		tx.right -= 12.0f;
+		win_draw_text(g_app.rt, g_app.br,
+			      i == 5 ? g_app.gfx.fmt_label
+				     : g_app.gfx.fmt_regular,
+			      track_menu_labels[i], tx, fg,
+			      DWRITE_TEXT_ALIGNMENT_LEADING);
+	}
+}
+
 static void paint_main(void)
 {
 	RECT cr;
@@ -1205,6 +1855,7 @@ static void paint_main(void)
 	paint_track_list();
 	paint_bottom_panel();
 	paint_mode_menu();
+	paint_track_menu();
 	hr = ID2D1HwndRenderTarget_EndDraw(g_app.rt, NULL, NULL);
 	if (hr == (HRESULT)D2DERR_RECREATE_TARGET)
 		discard_rt();
@@ -1216,7 +1867,19 @@ static enum ui_hit hit_test(float x, float y, int *out_idx)
 {
 	if (out_idx)
 		*out_idx = -1;
-	/* 顶层浮层菜单优先命中，拦截底层控件交互 */
+	/* 顶层曲目操作菜单与播放模式菜单优先命中 */
+	if (g_app.track_menu_open &&
+	    win_pt_in_rect(x, y, g_app.rc_track_menu)) {
+		float ry = y - (g_app.rc_track_menu.top + TRACK_MENU_PAD);
+		int idx = (int)floorf(ry / TRACK_MENU_ITEM_H);
+
+		if (idx >= 0 && idx < TRACK_MENU_ITEMS) {
+			if (out_idx)
+				*out_idx = idx;
+			return HIT_TRACK_MENU_ITEM;
+		}
+		return HIT_TRACK_MENU_BG;
+	}
 	if (g_app.mode_menu_open && win_pt_in_rect(x, y, g_app.rc_mode_menu)) {
 		float ry = y - (g_app.rc_mode_menu.top + MENU_PAD);
 		int idx = (int)floorf(ry / MENU_ITEM_H);
@@ -1253,26 +1916,21 @@ static enum ui_hit hit_test(float x, float y, int *out_idx)
 		int idx = (int)(ry / (ROW_H + ROW_GAP));
 
 		if (idx >= 0 && idx < g_app.track_count) {
+			float row_y = g_app.rc_list_inner.top - g_app.scroll_y +
+				      (float)idx * (ROW_H + ROW_GAP);
+			float rw = (g_app.rc_list_inner.right -
+				    g_app.rc_list_inner.left) -
+				   (g_app.max_scroll > 0.0f ? 10.0f : 0.0f);
+			D2D1_RECT_F mrc = row_more_rect(row_y, rw);
+
 			if (out_idx)
 				*out_idx = idx;
+			if (win_pt_in_circle(x, y, mrc))
+				return HIT_ROW_MORE;
 			return HIT_ROW;
 		}
 	}
 	return HIT_NONE;
-}
-
-static void on_settings_changed(bool wp_changed, void *ctx)
-{
-	(void)ctx;
-	win_palette_compute(&g_app.cfg, &g_app.pal);
-	win_settings_save(&g_app.cfg);
-	if (wp_changed) {
-		request_wallpaper_async();
-		set_status(g_app.cfg.wallpaper[0]
-			   ? L"已设置壁纸并提取 Monet 动态配色"
-			   : L"已清除壁纸");
-	}
-	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
 static double seek_frac_from_x(float x)
@@ -1327,7 +1985,45 @@ static void trigger_button_ripple(enum ui_hit h, int idx, float x, float y)
 	}
 }
 
-static void execute_hit_action(enum ui_hit h, int idx)
+static void execute_track_menu_action(int item)
+{
+	int target = g_app.track_menu_idx;
+
+	g_app.track_menu_open = false;
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+	if (target < 0 || target >= g_app.track_count)
+		return;
+	switch (item) {
+	case 0:
+		do_rename_track(target);
+		break;
+	case 1:
+		do_export_track(target);
+		break;
+	case 2:
+		do_reveal_track(target);
+		break;
+	case 3:
+		if (target > 0) {
+			do_move_track(target, target - 1);
+			set_status(L"已上移曲目");
+		}
+		break;
+	case 4:
+		if (target + 1 < g_app.track_count) {
+			do_move_track(target, target + 1);
+			set_status(L"已下移曲目");
+		}
+		break;
+	case 5:
+		do_delete_track(target);
+		break;
+	default:
+		break;
+	}
+}
+
+static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 {
 	switch (h) {
 	case HIT_CLOSE:
@@ -1341,17 +2037,21 @@ static void execute_hit_action(enum ui_hit h, int idx)
 		ShowWindow(g_app.hwnd, SW_MINIMIZE);
 		return;
 	case HIT_IMPORT:
-		start_import_from_clipboard();
+		start_import_from_clipboard(true);
 		return;
-	case HIT_PREV:
-		play_track(prev_track(find_track(g_app.playing)));
+	case HIT_PREV: {
+		int prv = win_queue_prev(&g_app.queue);
+
+		if (prv >= 0)
+			play_track(prv);
 		return;
+	}
 	case HIT_PLAY:
 		if (!g_app.playing[0]) {
 			if (g_app.track_count > 0)
 				play_track(0);
 			else
-				set_status(L"曲库为空，请先复制链接再导入");
+				set_status(L"曲库为空，请先点击右上角“导入”");
 		} else {
 			win_player_toggle();
 			sync_anim_timer();
@@ -1359,7 +2059,7 @@ static void execute_hit_action(enum ui_hit h, int idx)
 		}
 		return;
 	case HIT_NEXT: {
-		int nxt = next_track(find_track(g_app.playing));
+		int nxt = win_queue_next(&g_app.queue, false);
 
 		if (nxt < 0)
 			set_status(L"已经是最后一首");
@@ -1368,13 +2068,16 @@ static void execute_hit_action(enum ui_hit h, int idx)
 		return;
 	}
 	case HIT_MODE:
+		g_app.track_menu_open = false;
 		g_app.mode_menu_open = !g_app.mode_menu_open;
 		sync_anim_timer();
 		InvalidateRect(g_app.hwnd, NULL, FALSE);
 		return;
 	case HIT_SETTINGS:
-		win_settings_open(g_app.hwnd, &g_app.gfx, &g_app.cfg,
-				  on_settings_changed, NULL);
+		open_settings_window();
+		return;
+	case HIT_ROW_MORE:
+		open_track_menu(idx, x - TRACK_MENU_W + 20.0f, y + 8.0f);
 		return;
 	case HIT_ROW:
 		play_track(idx);
@@ -1389,9 +2092,25 @@ static void handle_lbutton_down(float x, float y)
 	int idx = -1;
 	enum ui_hit h = hit_test(x, y, &idx);
 
+	if (g_app.track_menu_open) {
+		if (h == HIT_TRACK_MENU_ITEM && idx >= 0 &&
+		    idx < TRACK_MENU_ITEMS) {
+			if (track_menu_item_enabled(idx))
+				execute_track_menu_action(idx);
+			return;
+		}
+		if (h == HIT_TRACK_MENU_BG)
+			return;
+		g_app.track_menu_open = false;
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+		return;
+	}
+
 	if (g_app.mode_menu_open) {
 		if (h == HIT_MENU_ITEM && idx >= 0 && idx < 4) {
 			g_app.cfg.play_mode = idx;
+			win_queue_set_mode(&g_app.queue,
+					   (enum win_play_mode)idx);
 			win_settings_save(&g_app.cfg);
 			g_app.mode_menu_open = false;
 			sync_anim_timer();
@@ -1403,9 +2122,6 @@ static void handle_lbutton_down(float x, float y)
 		g_app.mode_menu_open = false;
 		sync_anim_timer();
 		InvalidateRect(g_app.hwnd, NULL, FALSE);
-		/* 点击外部仅收起浮层菜单，不误触底层控件 */
-		if (h != HIT_MODE)
-			return;
 		return;
 	}
 
@@ -1420,6 +2136,11 @@ static void handle_lbutton_down(float x, float y)
 
 	g_app.press_kind = h;
 	g_app.press_idx = idx;
+	g_app.drag_cand_idx = (h == HIT_ROW) ? idx : -1;
+	g_app.drag_start_y = y;
+	g_app.drag_active = false;
+	g_app.drag_target_idx = idx;
+
 	trigger_button_ripple(h, idx, x, y);
 	if (h != HIT_NONE) {
 		SetCapture(g_app.hwnd);
@@ -1449,12 +2170,30 @@ static void handle_lbutton_up(float x, float y)
 
 	if (g_app.press_kind == HIT_NONE)
 		return;
-	h = hit_test(x, y, &idx);
 	ReleaseCapture();
-	if (h == g_app.press_kind && (h != HIT_ROW || idx == g_app.press_idx))
-		execute_hit_action(h, idx);
+	if (g_app.drag_active) {
+		int from = g_app.drag_cand_idx;
+		int to = g_app.drag_target_idx;
+
+		g_app.drag_active = false;
+		g_app.drag_cand_idx = -1;
+		g_app.press_kind = HIT_NONE;
+		g_app.press_idx = -1;
+		if (from >= 0 && to >= 0 && from != to) {
+			do_move_track(from, to);
+			set_status(L"已调整曲目顺序");
+		}
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+		return;
+	}
+
+	h = hit_test(x, y, &idx);
+	if (h == g_app.press_kind &&
+	    ((h != HIT_ROW && h != HIT_ROW_MORE) || idx == g_app.press_idx))
+		execute_hit_action(h, idx, x, y);
 	g_app.press_kind = HIT_NONE;
 	g_app.press_idx = -1;
+	g_app.drag_cand_idx = -1;
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
@@ -1610,8 +2349,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	}
 	case WM_ACTIVATE:
-		if (LOWORD(wp) == WA_INACTIVE && g_app.mode_menu_open) {
+		if (LOWORD(wp) == WA_INACTIVE &&
+		    (g_app.mode_menu_open || g_app.track_menu_open)) {
 			g_app.mode_menu_open = false;
+			g_app.track_menu_open = false;
 			sync_anim_timer();
 			InvalidateRect(hwnd, NULL, FALSE);
 		}
@@ -1654,6 +2395,38 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
 		}
+		if (g_app.press_kind == HIT_ROW && g_app.drag_cand_idx >= 0 &&
+		    g_app.track_count > 1) {
+			if (!g_app.drag_active &&
+			    fabsf(y - g_app.drag_start_y) >= DRAG_THRESHOLD_DIP)
+				g_app.drag_active = true;
+			if (g_app.drag_active) {
+				float ry = (y - g_app.rc_list_inner.top) +
+					   g_app.scroll_y;
+				int ti = (int)(ry / (ROW_H + ROW_GAP));
+
+				if (ti < 0)
+					ti = 0;
+				if (ti >= g_app.track_count)
+					ti = g_app.track_count - 1;
+				g_app.drag_target_idx = ti;
+				if (y < g_app.rc_list_inner.top + 24.0f &&
+				    g_app.scroll_y > 0.0f) {
+					g_app.scroll_y -= 10.0f;
+					if (g_app.scroll_y < 0.0f)
+						g_app.scroll_y = 0.0f;
+				} else if (y > g_app.rc_list_inner.bottom -
+					       24.0f &&
+					   g_app.scroll_y < g_app.max_scroll) {
+					g_app.scroll_y += 10.0f;
+					if (g_app.scroll_y > g_app.max_scroll)
+						g_app.scroll_y =
+							g_app.max_scroll;
+				}
+				InvalidateRect(hwnd, NULL, FALSE);
+				return 0;
+			}
+		}
 		nh = hit_test(x, y, &idx);
 		if (nh != g_app.hover_kind || idx != g_app.hover_idx) {
 			g_app.hover_kind = nh;
@@ -1670,6 +2443,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			InvalidateRect(hwnd, NULL, FALSE);
 		}
 		return 0;
+	case WM_CAPTURECHANGED:
+		/* 意外失去鼠标捕获时安全复位拖动状态与静音，防止永久静音 */
+		if (g_app.seek_dragging) {
+			g_app.seek_dragging = false;
+			win_player_set_mute(false);
+		}
+		if (g_app.drag_active || g_app.press_kind != HIT_NONE) {
+			g_app.drag_active = false;
+			g_app.drag_cand_idx = -1;
+			g_app.press_kind = HIT_NONE;
+			g_app.press_idx = -1;
+		}
+		InvalidateRect(hwnd, NULL, FALSE);
+		return 0;
 	case WM_LBUTTONDOWN:
 		sc = dpi_scale(hwnd);
 		handle_lbutton_down((float)GET_X_LPARAM(lp) / sc,
@@ -1682,23 +2469,30 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	case WM_RBUTTONUP: {
 		int idx = -1;
+		float x, y;
+		enum ui_hit h;
 
-		if (g_app.mode_menu_open) {
+		if (g_app.mode_menu_open || g_app.track_menu_open) {
 			g_app.mode_menu_open = false;
+			g_app.track_menu_open = false;
 			sync_anim_timer();
 			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
 		}
 		sc = dpi_scale(hwnd);
-		if (hit_test((float)GET_X_LPARAM(lp) / sc,
-			     (float)GET_Y_LPARAM(lp) / sc, &idx) == HIT_ROW)
-			do_rename_track(idx);
+		x = (float)GET_X_LPARAM(lp) / sc;
+		y = (float)GET_Y_LPARAM(lp) / sc;
+		h = hit_test(x, y, &idx);
+		if (h == HIT_ROW || h == HIT_ROW_MORE)
+			open_track_menu(idx, x, y);
+		else if (h == HIT_IMPORT)
+			open_import_dialog_flow();
 		return 0;
 	}
 	case WM_MOUSEWHEEL: {
 		short delta = GET_WHEEL_DELTA_WPARAM(wp);
 
-		if (g_app.mode_menu_open)
+		if (g_app.mode_menu_open || g_app.track_menu_open)
 			return 0;
 		g_app.scroll_y -= ((float)delta / 120.0f) * (ROW_H * 2.0f);
 		if (g_app.scroll_y < 0.0f)
@@ -1709,8 +2503,19 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	}
 	case WM_KEYDOWN:
-		if (wp == VK_ESCAPE && g_app.mode_menu_open) {
+		if (wp == VK_ESCAPE && g_app.drag_active) {
+			g_app.drag_active = false;
+			g_app.drag_cand_idx = -1;
+			g_app.press_kind = HIT_NONE;
+			g_app.press_idx = -1;
+			ReleaseCapture();
+			InvalidateRect(hwnd, NULL, FALSE);
+			return 0;
+		}
+		if (wp == VK_ESCAPE &&
+		    (g_app.mode_menu_open || g_app.track_menu_open)) {
 			g_app.mode_menu_open = false;
+			g_app.track_menu_open = false;
 			sync_anim_timer();
 			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
@@ -1726,13 +2531,28 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			return 0;
 		}
 		if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-			start_import_from_clipboard();
+			start_import_from_clipboard(false);
 			return 0;
 		}
 		return 0;
 	case WM_TIMER:
 		if (wp == TIMER_ANIM_ID) {
 			step_animations();
+			return 0;
+		}
+		if (wp == TIMER_SLEEP_ID) {
+			if (g_app.sleep_remaining_sec > 0)
+				--g_app.sleep_remaining_sec;
+			if (g_app.sleep_remaining_sec <= 0) {
+				KillTimer(hwnd, TIMER_SLEEP_ID);
+				g_app.sleep_remaining_sec = 0;
+				g_app.sleep_selected_min = 0;
+				win_player_pause();
+				sync_anim_timer();
+				set_status(L"定时停止已触发，已暂停播放");
+			}
+			refresh_settings_snapshot();
+			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
 		}
 		if (wp == TIMER_TICK_ID && g_app.playing[0]) {
@@ -1748,6 +2568,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	case WM_APP_PLAYER_EOS:
 		handle_eos((uintptr_t)wp);
+		return 0;
+	case WM_APP_PLAYER_READY:
+		win_player_on_ready((uintptr_t)wp);
 		return 0;
 	case WM_APP_IMPORT_PROGRESS: {
 		struct win_import_prog *ev = (struct win_import_prog *)lp;
@@ -1780,10 +2603,21 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		return 0;
 	}
+	case WM_APP_YTDL_UPDATE_DONE: {
+		wchar_t *umsg = (wchar_t *)lp;
+
+		g_app.updating_ytdl = false;
+		set_status(umsg ? umsg : L"解析组件更新结束");
+		free(umsg);
+		refresh_settings_snapshot();
+		return 0;
+	}
 	case WM_DESTROY:
 		KillTimer(hwnd, TIMER_TICK_ID);
+		KillTimer(hwnd, TIMER_SLEEP_ID);
 		if (g_app.anim_timer_on)
 			KillTimer(hwnd, TIMER_ANIM_ID);
+		apply_keep_screen_on(false);
 		win_settings_close();
 		discard_rt();
 		PostQuitMessage(0);
@@ -1825,7 +2659,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	SetProcessDpiAwarenessContext(
 		DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-	single_mtx = CreateMutexW(NULL, FALSE, L"Local\\dev.lumigtk.app");
+	single_mtx = CreateMutexW(NULL, FALSE, SINGLE_MUTEX_NAME);
 	if (single_mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
 		activate_existing_instance();
 		CloseHandle(single_mtx);
@@ -1845,12 +2679,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 		return 1;
 	}
 
+	win_queue_init(&g_app.queue);
 	win_settings_load(&g_app.cfg);
 	win_palette_compute(&g_app.cfg, &g_app.pal);
+	apply_keep_screen_on(g_app.cfg.keep_screen_on);
 	scan_library();
+	win_queue_set_mode(&g_app.queue,
+			   (enum win_play_mode)(g_app.cfg.play_mode & 3));
 	_snwprintf(g_app.status, 512, L"%ls",
 		   g_app.track_count == 0
-		   ? L"曲库为空：复制视频链接后点击右上角“导入”"
+		   ? L"曲库为空：点击右上角“导入”粘贴链接或导入本地音频"
 		   : L"就绪");
 
 	wc.cbSize = sizeof(wc);
@@ -1873,6 +2711,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 		0, MAIN_WND_CLASS, L"LumiGTK", WS_OVERLAPPEDWINDOW,
 		sx, sy, win_w, win_h, NULL, NULL, inst, NULL);
 	if (!g_app.hwnd) {
+		win_queue_free(&g_app.queue);
 		win_gfx_shutdown(&g_app.gfx);
 		CoUninitialize();
 		if (single_mtx)
@@ -1890,6 +2729,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	request_wallpaper_async();
 	if (!win_player_init(g_app.hwnd))
 		set_status(L"音频播放器初始化失败");
+	else
+		win_player_set_speed((float)g_app.cfg.playback_speed);
 
 	ShowWindow(g_app.hwnd, show);
 	UpdateWindow(g_app.hwnd);
@@ -1900,7 +2741,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 		DispatchMessageW(&msg);
 	}
 
+	apply_keep_screen_on(false);
 	win_player_shutdown();
+	win_queue_free(&g_app.queue);
 	win_image_free(&g_app.wp_img);
 	free(g_app.tracks);
 	win_gfx_shutdown(&g_app.gfx);

@@ -10,7 +10,8 @@ BUILD_DIR := build/win
 SRCS := src/win32/win_main.c src/win32/win_common.c \
 	src/win32/win_settings.c src/win32/win_player.c \
 	src/win32/win_importer.c src/win32/win_monet.c \
-	src/win32/win_draw.c src/win32/win_dialogs.c
+	src/win32/win_draw.c src/win32/win_dialogs.c \
+	src/win32/win_queue.c src/win32/win_colorpicker.c
 OBJS := $(patsubst src/win32/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 RES := $(BUILD_DIR)/lumigtk.res
 

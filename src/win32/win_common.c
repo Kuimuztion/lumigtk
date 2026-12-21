@@ -622,3 +622,134 @@ bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 	free(all);
 	return ok;
 }
+
+/* ---------- 多格式音频、Cookies 与临时缓存管理 ---------- */
+
+bool win_is_supported_audio(const wchar_t *name)
+{
+	static const wchar_t *const exts[] = {
+		L".flac", L".mp3", L".m4a", L".ogg",
+		L".opus", L".wav", L".aac", NULL,
+	};
+	const wchar_t *dot;
+	int i;
+
+	if (!name || !*name)
+		return false;
+	dot = wcsrchr(name, L'.');
+	if (!dot || dot == name)
+		return false;
+	for (i = 0; exts[i]; ++i) {
+		if (_wcsicmp(dot, exts[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+void win_unique_audio_path(const wchar_t *dir, const wchar_t *base,
+			   const wchar_t *ext, wchar_t *out, size_t cap)
+{
+	const wchar_t *safe_ext = (ext && *ext) ? ext : L"flac";
+	const wchar_t *safe_base = (base && *base) ? base : L"未命名音频";
+	int n = 2;
+
+	if (!dir || !out || cap == 0)
+		return;
+	_snwprintf(out, cap, L"%ls\\%ls.%ls", dir, safe_base, safe_ext);
+	out[cap - 1] = L'\0';
+	while (win_file_exists(out) && n < 10000) {
+		_snwprintf(out, cap, L"%ls\\%ls (%d).%ls",
+			   dir, safe_base, n++, safe_ext);
+		out[cap - 1] = L'\0';
+	}
+}
+
+bool win_import_cookies(const wchar_t *src_path)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t dst[WIN_PATH_CAP];
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+
+	if (!src_path || !win_is_regular_file(src_path))
+		return false;
+	/* 复制前先校验源文件非空，防止用 0 字节文件覆盖已有有效 Cookies */
+	if (!GetFileAttributesExW(src_path, GetFileExInfoStandard, &fad))
+		return false;
+	if (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0)
+		return false;
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return false;
+	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
+	dst[WIN_PATH_CAP - 1] = L'\0';
+	if (_wcsicmp(src_path, dst) == 0)
+		return true;
+	return CopyFileW(src_path, dst, FALSE) != FALSE;
+}
+
+void win_clear_cookies(void)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t dst[WIN_PATH_CAP];
+
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return;
+	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
+	dst[WIN_PATH_CAP - 1] = L'\0';
+	DeleteFileW(dst);
+}
+
+static uint64_t delete_dir_contents(const wchar_t *dir, bool remove_self)
+{
+	wchar_t pat[WIN_PATH_CAP];
+	wchar_t child[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	uint64_t freed = 0;
+
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	pat[WIN_PATH_CAP - 1] = L'\0';
+	h = FindFirstFileW(pat, &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			if (wcscmp(fd.cFileName, L".") == 0 ||
+			    wcscmp(fd.cFileName, L"..") == 0)
+				continue;
+			_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
+				   dir, fd.cFileName);
+			child[WIN_PATH_CAP - 1] = L'\0';
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+				/* 绝不跟踪符号链接/目录联接点，防止误删外部目录 */
+				if (fd.dwFileAttributes &
+				    FILE_ATTRIBUTE_REPARSE_POINT)
+					RemoveDirectoryW(child);
+				else
+					freed += delete_dir_contents(child,
+								     true);
+			} else {
+				uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32)
+					      | (uint64_t)fd.nFileSizeLow;
+
+				if (DeleteFileW(child))
+					freed += sz;
+			}
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+	if (remove_self)
+		RemoveDirectoryW(dir);
+	return freed;
+}
+
+uint64_t win_clear_temp_cache(void)
+{
+	wchar_t root[WIN_PATH_CAP];
+	wchar_t app_tmp[WIN_PATH_CAP];
+
+	if (!get_tmp_root(root, WIN_PATH_CAP))
+		return 0;
+	_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls", root, WIN_APP_NAME);
+	app_tmp[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_file_exists(app_tmp))
+		return 0;
+	return delete_dir_contents(app_tmp, false);
+}

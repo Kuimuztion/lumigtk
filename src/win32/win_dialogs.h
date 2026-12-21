@@ -6,33 +6,62 @@
 #include <windows.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "win_draw.h"
 #include "win_settings.h"
 
-/* 设置发生变更时的回调（wallpaper_changed 表示需要重新异步加载壁纸位图） */
-typedef void (*win_settings_changed_fn)(bool wallpaper_changed, void *ctx);
+/*
+ * struct win_settings_info - 设置窗口展示的实时曲库与运行时状态快照
+ */
+struct win_settings_info {
+	int		track_count;
+	uint64_t	total_library_bytes;
+	int		sleep_remaining_sec;
+	int		sleep_selected_min;
+	bool		has_cookies;
+	bool		updating_ytdl;
+};
+
+/*
+ * struct win_settings_callbacks - 设置窗口向主窗口派发事件的回调集合
+ */
+struct win_settings_callbacks {
+	void	(*on_changed)(bool wallpaper_changed, bool persist, void *ctx);
+	void	(*on_speed_changed)(double speed, void *ctx);
+	void	(*on_keep_screen_changed)(bool keep_on, void *ctx);
+	void	(*on_sleep_timer_select)(int minutes, void *ctx);
+	void	(*on_import_local_audio)(void *ctx);
+	void	(*on_clear_temp_cache)(void *ctx);
+	void	(*on_import_cookies)(void *ctx);
+	void	(*on_clear_cookies)(void *ctx);
+	void	(*on_update_ytdl)(void *ctx);
+	void	*ctx;
+};
 
 /*
  * win_pick_wallpaper - 弹出系统原生文件选择对话框选取壁纸图片
- * @owner: 父窗口句柄，可为 NULL
- * @out:   输出选中的图片宽路径，非 NULL
- * @cap:   输出缓冲区容量（wchar_t 个数）
- *
- * 返回值: true 用户确认选择了文件；false 用户取消或失败。
  */
 bool win_pick_wallpaper(HWND owner, wchar_t *out, size_t cap);
 
 /*
+ * win_pick_local_audio - 弹出系统原生文件选择对话框选取本地音频文件
+ */
+bool win_pick_local_audio(HWND owner, wchar_t *out, size_t cap);
+
+/*
+ * win_pick_cookies_file - 弹出系统原生文件选择对话框选取 cookies.txt
+ */
+bool win_pick_cookies_file(HWND owner, wchar_t *out, size_t cap);
+
+/*
+ * win_pick_export_audio - 弹出系统原生保存对话框导出音频文件副本
+ */
+bool win_pick_export_audio(HWND owner, const wchar_t *default_name,
+			   wchar_t *out, size_t cap);
+
+/*
  * win_open_rename_dialog - 弹出 M3 风格模态重命名对话框
- * @owner:     父窗口句柄，非 NULL
- * @gfx:       全局共享图形工厂，非 NULL
- * @cfg:       当前主题配置（推导 Monet 深浅色板），非 NULL
- * @old_title: 原曲目名（不含 .flac），非 NULL
- * @out_title: 输出用户输入的新名称，非 NULL
- * @cap:       输出缓冲区容量（wchar_t 个数）
- *
- * 返回值: true 用户点击确定或回车；false 用户取消。
  */
 bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 			    const struct win_settings *cfg,
@@ -40,16 +69,39 @@ bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 			    size_t cap);
 
 /*
- * win_settings_open - 打开（或前置已有）Direct2D 设置窗口
- * @owner:      主窗口句柄，非 NULL
- * @gfx:        全局共享图形工厂，非 NULL
- * @cfg:        配置结构体指针（在窗口内直接修改），非 NULL
- * @on_changed: 设置变化时的通知回调，非 NULL
- * @ctx:        透传给 @on_changed 的上下文指针
+ * win_open_delete_dialog - 弹出 M3 风格删除确认模态对话框
+ *
+ * 返回值: true 用户确认删除；false 用户取消。
+ */
+bool win_open_delete_dialog(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const wchar_t *track_title);
+
+/*
+ * win_open_import_dialog - 弹出 M3 风格导入音乐对话框（支持粘贴链接与选择本地音频）
+ * @out_text:       输出用户输入的链接/分享口令文本
+ * @cap:            输出缓冲区容量
+ * @out_pick_local: 若用户点击“本地音频”，置为 true 并返回 false
+ *
+ * 返回值: true 用户点击“开始导入”并提供了文本；false 取消或转本地音频选择。
+ */
+bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    wchar_t *out_text, size_t cap,
+			    bool *out_pick_local);
+
+/*
+ * win_settings_open - 打开（或前置已有）可滚动 Direct2D 设置窗口
  */
 void win_settings_open(HWND owner, struct win_gfx *gfx,
 		       struct win_settings *cfg,
-		       win_settings_changed_fn on_changed, void *ctx);
+		       const struct win_settings_info *info,
+		       const struct win_settings_callbacks *cbs);
+
+/*
+ * win_settings_refresh - 刷新已打开设置窗口的实时统计与状态（如定时倒计时）
+ */
+void win_settings_refresh(const struct win_settings_info *info);
 
 /*
  * win_settings_close - 若设置窗口已打开则关闭之

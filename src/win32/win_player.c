@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * 纯 Win32 音频播放后端：基于系统内置 Media Foundation (MFPlay)。
- * 零第三方依赖；精确解析 FLAC STREAMINFO 时长，通过 PostMessageW 投递 EOS。
+ * 零第三方依赖；精确解析 FLAC STREAMINFO 时长，支持多格式与倍速播放，
+ * 通过 PostMessageW 投递 EOS。
  */
 #define COBJMACROS
 #define CINTERFACE
@@ -12,6 +13,7 @@
 #include <mfapi.h>
 #include <mfplay.h>
 #include <propvarutil.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -47,6 +49,7 @@ static bool initialized;
 static bool mf_started;
 static bool want_play;
 static bool muted;
+static float playback_speed = 1.0f;
 
 /*
  * 解析标准 FLAC STREAMINFO（RFC 9639）获取纳秒级精确时长，
@@ -152,6 +155,9 @@ static void STDMETHODCALLTYPE cb_on_event(IMFPMediaPlayerCallback *self,
 		return;
 	if (hdr->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED)
 		PostMessageW(cb->hwnd, WM_APP_PLAYER_EOS, (WPARAM)cb->gen, 0);
+	else if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET ||
+		 hdr->eEventType == MFP_EVENT_TYPE_PLAY)
+		PostMessageW(cb->hwnd, WM_APP_PLAYER_READY, (WPARAM)cb->gen, 0);
 }
 
 static IMFPMediaPlayerCallbackVtbl mf_cb_vtbl = {
@@ -226,12 +232,10 @@ bool win_player_open(const wchar_t *path)
 	cb->hwnd = target_hwnd;
 	cb->gen = play_gen;
 
-	/* 创建播放器失败：仅释放回调 */
 	hr = MFPCreateMediaPlayer(NULL, FALSE, 0, &cb->iface, NULL, &p);
 	if (FAILED(hr) || !p)
 		goto out_release_cb;
 
-	/* 打开音频文件失败：销毁播放器 */
 	hr = IMFPMediaPlayer_CreateMediaItemFromURL(p, path, TRUE, 0, &item);
 	if (FAILED(hr) || !item)
 		goto out_shutdown_mp;
@@ -246,7 +250,6 @@ bool win_player_open(const wchar_t *path)
 		PropVariantClear(&dur);
 	}
 
-	/* 绑定媒体项失败：释放媒体项后落入销毁播放器 */
 	hr = IMFPMediaPlayer_SetMediaItem(p, item);
 	if (FAILED(hr))
 		goto out_release_item;
@@ -257,10 +260,12 @@ bool win_player_open(const wchar_t *path)
 	if (muted)
 		IMFPMediaPlayer_SetMute(p, TRUE);
 
-	/* 启动播放失败：销毁播放器 */
 	hr = IMFPMediaPlayer_Play(p);
 	if (FAILED(hr))
 		goto out_shutdown_mp;
+
+	if (fabsf(playback_speed - 1.0f) > 0.01f)
+		IMFPMediaPlayer_SetRate(p, playback_speed);
 
 	mp = p;
 	mp_cb = cb;
@@ -268,15 +273,12 @@ bool win_player_open(const wchar_t *path)
 	return true;
 
 out_release_item:
-	/* 释放尚未转交的媒体项 */
 	IMFPMediaItem_Release(item);
 out_shutdown_mp:
-	/* 销毁新建但未就绪的播放器 */
 	IMFPMediaPlayer_Shutdown(p);
 	IMFPMediaPlayer_Release(p);
 	duration_ns = -1;
 out_release_cb:
-	/* 释放回调并返回失败 */
 	IMFPMediaPlayerCallback_Release(&cb->iface);
 	return false;
 }
@@ -290,6 +292,14 @@ void win_player_toggle(void)
 	hr = want_play ? IMFPMediaPlayer_Pause(mp) : IMFPMediaPlayer_Play(mp);
 	if (SUCCEEDED(hr))
 		want_play = !want_play;
+}
+
+void win_player_pause(void)
+{
+	if (!mp || !want_play)
+		return;
+	if (SUCCEEDED(IMFPMediaPlayer_Pause(mp)))
+		want_play = false;
 }
 
 void win_player_stop(void)
@@ -357,4 +367,29 @@ void win_player_set_mute(bool mute)
 	muted = mute;
 	if (mp)
 		IMFPMediaPlayer_SetMute(mp, mute ? TRUE : FALSE);
+}
+
+bool win_player_set_speed(float speed)
+{
+	if (speed < 0.5f)
+		speed = 0.5f;
+	if (speed > 2.0f)
+		speed = 2.0f;
+	playback_speed = speed;
+	if (!mp)
+		return true;
+	return SUCCEEDED(IMFPMediaPlayer_SetRate(mp, speed));
+}
+
+void win_player_on_ready(uintptr_t gen)
+{
+	if (!win_player_is_current_gen(gen) || !mp)
+		return;
+	if (fabsf(playback_speed - 1.0f) > 0.01f)
+		IMFPMediaPlayer_SetRate(mp, playback_speed);
+}
+
+float win_player_get_speed(void)
+{
+	return playback_speed;
 }

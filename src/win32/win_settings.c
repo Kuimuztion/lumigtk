@@ -110,9 +110,11 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 
 			unescape_keyfile_value(v, unesc, sizeof(unesc));
 			wp = win_utf8_to_wide(unesc);
-			if (wp && win_is_regular_file(wp))
+			if (wp && win_is_regular_file(wp)) {
 				_snwprintf(s->wallpaper, WIN_PATH_CAP,
 					   L"%ls", wp);
+				s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
+			}
 			free(wp);
 		} else if (strcmp(k, "panel_alpha") == 0) {
 			s->panel_alpha = strtod(v, NULL);
@@ -131,6 +133,15 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		} else if (strcmp(k, "autoplay_import") == 0) {
 			s->autoplay_import = strcmp(v, "true") == 0 ||
 					     strcmp(v, "1") == 0;
+		} else if (strcmp(k, "playback_speed") == 0) {
+			s->playback_speed = strtod(v, NULL);
+			if (s->playback_speed < 0.5)
+				s->playback_speed = 0.5;
+			if (s->playback_speed > 2.0)
+				s->playback_speed = 2.0;
+		} else if (strcmp(k, "keep_screen_on") == 0) {
+			s->keep_screen_on = strcmp(v, "true") == 0 ||
+					    strcmp(v, "1") == 0;
 		}
 		return;
 	}
@@ -159,6 +170,8 @@ void win_settings_load(struct win_settings *s)
 	memset(s, 0, sizeof(*s));
 	s->panel_alpha = 0.88;
 	s->play_mode = 0;
+	s->playback_speed = 1.0;
+	s->keep_screen_on = false;
 	set_default_colors(s);
 
 	if (!settings_path(path, WIN_PATH_CAP))
@@ -195,6 +208,7 @@ void win_settings_save(const struct win_settings *s)
 {
 	wchar_t path[WIN_PATH_CAP];
 	wchar_t tmp[WIN_PATH_CAP];
+	double speed;
 	FILE *fp;
 	int i;
 
@@ -204,6 +218,12 @@ void win_settings_save(const struct win_settings *s)
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
 		return;
+
+	speed = s->playback_speed;
+	if (speed < 0.5)
+		speed = 0.5;
+	if (speed > 2.0)
+		speed = 2.0;
 
 	fprintf(fp, "[ui]\nmode=%s\n",
 		s->mode == WIN_THEME_DARK ? "dark" : "light");
@@ -218,14 +238,114 @@ void win_settings_save(const struct win_settings *s)
 		}
 	}
 	fprintf(fp, "panel_alpha=%.6f\n\n", s->panel_alpha);
-	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n\n",
-		s->play_mode, s->autoplay_import ? "true" : "false");
+	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n"
+		"playback_speed=%.2f\nkeep_screen_on=%s\n\n",
+		s->play_mode, s->autoplay_import ? "true" : "false",
+		speed, s->keep_screen_on ? "true" : "false");
 	fputs("[palette]\n", fp);
 	for (i = 0; i < 3; ++i)
 		fprintf(fp, "color%d=#%02x%02x%02x\n", i + 1,
 			s->colors[i][0], s->colors[i][1], s->colors[i][2]);
 	fclose(fp);
 	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
+/* ---------- 自定义曲目顺序持久化 ---------- */
+
+static bool track_order_path(wchar_t *out, size_t cap)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	int n;
+
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return false;
+	n = _snwprintf(out, cap, L"%ls\\track_order.txt", dir);
+	return n > 0 && (size_t)n < cap;
+}
+
+void win_track_order_load(wchar_t ***out_names, int *out_count)
+{
+	wchar_t path[WIN_PATH_CAP];
+	char line[WIN_PATH_CAP * 4];
+	wchar_t **arr = NULL;
+	int count = 0;
+	int cap = 0;
+	FILE *fp;
+
+	if (!out_names || !out_count)
+		return;
+	*out_names = NULL;
+	*out_count = 0;
+	if (!track_order_path(path, WIN_PATH_CAP))
+		return;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *p = trim_inplace(line);
+		wchar_t *w;
+
+		if (!*p)
+			continue;
+		w = win_utf8_to_wide(p);
+		if (!w)
+			continue;
+		if (count >= cap) {
+			int ncap = cap ? cap * 2 : 64;
+			wchar_t **na = realloc(arr, (size_t)ncap * sizeof(*na));
+
+			if (!na) {
+				free(w);
+				break;
+			}
+			arr = na;
+			cap = ncap;
+		}
+		arr[count++] = w;
+	}
+	fclose(fp);
+	*out_names = arr;
+	*out_count = count;
+}
+
+void win_track_order_save(const wchar_t *const *names, int count)
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+	int i;
+
+	if (!track_order_path(path, WIN_PATH_CAP))
+		return;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return;
+	for (i = 0; i < count; ++i) {
+		char *u8;
+
+		if (!names || !names[i] || !*names[i])
+			continue;
+		u8 = win_wide_to_utf8(names[i]);
+		if (u8) {
+			fprintf(fp, "%s\n", u8);
+			free(u8);
+		}
+	}
+	fclose(fp);
+	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
+void win_track_order_free(wchar_t **names, int count)
+{
+	int i;
+
+	if (!names)
+		return;
+	for (i = 0; i < count; ++i)
+		free(names[i]);
+	free(names);
 }
 
 /* ---------- HSV 与色相分箱 ---------- */

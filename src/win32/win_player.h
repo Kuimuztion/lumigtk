@@ -32,9 +32,10 @@ void win_player_shutdown(void);
 bool win_player_is_current_gen(uintptr_t gen);
 
 /*
- * win_player_open - 打开并立即播放本地宽字符路径音频（支持 FLAC）
+ * win_player_open - 打开并立即播放本地宽字符路径音频（支持 FLAC/MP3/M4A/WAV 等）
  * @path: UTF-16 音频文件路径，非 NULL
  *
+ * 自动应用当前已设置的播放倍速与静音状态。
  * 返回值: true 已开始播放；false 打开或启动失败。
  * 线程安全: 否，须在主线程调用。
  */
@@ -44,6 +45,11 @@ bool win_player_open(const wchar_t *path);
  * win_player_toggle - 在播放与暂停之间切换状态
  */
 void win_player_toggle(void);
+
+/*
+ * win_player_pause - 若正在播放则立即暂停（用于睡眠定时触发）
+ */
+void win_player_pause(void);
 
 /*
  * win_player_stop - 停止当前播放并立即释放底层文件句柄
@@ -78,5 +84,24 @@ void win_player_seek(int64_t ns);
  * @mute: true 静音；false 恢复发声
  */
 void win_player_set_mute(bool mute);
+
+/*
+ * win_player_set_speed - 设置播放倍速（跨曲目保持，范围 [0.5, 2.0]）
+ * @speed: 目标播放倍速（如 0.75f, 1.0f, 1.25f, 1.5f, 2.0f）
+ *
+ * 返回值: true 底层接受速率或已记录待下次播放应用；false 当前媒体不支持该速率。
+ */
+bool win_player_set_speed(float speed);
+
+/*
+ * win_player_on_ready - 收到 WM_APP_PLAYER_READY 后在主线程补应用播放倍速
+ * @gen: 消息中 wParam 传入的播放代次
+ */
+void win_player_on_ready(uintptr_t gen);
+
+/*
+ * win_player_get_speed - 查询当前播放倍速
+ */
+float win_player_get_speed(void);
 
 #endif /* LUMIGTK_WIN_PLAYER_H */

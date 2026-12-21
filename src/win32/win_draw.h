@@ -281,4 +281,25 @@ void win_draw_icon_win_btn(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
 			   ID2D1SolidColorBrush *br, D2D1_RECT_F rc, int kind,
 			   bool maximized, D2D1_COLOR_F col);
 
+/*
+ * win_draw_rainbow_ball - 绘制第 6 颗彩虹自定义取色球（带选中勾选或色盘标记）
+ */
+void win_draw_rainbow_ball(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			   ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			   bool active);
+
+/*
+ * win_draw_pill_chip - 绘制 M3 可选胶囊芯片（倍速/睡眠定时选项）
+ */
+void win_draw_pill_chip(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			const wchar_t *label, bool selected, bool hovered,
+			const struct win_palette *pal);
+
+/*
+ * win_draw_icon_more - 绘制三点竖排更多操作图标
+ */
+void win_draw_icon_more(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
+			D2D1_RECT_F rc, D2D1_COLOR_F col);
+
 #endif /* LUMIGTK_WIN_DRAW_H */

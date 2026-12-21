@@ -2,9 +2,9 @@
 
 LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
-面向 Windows 10 / 11 的纯原生本地音乐播放器，使用 C17 + Win32 + Direct2D + DirectWrite + WIC + DWM + Media Foundation 构建，零第三方 GUI DLL，编译产物为单个轻量独立可执行文件 `lumigtk.exe`。支持从剪贴板导入 B 站、抖音、快手的视频链接，并调用 `yt-dlp` 与 `ffmpeg` 提取无损 FLAC 音频。
+面向 Windows 10 / 11 的纯原生本地音乐播放器，使用 C17 + Win32 + Direct2D + DirectWrite + WIC + DWM + Media Foundation 构建，零第三方 GUI DLL，编译产物为单个轻量独立可执行文件 `lumigtk.exe`。支持导入 B 站、抖音、快手视频链接提取无损 FLAC 音频，也支持直接导入多格式本地音频。
 
-> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
 
 ## 分支说明
 
@@ -14,21 +14,25 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 ## 功能特性
 
-- **纯原生高性能架构**：直接基于 Windows 系统组件与 Media Foundation 原生解码 FLAC，冷启动迅速，无外置运行时依赖。
-- **Material Design 3 Expressive 界面**：采用自绘无边框窗口、半透明标题栏与面板、动态波浪进度条、自绘播放模式下拉菜单及圆润胶囊按钮。
-- **OKLCH Monet 动态取色**：内置浅色 / 深色主题与精选主题色，也可设置自定义背景壁纸（支持 PNG / JPG / WebP / BMP），自动从壁纸提取主色调并保证文本对比度。
-- **剪贴板导入转无损 FLAC**：复制包含 B 站、抖音、快手链接的文本后点击“导入”，自动解析并在底部显示下载与转码进度。
-- **本地播放与曲库管理**：支持顺序播放、列表循环、单曲循环、随机播放；支持进度条拖动静音寻址、右键重命名曲目、一键打开本地音频目录以及设置导入后自动播放。
+- **纯原生高性能架构**：直接基于 Windows 系统组件与 Media Foundation 解码播放，原生支持 `.flac` / `.mp3` / `.m4a` / `.ogg` / `.opus` / `.wav` / `.aac`，冷启动迅速。
+- **Material Design 3 Expressive 界面**：自绘无边框窗口、半透明标题栏与面板、动态波浪进度条、自绘播放模式与曲目操作浮层菜单及可滚动 4 卡片设置窗口。
+- **OKLCH Monet 动态取色与自定义 HSV 色盘**：内置浅色 / 深色模式、5 套精选预设色与第 6 颗彩虹自定义 HSV / HEX 取色球，并支持自定义背景壁纸（PNG / JPG / WebP / BMP）自动取色与流畅不透明度调节。
+- **播放队列与体验增强**：
+  - 支持顺序播放（单曲库自动续播）、列表循环、单曲循环，以及 **纯随机无放回洗牌袋**（每轮重新随机洗牌、跨轮不连续重复、随机上一首可回溯最多 128 条历史）。
+  - 支持播放倍速（`0.75x` – `2.0x`）、睡眠定时关闭（15 / 30 / 60 分钟，状态栏实时倒计时）与保持屏幕常亮。
+- **曲库管理与导入**：
+  - 鼠标上下拖拽即可调整曲目顺序（自动持久化）；点击行尾 `⋮` 或右键支持重命名、导出音频副本、在资源管理器中定位、上移 / 下移与删除确认。
+  - 点击右上角“导入”自动识别剪贴板链接（无链接或右键时弹出手动导入对话框，并可一键选择本地音频）；设置页支持导入/清除 `cookies.txt`、清理临时缓存及后台在线更新 `yt-dlp`。
 
 ## 运行与编译依赖
 
-- **运行环境**：Windows 10 / 11（64 位），音频与界面均基于系统内置组件。
+- **运行环境**：Windows 10 / 11（64 位），界面与音频均基于系统内置组件。
 - **视频导入依赖（仅导入链接时需要）**：需要系统 PATH 中存在 `yt-dlp` 与 `ffmpeg`（`curl.exe` 为 Windows 内置）。
 - **编译环境（仅源码编译时需要）**：WinLibs MinGW-W64 UCRT（提供 `gcc`、`windres`、`mingw32-make`）。
 
 ```powershell
 winget install BrechtSanders.WinLibs.POSIX.UCRT   # 仅编译时需要
-winget install yt-dlp.yt-dlp                      # 仅导入视频链接时需要（可随附 ffmpeg）
+winget install yt-dlp.yt-dlp                      # 仅导入视频链接时需要
 winget install Gyan.FFmpeg                        # 若系统尚未安装 ffmpeg
 ```
 
@@ -51,14 +55,14 @@ powershell -ExecutionPolicy Bypass -File .\build_win.ps1 -Package
 ## 目录约定
 
 - 视频临时文件：`%TEMP%\lumigtk\video\`
-- 音频目录（`.flac`）：`%LOCALAPPDATA%\lumigtk\audio\`（重新编译或更新程序不会覆盖或删除）
+- 音频目录：`%LOCALAPPDATA%\lumigtk\audio\`（重新编译或更新程序不会覆盖或删除）
 - 设置文件：`%LOCALAPPDATA%\lumigtk\settings.ini`
+- 曲目顺序：`%LOCALAPPDATA%\lumigtk\track_order.txt`
 - Cookie（可选）：`%LOCALAPPDATA%\lumigtk\cookies.txt`（Netscape 格式）
 
 ## 使用说明
 
-1. 在浏览器或其它应用中复制包含 B 站、抖音或快手链接的文本（连同标题一起复制即可）。
-2. 点击窗口右上角“导入”，程序自动从剪贴板提取链接并下载转换为无损 FLAC 音频。
-3. 在曲目列表中单击即可播放，右键可重命名曲目。
-4. 在底部控制栏切换播放模式、上一首 / 下一首或拖动波浪进度条。
-5. 点击右下角“设置”：切换浅色 / 深色模式、选择动态主题色或背景壁纸、调节面板不透明度、设置导入后自动播放，或一键打开本地歌曲目录。
+1. 复制包含 B 站、抖音或快手链接的文本后点击右上角“导入”（也可直接点击“导入”手动粘贴链接或选择本地音频，右键“导入”直接打开导入对话框）。
+2. 在曲目列表中单击播放，按住拖动可调整顺序，点击右侧 `⋮` 或右键打开曲目菜单。
+3. 在底部控制栏切换播放模式、切歌或拖动波浪进度条（空格播放/暂停、`Ctrl+V` 快速剪贴板导入、`Esc` 关闭菜单或取消拖拽）。
+4. 点击右下角“设置”：调整深浅主题、主题色与自定义色盘、壁纸、不透明度、倍速、睡眠定时、保持屏幕常亮、本地音频导入、临时缓存清理、`cookies.txt` 与 `yt-dlp` 更新。
