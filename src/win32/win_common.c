@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <winioctl.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -450,34 +451,335 @@ static wchar_t *build_cmdline(const wchar_t *const *argv)
 	return b.data;
 }
 
-/* 复制当前进程环境块并追加 PYTHONUTF8=1 与 PYTHONIOENCODING=utf-8 */
-static wchar_t *build_utf8_env(void)
+/* 读取注册表中的 PATH 字符串并展开环境变量占位符（如 %LOCALAPPDATA%） */
+static wchar_t *read_reg_path_value(HKEY root, const wchar_t *subkey)
 {
-	static const wchar_t extra[] =
-		L"PYTHONUTF8=1\0PYTHONIOENCODING=utf-8\0";
+	HKEY hkey = NULL;
+	DWORD type = 0;
+	DWORD bytes = 0;
+	wchar_t *raw = NULL;
+	wchar_t *exp = NULL;
+	DWORD need;
+
+	if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hkey) != ERROR_SUCCESS)
+		return NULL;
+	if (RegQueryValueExW(hkey, L"Path", NULL, &type, NULL, &bytes) !=
+	    ERROR_SUCCESS || bytes == 0 ||
+	    (type != REG_SZ && type != REG_EXPAND_SZ)) {
+		RegCloseKey(hkey);
+		return NULL;
+	}
+	raw = calloc(bytes / sizeof(wchar_t) + 2, sizeof(wchar_t));
+	if (!raw) {
+		RegCloseKey(hkey);
+		return NULL;
+	}
+	if (RegQueryValueExW(hkey, L"Path", NULL, &type, (LPBYTE)raw, &bytes) !=
+	    ERROR_SUCCESS) {
+		free(raw);
+		RegCloseKey(hkey);
+		return NULL;
+	}
+	RegCloseKey(hkey);
+	if (type == REG_EXPAND_SZ) {
+		need = ExpandEnvironmentStringsW(raw, NULL, 0);
+		if (need > 0) {
+			exp = calloc((size_t)need + 1, sizeof(wchar_t));
+			if (exp &&
+			    ExpandEnvironmentStringsW(raw, exp, need) > 0) {
+				free(raw);
+				return exp;
+			}
+			free(exp);
+		}
+	}
+	return raw;
+}
+
+static bool wbuf_append_str(struct wbuf *b, const wchar_t *s)
+{
+	size_t i;
+
+	if (!s)
+		return true;
+	for (i = 0; s[i]; ++i) {
+		if (!wbuf_push(b, s[i]))
+			return false;
+	}
+	return true;
+}
+
+static void wbuf_append_path_seg(struct wbuf *b, const wchar_t *seg)
+{
+	if (!seg || !*seg)
+		return;
+	if (b->len > 0 && b->data[b->len - 1] != L';')
+		wbuf_push(b, L';');
+	wbuf_append_str(b, seg);
+}
+
+static void deref_symlink_path(wchar_t *path, size_t cap);
+
+/*
+ * 组装实时 PATH：安装目录 + WinGet\Links 真实目录 + 当前进程 PATH +
+ * 注册表最新 HKCU/HKLM Path。彻底避免 Explorer/安装器陈旧环境与 448 符号链接限制。
+ */
+static wchar_t *build_fresh_path(void)
+{
+	struct wbuf b = { 0 };
+	wchar_t mod[WIN_PATH_CAP];
+	wchar_t local_app[WIN_PATH_CAP];
+	wchar_t winget_links[WIN_PATH_CAP];
+	wchar_t *slash;
+	wchar_t *proc_path = NULL;
+	wchar_t *hkcu_path;
+	wchar_t *hklm_path;
+	DWORD n;
+
+	if (GetModuleFileNameW(NULL, mod, WIN_PATH_CAP) > 0) {
+		slash = wcsrchr(mod, L'\\');
+		if (slash) {
+			*slash = L'\0';
+			wbuf_append_path_seg(&b, mod);
+		}
+	}
+	if (get_local_appdata(local_app, WIN_PATH_CAP)) {
+		static const wchar_t *const wg_tools[] = {
+			L"yt-dlp.exe", L"ffmpeg.exe", L"ffprobe.exe",
+			L"deno.exe", NULL,
+		};
+		int ti;
+
+		_snwprintf(winget_links, WIN_PATH_CAP,
+			   L"%ls\\Microsoft\\WinGet\\Links", local_app);
+		winget_links[WIN_PATH_CAP - 1] = L'\0';
+		/* 将 WinGet 符号链接的真实目标目录前置入 PATH，彻底避免 448 错误 */
+		for (ti = 0; wg_tools[ti]; ++ti) {
+			wchar_t lp[WIN_PATH_CAP];
+
+			_snwprintf(lp, WIN_PATH_CAP, L"%ls\\%ls",
+				   winget_links, wg_tools[ti]);
+			lp[WIN_PATH_CAP - 1] = L'\0';
+			deref_symlink_path(lp, WIN_PATH_CAP);
+			if (win_is_regular_file(lp)) {
+				wchar_t *sp = wcsrchr(lp, L'\\');
+
+				if (sp) {
+					*sp = L'\0';
+					wbuf_append_path_seg(&b, lp);
+				}
+			}
+		}
+		wbuf_append_path_seg(&b, winget_links);
+	}
+	n = GetEnvironmentVariableW(L"PATH", NULL, 0);
+	if (n > 0) {
+		proc_path = calloc((size_t)n + 1, sizeof(wchar_t));
+		if (proc_path &&
+		    GetEnvironmentVariableW(L"PATH", proc_path, n) > 0)
+			wbuf_append_path_seg(&b, proc_path);
+		free(proc_path);
+	}
+	hkcu_path = read_reg_path_value(HKEY_CURRENT_USER, L"Environment");
+	if (hkcu_path) {
+		wbuf_append_path_seg(&b, hkcu_path);
+		free(hkcu_path);
+	}
+	hklm_path = read_reg_path_value(
+		HKEY_LOCAL_MACHINE,
+		L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment");
+	if (hklm_path) {
+		wbuf_append_path_seg(&b, hklm_path);
+		free(hklm_path);
+	}
+	return b.data;
+}
+
+/* 去掉 \\?\ 或 \??\ 设备前缀，还原为标准 Win32 路径 */
+static void strip_nt_prefix(wchar_t *path)
+{
+	if (_wcsnicmp(path, L"\\\\?\\UNC\\", 8) == 0) {
+		size_t len = wcslen(path + 8);
+
+		wmemmove(path + 2, path + 8, len + 1);
+		path[0] = L'\\';
+		path[1] = L'\\';
+	} else if (_wcsnicmp(path, L"\\\\?\\", 4) == 0 ||
+		   _wcsnicmp(path, L"\\??\\", 4) == 0) {
+		size_t len = wcslen(path + 4);
+
+		wmemmove(path, path + 4, len + 1);
+	}
+}
+
+/*
+ * 安全解引用 WinGet\Links 等符号链接为真实物理路径，避免高权限或受限
+ * 安全上下文下 CreateProcessW 穿越用户符号链接触发 ERROR_UNTRUSTED_MOUNT_POINT(448)。
+ */
+static void deref_symlink_path(wchar_t *path, size_t cap)
+{
+	DWORD attr = GetFileAttributesW(path);
+	HANDLE hf;
+
+	if (attr == INVALID_FILE_ATTRIBUTES ||
+	    (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+		return;
+
+	/* 优先直接读取重解析点元数据（不穿越挂载点，绝不触发 448） */
+	hf = CreateFileW(path, 0,
+			 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			 NULL, OPEN_EXISTING,
+			 FILE_FLAG_OPEN_REPARSE_POINT |
+				 FILE_FLAG_BACKUP_SEMANTICS,
+			 NULL);
+	if (hf != INVALID_HANDLE_VALUE) {
+		unsigned char buf[16384];
+		DWORD ret = 0;
+
+		if (DeviceIoControl(hf, FSCTL_GET_REPARSE_POINT, NULL, 0,
+				    buf, sizeof(buf), &ret, NULL) &&
+		    ret >= 20) {
+			DWORD tag;
+			USHORT sub_off, sub_len, prt_off, prt_len;
+			size_t hdr_base;
+			const wchar_t *src = NULL;
+			size_t wlen = 0;
+
+			memcpy(&tag, buf, sizeof(tag));
+			if (tag == IO_REPARSE_TAG_SYMLINK && ret >= 20) {
+				memcpy(&sub_off, buf + 8, 2);
+				memcpy(&sub_len, buf + 10, 2);
+				memcpy(&prt_off, buf + 12, 2);
+				memcpy(&prt_len, buf + 14, 2);
+				hdr_base = 20;
+				if (prt_len > 0 &&
+				    hdr_base + prt_off + prt_len <= ret) {
+					src = (const wchar_t *)(buf + hdr_base +
+								prt_off);
+					wlen = prt_len / sizeof(wchar_t);
+				} else if (sub_len > 0 &&
+					   hdr_base + sub_off + sub_len <=
+						   ret) {
+					src = (const wchar_t *)(buf + hdr_base +
+								sub_off);
+					wlen = sub_len / sizeof(wchar_t);
+				}
+			} else if (tag == IO_REPARSE_TAG_MOUNT_POINT &&
+				   ret >= 16) {
+				memcpy(&sub_off, buf + 8, 2);
+				memcpy(&sub_len, buf + 10, 2);
+				hdr_base = 16;
+				if (sub_len > 0 &&
+				    hdr_base + sub_off + sub_len <= ret) {
+					src = (const wchar_t *)(buf + hdr_base +
+								sub_off);
+					wlen = sub_len / sizeof(wchar_t);
+				}
+			}
+			if (src && wlen > 0 && wlen < cap) {
+				wchar_t target[WIN_PATH_CAP];
+
+				wmemcpy(target, src, wlen);
+				target[wlen] = L'\0';
+				strip_nt_prefix(target);
+				if (target[0] && target[1] == L':' &&
+				    win_is_regular_file(target)) {
+					_snwprintf(path, cap, L"%ls", target);
+					path[cap - 1] = L'\0';
+					CloseHandle(hf);
+					return;
+				}
+			}
+		}
+		CloseHandle(hf);
+	}
+
+	/* 备选：正常打开句柄解析最终规范路径 */
+	hf = CreateFileW(path, 0,
+			 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (hf != INVALID_HANDLE_VALUE) {
+		wchar_t final_path[WIN_PATH_CAP];
+		DWORD n = GetFinalPathNameByHandleW(
+			hf, final_path, WIN_PATH_CAP, FILE_NAME_NORMALIZED);
+
+		CloseHandle(hf);
+		if (n > 0 && n < WIN_PATH_CAP) {
+			strip_nt_prefix(final_path);
+			_snwprintf(path, cap, L"%ls", final_path);
+			path[cap - 1] = L'\0';
+		}
+	}
+}
+
+static bool resolve_executable(const wchar_t *cmd, const wchar_t *fresh_path,
+			       wchar_t *out, size_t cap)
+{
+	DWORD n;
+
+	if (!cmd || !*cmd || !out || cap == 0)
+		return false;
+	out[0] = L'\0';
+	if (wcschr(cmd, L'\\') || wcschr(cmd, L'/')) {
+		if (win_is_regular_file(cmd)) {
+			_snwprintf(out, cap, L"%ls", cmd);
+			out[cap - 1] = L'\0';
+			deref_symlink_path(out, cap);
+			return true;
+		}
+		return false;
+	}
+	if (fresh_path && *fresh_path) {
+		n = SearchPathW(fresh_path, cmd, L".exe", (DWORD)cap,
+				out, NULL);
+		if (n > 0 && n < cap) {
+			deref_symlink_path(out, cap);
+			return true;
+		}
+	}
+	n = SearchPathW(NULL, cmd, L".exe", (DWORD)cap, out, NULL);
+	if (n > 0 && n < cap) {
+		deref_symlink_path(out, cap);
+		return true;
+	}
+	return false;
+}
+
+/* 复制当前进程环境块，替换最新 PATH 并注入 PYTHONUTF8=1 / PYTHONIOENCODING=utf-8 */
+static wchar_t *build_utf8_env(const wchar_t *fresh_path)
+{
 	LPWCH cur = GetEnvironmentStringsW();
 	const wchar_t *p;
-	size_t cur_len = 0;
-	size_t extra_len = (sizeof(extra) / sizeof(extra[0])) - 1;
-	wchar_t *out;
+	struct wbuf b = { 0 };
 
 	if (!cur)
 		return NULL;
 	p = cur;
 	while (*p) {
-		size_t n = wcslen(p) + 1;
+		size_t n = wcslen(p);
+		bool skip = _wcsnicmp(p, L"PATH=", 5) == 0 ||
+			    _wcsnicmp(p, L"PYTHONUTF8=", 11) == 0 ||
+			    _wcsnicmp(p, L"PYTHONIOENCODING=", 17) == 0;
 
-		cur_len += n;
-		p += n;
-	}
-	out = malloc((cur_len + extra_len + 1) * sizeof(*out));
-	if (out) {
-		wmemcpy(out, cur, cur_len);
-		wmemcpy(out + cur_len, extra, extra_len);
-		out[cur_len + extra_len] = L'\0';
+		if (!skip) {
+			wbuf_append_str(&b, p);
+			wbuf_push(&b, L'\0');
+		}
+		p += n + 1;
 	}
 	FreeEnvironmentStringsW(cur);
-	return out;
+
+	if (fresh_path && *fresh_path) {
+		wbuf_append_str(&b, L"PATH=");
+		wbuf_append_str(&b, fresh_path);
+		wbuf_push(&b, L'\0');
+	}
+	wbuf_append_str(&b, L"PYTHONUTF8=1");
+	wbuf_push(&b, L'\0');
+	wbuf_append_str(&b, L"PYTHONIOENCODING=utf-8");
+	wbuf_push(&b, L'\0');
+	wbuf_push(&b, L'\0');
+	return b.data;
 }
 
 struct cbuf {
@@ -536,7 +838,10 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	STARTUPINFOW si = { 0 };
 	PROCESS_INFORMATION pi = { 0 };
 	wchar_t *cmdline = NULL;
+	wchar_t *fresh_path = NULL;
 	wchar_t *env = NULL;
+	wchar_t resolved_exe[WIN_PATH_CAP] = { 0 };
+	const wchar_t *app_name = NULL;
 	struct cbuf all = { 0 };
 	struct cbuf line = { 0 };
 	char chunk[2048];
@@ -549,11 +854,15 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	SetHandleInformation(rpipe, HANDLE_FLAG_INHERIT, 0);
 
 	cmdline = build_cmdline(argv);
-	env = build_utf8_env();
+	fresh_path = build_fresh_path();
+	env = build_utf8_env(fresh_path);
 	if (!cmdline) {
 		/* 命令行构造失败：释放管道与环境块 */
 		goto out_pipes;
 	}
+	if (argv[0] &&
+	    resolve_executable(argv[0], fresh_path, resolved_exe, WIN_PATH_CAP))
+		app_name = resolved_exe;
 
 	si.cb = sizeof(si);
 	si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -562,12 +871,17 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	si.hStdError = wpipe;
 	si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
-	if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE,
+	if (!CreateProcessW(app_name, cmdline, NULL, NULL, TRUE,
 			    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
 			    env, NULL, &si, &pi)) {
-		const char *err =
-			"无法启动外部程序，请安装 yt-dlp 与 ffmpeg（或运行安装目录中的 install_deps.ps1）";
+		DWORD gle = GetLastError();
+		char *tool_u8 = argv[0] ? win_wide_to_utf8(argv[0]) : NULL;
+		char err[256];
 
+		snprintf(err, sizeof(err),
+			 "无法启动 %s（错误 %lu），请确认已安装 yt-dlp 与 ffmpeg（或运行安装目录中的 install_deps.ps1）",
+			 tool_u8 ? tool_u8 : "外部程序", (unsigned long)gle);
+		free(tool_u8);
 		cbuf_append(&all, err, strlen(err));
 		/* 启动失败：关闭管道并释放缓冲 */
 		goto out_pipes;
@@ -606,6 +920,7 @@ out_pipes:
 		CloseHandle(wpipe);
 	CloseHandle(rpipe);
 	free(cmdline);
+	free(fresh_path);
 	free(env);
 	free(line.data);
 	if (all_out)
@@ -747,6 +1062,54 @@ static uint64_t delete_dir_contents(const wchar_t *dir, bool remove_self)
 	if (remove_self)
 		RemoveDirectoryW(dir);
 	return freed;
+}
+
+static uint64_t measure_dir_bytes(const wchar_t *dir)
+{
+	wchar_t pat[WIN_PATH_CAP];
+	wchar_t child[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	uint64_t total = 0;
+
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	pat[WIN_PATH_CAP - 1] = L'\0';
+	h = FindFirstFileW(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return 0;
+	do {
+		if (wcscmp(fd.cFileName, L".") == 0 ||
+		    wcscmp(fd.cFileName, L"..") == 0)
+			continue;
+		_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
+			   dir, fd.cFileName);
+		child[WIN_PATH_CAP - 1] = L'\0';
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+			/* 绝不跟踪符号链接/目录联接点 */
+			if (!(fd.dwFileAttributes &
+			      FILE_ATTRIBUTE_REPARSE_POINT))
+				total += measure_dir_bytes(child);
+		} else {
+			total += ((uint64_t)fd.nFileSizeHigh << 32) |
+				 (uint64_t)fd.nFileSizeLow;
+		}
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
+	return total;
+}
+
+uint64_t win_temp_cache_bytes(void)
+{
+	wchar_t root[WIN_PATH_CAP];
+	wchar_t app_tmp[WIN_PATH_CAP];
+
+	if (!get_tmp_root(root, WIN_PATH_CAP))
+		return 0;
+	_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls", root, WIN_APP_NAME);
+	app_tmp[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_file_exists(app_tmp))
+		return 0;
+	return measure_dir_bytes(app_tmp);
 }
 
 uint64_t win_clear_temp_cache(void)

@@ -63,8 +63,8 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install_deps.ps1"""; Description: "通过 winget 自动安装在线导入与音频压缩依赖 (yt-dlp & ffmpeg)"; Flags: postinstall skipifsilent; Check: NeedsOnlineDeps
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName} (Launch {#MyAppName})"; Flags: nowait postinstall skipifsilent
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install_deps.ps1"""; Description: "通过 winget 自动安装在线导入与音频压缩依赖 (yt-dlp & ffmpeg)"; Flags: postinstall skipifsilent runasoriginaluser; Check: NeedsOnlineDeps
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName} (Launch {#MyAppName})"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function HasToolInPathOrWinget(const ExeName: string): Boolean;

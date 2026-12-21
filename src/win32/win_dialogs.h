@@ -17,6 +17,7 @@
 struct win_settings_info {
 	int		track_count;
 	uint64_t	total_library_bytes;
+	uint64_t	temp_cache_bytes;
 	int		sleep_remaining_sec;
 	int		sleep_selected_min;
 	bool		has_cookies;

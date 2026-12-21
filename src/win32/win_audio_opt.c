@@ -42,6 +42,7 @@ static INIT_ONCE g_cs_once = INIT_ONCE_STATIC_INIT;
 static wchar_t g_playing_path[WIN_PATH_CAP];
 static volatile LONG g_running;
 static volatile LONG g_stop_req;
+static volatile LONG g_rescan_req;
 
 static BOOL CALLBACK init_state_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -541,28 +542,64 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	return false;
 }
 
-static DWORD WINAPI opt_worker(LPVOID arg)
+struct opt_queue {
+	wchar_t	**items;
+	int	count;
+	int	cap;
+};
+
+static bool queue_contains(const struct opt_queue *q, const wchar_t *fname)
 {
-	struct opt_job *job = arg;
-	struct win_opt_done *done_ev;
-	wchar_t dir[WIN_PATH_CAP];
-	wchar_t wdir[WIN_PATH_CAP];
+	int i;
+
+	for (i = 0; i < q->count; ++i) {
+		if (_wcsicmp(q->items[i], fname) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool queue_push(struct opt_queue *q, const wchar_t *fname)
+{
+	wchar_t *copy;
+
+	if (queue_contains(q, fname))
+		return false;
+	if (q->count >= q->cap) {
+		int ncap = q->cap ? q->cap * 2 : 32;
+		wchar_t **np = realloc(q->items, (size_t)ncap * sizeof(*np));
+
+		if (!np)
+			return false;
+		q->items = np;
+		q->cap = ncap;
+	}
+	copy = _wcsdup(fname);
+	if (!copy)
+		return false;
+	q->items[q->count++] = copy;
+	return true;
+}
+
+static void queue_free(struct opt_queue *q)
+{
+	int i;
+
+	for (i = 0; i < q->count; ++i)
+		free(q->items[i]);
+	free(q->items);
+	q->items = NULL;
+	q->count = 0;
+	q->cap = 0;
+}
+
+static int queue_append_pending(const wchar_t *dir, struct opt_queue *q)
+{
 	wchar_t pat[WIN_PATH_CAP];
 	WIN32_FIND_DATAW fd;
 	HANDLE h;
-	wchar_t **pending = NULL;
-	int pcount = 0;
-	int pcap = 0;
 	struct opt_table t;
-	int optimized = 0;
-	int skipped_busy = 0;
-	int failed = 0;
-	uint64_t bytes_saved = 0;
-	int i;
-
-	if (!win_audio_dir(dir, WIN_PATH_CAP) ||
-	    !win_tmp_work_dir(wdir, WIN_PATH_CAP))
-		goto finish;
+	int added = 0;
 
 	lock_state();
 	table_load_locked(&t);
@@ -574,7 +611,6 @@ static DWORD WINAPI opt_worker(LPVOID arg)
 	if (h != INVALID_HANDLE_VALUE) {
 		do {
 			uint64_t sz, mt;
-			wchar_t *copy;
 
 			if ((fd.dwFileAttributes &
 			     FILE_ATTRIBUTE_DIRECTORY) != 0)
@@ -588,65 +624,97 @@ static DWORD WINAPI opt_worker(LPVOID arg)
 			     (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
 			if (is_up_to_date(&t, fd.cFileName, sz, mt))
 				continue;
-			if (pcount >= pcap) {
-				int ncap = pcap ? pcap * 2 : 32;
-				wchar_t **np = realloc(
-					pending, (size_t)ncap * sizeof(*np));
-
-				if (!np)
-					break;
-				pending = np;
-				pcap = ncap;
-			}
-			copy = _wcsdup(fd.cFileName);
-			if (copy)
-				pending[pcount++] = copy;
+			if (queue_push(q, fd.cFileName))
+				++added;
 		} while (FindNextFileW(h, &fd));
 		FindClose(h);
 	}
 	table_free(&t);
+	return added;
+}
 
-	for (i = 0; i < pcount && !InterlockedCompareExchange(&g_stop_req, 0, 0);
-	     ++i) {
-		wchar_t full[WIN_PATH_CAP];
-		wchar_t new_fn[WIN_PATH_CAP] = { 0 };
-		wchar_t msg[160];
-		uint64_t saved = 0;
-		bool busy = false;
+static DWORD WINAPI opt_worker(LPVOID arg)
+{
+	struct opt_job *job = arg;
+	struct win_opt_done *done_ev;
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t wdir[WIN_PATH_CAP];
+	struct opt_queue q = { 0 };
+	int optimized = 0;
+	int skipped_busy = 0;
+	int failed = 0;
+	uint64_t bytes_saved = 0;
+	int i = 0;
 
-		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, pending[i]);
-		full[WIN_PATH_CAP - 1] = L'\0';
-		if (is_currently_playing(full)) {
-			++skipped_busy;
-			continue;
-		}
+	if (!win_audio_dir(dir, WIN_PATH_CAP) ||
+	    !win_tmp_work_dir(wdir, WIN_PATH_CAP))
+		goto finish;
 
-		_snwprintf(msg, 160, L"正在优化曲库体积 (%d/%d): %ls",
-			   i + 1, pcount, pending[i]);
-		msg[159] = L'\0';
-		post_opt_progress(job->hwnd, i, pcount, NULL, NULL, msg);
+	for (;;) {
+		InterlockedExchange(&g_rescan_req, 0);
+		queue_append_pending(dir, &q);
 
-		if (optimize_one_file(dir, wdir, pending[i], new_fn,
-				      WIN_PATH_CAP, &saved, &busy)) {
-			if (saved > 0) {
-				++optimized;
-				bytes_saved += saved;
+		while (i < q.count &&
+		       !InterlockedCompareExchange(&g_stop_req, 0, 0)) {
+			wchar_t full[WIN_PATH_CAP];
+			wchar_t new_fn[WIN_PATH_CAP] = { 0 };
+			wchar_t msg[160];
+			uint64_t saved = 0;
+			bool busy = false;
+
+			_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls",
+				   dir, q.items[i]);
+			full[WIN_PATH_CAP - 1] = L'\0';
+			if (is_currently_playing(full)) {
+				++skipped_busy;
+				++i;
+				queue_append_pending(dir, &q);
+				continue;
 			}
-			post_opt_progress(job->hwnd, i + 1, pcount,
-					  pending[i], new_fn, NULL);
-		} else if (busy) {
-			++skipped_busy;
-		} else {
-			++failed;
-		}
-	}
 
-	for (i = 0; i < pcount; ++i)
-		free(pending[i]);
-	free(pending);
+			_snwprintf(msg, 160,
+				   L"正在优化曲库体积 (%d/%d): %ls",
+				   i + 1, q.count, q.items[i]);
+			msg[159] = L'\0';
+			post_opt_progress(job->hwnd, i, q.count,
+					  NULL, NULL, msg);
+
+			if (optimize_one_file(dir, wdir, q.items[i], new_fn,
+					      WIN_PATH_CAP, &saved, &busy)) {
+				if (saved > 0) {
+					++optimized;
+					bytes_saved += saved;
+				}
+				post_opt_progress(job->hwnd, i + 1, q.count,
+						  q.items[i], new_fn, NULL);
+			} else if (busy) {
+				++skipped_busy;
+			} else {
+				++failed;
+			}
+			++i;
+			/* 每完成一首动态追加期间新导入的待优化音频 */
+			queue_append_pending(dir, &q);
+		}
+
+		if (InterlockedCompareExchange(&g_stop_req, 0, 0))
+			break;
+		if (InterlockedCompareExchange(&g_rescan_req, 0, 0) != 0)
+			continue;
+
+		InterlockedExchange(&g_running, 0);
+		/* 退出前二次校验，消除置 rescan 标志与线程退出间的极窄竞态 */
+		if (InterlockedCompareExchange(&g_rescan_req, 0, 0) != 0 &&
+		    !InterlockedCompareExchange(&g_stop_req, 0, 0) &&
+		    InterlockedCompareExchange(&g_running, 1, 0) == 0)
+			continue;
+		goto notify;
+	}
 
 finish:
 	InterlockedExchange(&g_running, 0);
+notify:
+	queue_free(&q);
 	done_ev = calloc(1, sizeof(*done_ev));
 	if (done_ev && job->hwnd && IsWindow(job->hwnd)) {
 		done_ev->optimized = optimized;
@@ -670,11 +738,16 @@ bool win_audio_opt_start_library(HWND hwnd, const wchar_t *playing_path)
 
 	if (!hwnd)
 		return false;
-	if (InterlockedCompareExchange(&g_running, 1, 0) != 0)
-		return false;
-	InterlockedExchange(&g_stop_req, 0);
-
 	win_audio_opt_set_playing(playing_path);
+	if (InterlockedCompareExchange(&g_running, 1, 0) != 0) {
+		/* 任务进行中收到新导入：登记重扫，避免丢弃后续音频 */
+		InterlockedExchange(&g_rescan_req, 1);
+		if (InterlockedCompareExchange(&g_running, 1, 0) != 0)
+			return true;
+	}
+	InterlockedExchange(&g_stop_req, 0);
+	InterlockedExchange(&g_rescan_req, 0);
+
 	job = calloc(1, sizeof(*job));
 	if (!job) {
 		InterlockedExchange(&g_running, 0);

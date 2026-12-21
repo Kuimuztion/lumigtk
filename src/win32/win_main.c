@@ -310,6 +310,7 @@ static void build_settings_info(struct win_settings_info *info)
 	memset(info, 0, sizeof(*info));
 	info->track_count = g_app.track_count;
 	info->total_library_bytes = g_app.total_library_bytes;
+	info->temp_cache_bytes = win_temp_cache_bytes();
 	info->sleep_remaining_sec = g_app.sleep_remaining_sec;
 	info->sleep_selected_min = g_app.sleep_selected_min;
 	info->has_cookies = win_cookies_path(cpath, WIN_PATH_CAP);
@@ -854,6 +855,7 @@ static void do_import_local_audio(void)
 		if (g_app.cfg.autoplay_import && idx >= 0)
 			play_track(idx);
 		set_status(L"该音频已在曲库中");
+		win_audio_opt_start_library(g_app.hwnd, g_app.playing);
 		return;
 	}
 
@@ -1008,6 +1010,7 @@ static void on_clear_temp_cache_cb(void *ctx)
 
 	(void)ctx;
 	freed = win_clear_temp_cache();
+	refresh_settings_snapshot();
 	if (freed == 0) {
 		set_status(L"当前无临时缓存可清理");
 	} else if (freed >= 1024ULL * 1024ULL) {

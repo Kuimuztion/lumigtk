@@ -67,6 +67,14 @@ bool win_import_cookies(const wchar_t *src_path);
 void win_clear_cookies(void);
 
 /*
+ * win_temp_cache_bytes - 实时统计 %TEMP%\lumigtk 下的临时缓存总字节数
+ *
+ * 与 win_clear_temp_cache() 的统计/清理范围完全一致，不跟踪符号链接。
+ * 返回值: 当前临时缓存总字节数。
+ */
+uint64_t win_temp_cache_bytes(void);
+
+/*
  * win_clear_temp_cache - 递归清理 %TEMP%\lumigtk 下的临时下载缓存
  *
  * 绝不触碰曲库、壁纸或用户设置文件。

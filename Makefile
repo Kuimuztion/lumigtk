@@ -30,7 +30,7 @@ endif
 LDFLAGS += -municode -mwindows -static-libgcc
 LDLIBS += -ld2d1 -ldwrite -lwindowscodecs -ldwmapi \
 	-lmfplay -lmfplat -lmfuuid -lole32 -lshell32 -luuid \
-	-luser32 -lgdi32 -lm
+	-ladvapi32 -luser32 -lgdi32 -lm
 else
 CC ?= cc
 TARGET := lumigtk

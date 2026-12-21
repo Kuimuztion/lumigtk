@@ -1302,7 +1302,7 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 
 	/* 卡片 3：本地曲库与存储 */
 	s->rc_card_lib = win_d2d_rect(pad, y, cw, 136.0f);
-	s->rc_clear_cache = win_d2d_rect(rx - 76.0f, y + 86.0f, 76.0f, 34.0f);
+	s->rc_clear_cache = win_d2d_rect(rx - 138.0f, y + 86.0f, 138.0f, 34.0f);
 	s->rc_open_dir = win_d2d_rect(s->rc_clear_cache.left - 8.0f - 88.0f,
 				      y + 86.0f, 88.0f, 34.0f);
 	s->rc_import_local = win_d2d_rect(
@@ -1579,9 +1579,26 @@ static void swin_paint(struct settings_win_state *s)
 			   s->hover == SHIT_IMPORT_LOCAL, true);
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_open_dir, -sy),
 			   L"打开目录", false, s->hover == SHIT_OPEN_DIR, true);
+	if (s->info.temp_cache_bytes == 0) {
+		_snwprintf(buf, 128, L"清缓存 (0 B)");
+	} else if (s->info.temp_cache_bytes < 1024ULL) {
+		_snwprintf(buf, 128, L"清缓存 (%llu B)",
+			   (unsigned long long)s->info.temp_cache_bytes);
+	} else if (s->info.temp_cache_bytes < 1024ULL * 1024ULL) {
+		_snwprintf(buf, 128, L"清缓存 (%.1f KB)",
+			   (double)s->info.temp_cache_bytes / 1024.0);
+	} else if (s->info.temp_cache_bytes < 1024ULL * 1024ULL * 1024ULL) {
+		_snwprintf(buf, 128, L"清缓存 (%.1f MB)",
+			   (double)s->info.temp_cache_bytes /
+			   (1024.0 * 1024.0));
+	} else {
+		_snwprintf(buf, 128, L"清缓存 (%.2f GB)",
+			   (double)s->info.temp_cache_bytes /
+			   (1024.0 * 1024.0 * 1024.0));
+	}
+	buf[127] = L'\0';
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_clear_cache, -sy),
-			   L"清缓存", false, s->hover == SHIT_CLEAR_CACHE,
-			   true);
+			   buf, false, s->hover == SHIT_CLEAR_CACHE, true);
 
 	/* 卡片 4：解析组件与 Cookies */
 	swin_draw_card(s, &pal, s->rc_card_engine, L"解析组件与 Cookies", sy);
@@ -1951,7 +1968,19 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			InvalidateRect(hwnd, NULL, FALSE);
 		}
 		return 0;
+	case WM_TIMER:
+		if (wp == 1) {
+			uint64_t cur = win_temp_cache_bytes();
+
+			if (cur != s->info.temp_cache_bytes) {
+				s->info.temp_cache_bytes = cur;
+				InvalidateRect(hwnd, NULL, FALSE);
+			}
+			return 0;
+		}
+		break;
 	case WM_DESTROY:
+		KillTimer(hwnd, 1);
 		release_d2d_pair(&s->rt, &s->br);
 		free(s);
 		swin = NULL;
@@ -2021,6 +2050,7 @@ void win_settings_open(HWND owner, struct win_gfx *gfx,
 		return;
 	}
 	apply_dwm_chrome(swin->hwnd, cfg->mode == WIN_THEME_DARK);
+	SetTimer(swin->hwnd, 1, 1000, NULL);
 	ShowWindow(swin->hwnd, SW_SHOW);
 	UpdateWindow(swin->hwnd);
 }
