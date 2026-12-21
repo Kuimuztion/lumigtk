@@ -10,6 +10,29 @@
 
 #include "win_common.h"
 
+static SRWLOCK proc_lock = SRWLOCK_INIT;
+static HANDLE active_proc;
+static volatile LONG cancel_flag;
+
+void win_run_cancel_reset(void)
+{
+	InterlockedExchange(&cancel_flag, 0);
+}
+
+bool win_run_is_cancelled(void)
+{
+	return InterlockedCompareExchange(&cancel_flag, 0, 0) != 0;
+}
+
+void win_run_cancel(void)
+{
+	AcquireSRWLockExclusive(&proc_lock);
+	InterlockedExchange(&cancel_flag, 1);
+	if (active_proc)
+		TerminateProcess(active_proc, 1);
+	ReleaseSRWLockExclusive(&proc_lock);
+}
+
 /* Windows 保留设备名（不区分大小写，独立或后接 '.' 均不可作文件名） */
 static const wchar_t *const reserved_names[] = {
 	L"CON", L"PRN", L"AUX", L"NUL",
@@ -830,7 +853,7 @@ static void feed_lines(struct cbuf *line, const char *chunk, size_t n,
 }
 
 static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
-			   void *data, char **all_out)
+			   void *data, char **all_out, bool cancelable)
 {
 	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
 	HANDLE rpipe = NULL;
@@ -890,6 +913,11 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	/* 父进程关闭写端，以便子进程退出后 ReadFile 及时返回 EOF */
 	CloseHandle(wpipe);
 	wpipe = NULL;
+	if (cancelable) {
+		AcquireSRWLockExclusive(&proc_lock);
+		active_proc = pi.hProcess;
+		ReleaseSRWLockExclusive(&proc_lock);
+	}
 
 	while (ReadFile(rpipe, chunk, sizeof(chunk), &nread, NULL) &&
 	       nread > 0) {
@@ -904,6 +932,8 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 		cbuf_append(&all, chunk, nread);
 		if (on_line)
 			feed_lines(&line, chunk, nread, on_line, data);
+		if (cancelable && win_run_is_cancelled())
+			TerminateProcess(pi.hProcess, 1);
 	}
 	if (on_line && line.len > 0)
 		on_line(line.data, data);
@@ -912,6 +942,12 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	if (GetExitCodeProcess(pi.hProcess, &code) && code == 0)
 		ok = true;
 
+	if (cancelable) {
+		AcquireSRWLockExclusive(&proc_lock);
+		if (active_proc == pi.hProcess)
+			active_proc = NULL;
+		ReleaseSRWLockExclusive(&proc_lock);
+	}
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
 out_pipes:
@@ -932,14 +968,14 @@ out_pipes:
 
 bool win_run_command(const wchar_t *const *argv, char **out_buf)
 {
-	return spawn_and_read(argv, NULL, NULL, out_buf);
+	return spawn_and_read(argv, NULL, NULL, out_buf, false);
 }
 
 bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 		      void *data, char **tail)
 {
 	char *all = NULL;
-	bool ok = spawn_and_read(argv, on_line, data, &all);
+	bool ok = spawn_and_read(argv, on_line, data, &all, true);
 
 	if (tail)
 		*tail = win_tail_utf8(all ? all : "", 400);

@@ -142,6 +142,9 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		} else if (strcmp(k, "keep_screen_on") == 0) {
 			s->keep_screen_on = strcmp(v, "true") == 0 ||
 					    strcmp(v, "1") == 0;
+		} else if (strcmp(k, "optimize_audio") == 0) {
+			s->optimize_audio = strcmp(v, "true") == 0 ||
+					    strcmp(v, "1") == 0;
 		}
 		return;
 	}
@@ -239,9 +242,10 @@ void win_settings_save(const struct win_settings *s)
 	}
 	fprintf(fp, "panel_alpha=%.6f\n\n", s->panel_alpha);
 	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n"
-		"playback_speed=%.2f\nkeep_screen_on=%s\n\n",
+		"playback_speed=%.2f\nkeep_screen_on=%s\noptimize_audio=%s\n\n",
 		s->play_mode, s->autoplay_import ? "true" : "false",
-		speed, s->keep_screen_on ? "true" : "false");
+		speed, s->keep_screen_on ? "true" : "false",
+		s->optimize_audio ? "true" : "false");
 	fputs("[palette]\n", fp);
 	for (i = 0; i < 3; ++i)
 		fprintf(fp, "color%d=#%02x%02x%02x\n", i + 1,

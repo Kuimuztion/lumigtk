@@ -33,9 +33,14 @@ struct win_import_res {
 wchar_t *win_importer_extract_url(const wchar_t *text);
 
 /*
- * win_importer_start - 在后台线程下载视频并转换为无损 FLAC
+ * win_importer_start - 在后台线程下载视频并转换为 M4A (AAC-LC 128 kbps)
  */
 bool win_importer_start(HWND hwnd, const wchar_t *url);
+
+/*
+ * win_importer_cancel - 取消当前导入（终止正在运行的 yt-dlp 子进程）
+ */
+void win_importer_cancel(void);
 
 /*
  * win_importer_update_ytdl - 在后台线程执行 yt-dlp -U 在线更新解析组件

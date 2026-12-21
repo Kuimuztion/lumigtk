@@ -287,7 +287,10 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	argv[n] = NULL;
 
 	if (!win_run_streamed(argv, on_ytdlp_line, job, &tail)) {
-		set_job_error(job, L"下载失败", tail);
+		if (win_run_is_cancelled())
+			_snwprintf(job->message, 512, L"已取消导入");
+		else
+			set_job_error(job, L"下载失败", tail);
 		/* 跳到 out：yt-dlp 退出码非零 */
 		goto out;
 	}
@@ -361,10 +364,23 @@ static bool run_import(struct import_job *job)
 	wchar_t dir[WIN_PATH_CAP] = { 0 };
 
 	post_progress(job, 0.02, L"解析链接");
+	if (win_run_is_cancelled()) {
+		_snwprintf(job->message, 512, L"已取消导入");
+		return false;
+	}
 	resolve_short_link(job);
+	if (win_run_is_cancelled()) {
+		_snwprintf(job->message, 512, L"已取消导入");
+		return false;
+	}
 
 	if (!download_video(job, video, WIN_PATH_CAP))
 		return false;
+	if (win_run_is_cancelled()) {
+		DeleteFileW(video);
+		_snwprintf(job->message, 512, L"已取消导入");
+		return false;
+	}
 
 	extract_track_name(video, name, WIN_PATH_CAP);
 	if (!win_audio_dir(dir, WIN_PATH_CAP)) {
@@ -379,6 +395,13 @@ static bool run_import(struct import_job *job)
 	if (!convert_audio(job, video, job->audio_path)) {
 		DeleteFileW(video);
 		job->audio_path[0] = L'\0';
+		return false;
+	}
+	if (win_run_is_cancelled()) {
+		DeleteFileW(job->audio_path);
+		DeleteFileW(video);
+		job->audio_path[0] = L'\0';
+		_snwprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 	/* 清理临时下载文件并登记当前音频优化版本，避免后续重复转码 */
@@ -421,6 +444,7 @@ bool win_importer_start(HWND hwnd, const wchar_t *url)
 
 	if (!hwnd || !url || !*url)
 		return false;
+	win_run_cancel_reset();
 	job = calloc(1, sizeof(*job));
 	if (!job)
 		return false;
@@ -440,6 +464,11 @@ bool win_importer_start(HWND hwnd, const wchar_t *url)
 	}
 	CloseHandle(th);
 	return true;
+}
+
+void win_importer_cancel(void)
+{
+	win_run_cancel();
 }
 
 static DWORD WINAPI ytdl_update_worker(LPVOID arg)

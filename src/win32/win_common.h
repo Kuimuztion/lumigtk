@@ -144,4 +144,11 @@ bool win_run_command(const wchar_t *const *argv, char **out_buf);
 bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 		      void *data, char **tail);
 
+/*
+ * 取消正在运行的 win_run_streamed 子进程（导入线程取消入口）
+ */
+void win_run_cancel_reset(void);
+void win_run_cancel(void);
+bool win_run_is_cancelled(void);
+
 #endif /* LUMIGTK_WIN_COMMON_H */

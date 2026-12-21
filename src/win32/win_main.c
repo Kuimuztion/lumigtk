@@ -561,12 +561,29 @@ static void request_wallpaper_async(void)
 
 /* ---------- 播放控制与曲目操作 ---------- */
 
+static void maybe_start_optimization(void)
+{
+	if (g_app.cfg.optimize_audio)
+		win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+}
+
+static void clear_playback_state(void)
+{
+	g_app.playing[0] = L'\0';
+	g_app.last_pos = 0;
+	g_app.last_dur = -1;
+	win_audio_opt_set_playing(NULL);
+	win_queue_on_selected(&g_app.queue, NULL);
+}
+
 static void play_track(int idx)
 {
 	if (idx < 0 || idx >= g_app.track_count)
 		return;
 	if (!win_player_open(g_app.tracks[idx].path)) {
+		clear_playback_state();
 		set_status(L"无法播放该文件");
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
 		return;
 	}
 	_snwprintf(g_app.playing, WIN_PATH_CAP, L"%ls",
@@ -579,7 +596,7 @@ static void play_track(int idx)
 	sync_anim_timer();
 	if (g_app.opt_retry_after_play && !win_audio_opt_is_running()) {
 		g_app.opt_retry_after_play = false;
-		win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+		maybe_start_optimization();
 	}
 }
 
@@ -592,16 +609,33 @@ static void handle_eos(uintptr_t gen)
 	idx = win_queue_next(&g_app.queue, true);
 	if (idx < 0) {
 		win_player_stop();
-		win_audio_opt_set_playing(NULL);
+		clear_playback_state();
 		set_status(L"播放结束");
 		sync_anim_timer();
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
 		if (g_app.opt_retry_after_play && !win_audio_opt_is_running()) {
 			g_app.opt_retry_after_play = false;
-			win_audio_opt_start_library(g_app.hwnd, NULL);
+			maybe_start_optimization();
 		}
 		return;
 	}
 	play_track(idx);
+}
+
+static void handle_player_error(uintptr_t gen, HRESULT hr)
+{
+	wchar_t buf[128];
+
+	if (!win_player_is_current_gen(gen))
+		return;
+	win_player_stop();
+	clear_playback_state();
+	_snwprintf(buf, 128, L"播放失败（错误 0x%08lX）",
+		   (unsigned long)hr);
+	buf[127] = L'\0';
+	set_status(buf);
+	sync_anim_timer();
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
 static void do_move_track(int from, int to)
@@ -855,7 +889,7 @@ static void do_import_local_audio(void)
 		if (g_app.cfg.autoplay_import && idx >= 0)
 			play_track(idx);
 		set_status(L"该音频已在曲库中");
-		win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+		maybe_start_optimization();
 		return;
 	}
 
@@ -878,7 +912,7 @@ static void do_import_local_audio(void)
 	if (g_app.cfg.autoplay_import && idx >= 0)
 		play_track(idx);
 	set_status(L"已导入本地音频");
-	win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+	maybe_start_optimization();
 }
 
 static void open_import_dialog_flow(void)
@@ -1009,6 +1043,10 @@ static void on_clear_temp_cache_cb(void *ctx)
 	wchar_t buf[96];
 
 	(void)ctx;
+	if (g_app.importing || win_audio_opt_is_running()) {
+		set_status(L"导入或音频优化进行中，请稍后再清理缓存");
+		return;
+	}
 	freed = win_clear_temp_cache();
 	refresh_settings_snapshot();
 	if (freed == 0) {
@@ -1352,7 +1390,8 @@ static void paint_titlebar(void)
 	win_draw_icon_import(g_app.rt, &g_app.gfx, g_app.br, imp_ic,
 			     g_app.pal.on_primary);
 	imp_tx.left += 24.0f;
-	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_label, L"导入",
+	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_label,
+		      g_app.importing ? L"取消" : L"导入",
 		      imp_tx, g_app.pal.on_primary,
 		      DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -2057,6 +2096,11 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 		ShowWindow(g_app.hwnd, SW_MINIMIZE);
 		return;
 	case HIT_IMPORT:
+		if (g_app.importing) {
+			win_importer_cancel();
+			set_status(L"正在取消导入…");
+			return;
+		}
 		start_import_from_clipboard(true);
 		return;
 	case HIT_PREV: {
@@ -2074,6 +2118,7 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 				set_status(L"曲库为空，请先点击右上角“导入”");
 		} else {
 			win_player_toggle();
+			set_status(win_player_is_playing() ? L"正在播放" : L"已暂停");
 			sync_anim_timer();
 			InvalidateRect(g_app.hwnd, NULL, FALSE);
 		}
@@ -2321,12 +2366,18 @@ static void handle_import_done(struct win_import_res *res)
 
 	g_app.importing = false;
 	set_status(res->message);
-	if (res->ok) {
-		scan_library();
-		idx = find_track(res->audio_path);
-		if (g_app.cfg.autoplay_import && idx >= 0)
-			play_track(idx);
+	if (!res->ok) {
+		if (wcscmp(res->message, L"已取消导入") != 0)
+			MessageBoxW(g_app.hwnd, res->message, L"导入失败",
+				    MB_OK | MB_ICONWARNING);
+		free(res);
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+		return;
 	}
+	scan_library();
+	idx = find_track(res->audio_path);
+	if (g_app.cfg.autoplay_import && idx >= 0)
+		play_track(idx);
 	free(res);
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
@@ -2552,6 +2603,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		if (wp == VK_SPACE) {
 			if (g_app.playing[0]) {
 				win_player_toggle();
+				set_status(win_player_is_playing() ? L"正在播放" : L"已暂停");
 				sync_anim_timer();
 				InvalidateRect(hwnd, NULL, FALSE);
 			} else if (g_app.track_count > 0) {
@@ -2600,6 +2652,9 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	case WM_APP_PLAYER_READY:
 		win_player_on_ready((uintptr_t)wp);
+		return 0;
+	case WM_APP_PLAYER_ERROR:
+		handle_player_error((uintptr_t)wp, (HRESULT)lp);
 		return 0;
 	case WM_APP_IMPORT_PROGRESS: {
 		struct win_import_prog *ev = (struct win_import_prog *)lp;
@@ -2695,6 +2750,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	}
 	case WM_DESTROY:
+		if (g_app.importing)
+			win_importer_cancel();
 		win_audio_opt_request_stop();
 		KillTimer(hwnd, TIMER_TICK_ID);
 		KillTimer(hwnd, TIMER_SLEEP_ID);
@@ -2709,6 +2766,25 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		break;
 	}
 	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static HANDLE g_child_job;
+
+static void init_child_job(void)
+{
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+	HANDLE job = CreateJobObjectW(NULL, NULL);
+
+	if (!job)
+		return;
+	jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+				     &jeli, sizeof(jeli)) ||
+	    !AssignProcessToJobObject(job, GetCurrentProcess())) {
+		CloseHandle(job);
+		return;
+	}
+	g_child_job = job;
 }
 
 static bool activate_existing_instance(void)
@@ -2749,6 +2825,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 		return 0;
 	}
 
+	init_child_job();
 	srand((unsigned int)GetTickCount());
 	if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {
 		if (single_mtx)
@@ -2818,7 +2895,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	ShowWindow(g_app.hwnd, show);
 	UpdateWindow(g_app.hwnd);
 	SetTimer(g_app.hwnd, TIMER_TICK_ID, TIMER_TICK_MS, NULL);
-	win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+	maybe_start_optimization();
 
 	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
 		TranslateMessage(&msg);
