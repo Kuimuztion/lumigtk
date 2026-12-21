@@ -2150,6 +2150,11 @@ static void handle_lbutton_down(float x, float y)
 
 static void handle_lbutton_up(float x, float y)
 {
+	bool was_drag;
+	int drag_from;
+	int drag_to;
+	enum ui_hit pressed;
+	int pressed_idx;
 	int idx = -1;
 	enum ui_hit h;
 
@@ -2170,17 +2175,24 @@ static void handle_lbutton_up(float x, float y)
 
 	if (g_app.press_kind == HIT_NONE)
 		return;
+	/*
+	 * ReleaseCapture() 会同步派发 WM_CAPTURECHANGED 并清空按下/拖拽状态，
+	 * 必须先快照并复位状态再释放捕获，否则后续命中判断全部失效。
+	 */
+	was_drag = g_app.drag_active;
+	drag_from = g_app.drag_cand_idx;
+	drag_to = g_app.drag_target_idx;
+	pressed = g_app.press_kind;
+	pressed_idx = g_app.press_idx;
+	g_app.drag_active = false;
+	g_app.drag_cand_idx = -1;
+	g_app.press_kind = HIT_NONE;
+	g_app.press_idx = -1;
 	ReleaseCapture();
-	if (g_app.drag_active) {
-		int from = g_app.drag_cand_idx;
-		int to = g_app.drag_target_idx;
 
-		g_app.drag_active = false;
-		g_app.drag_cand_idx = -1;
-		g_app.press_kind = HIT_NONE;
-		g_app.press_idx = -1;
-		if (from >= 0 && to >= 0 && from != to) {
-			do_move_track(from, to);
+	if (was_drag) {
+		if (drag_from >= 0 && drag_to >= 0 && drag_from != drag_to) {
+			do_move_track(drag_from, drag_to);
 			set_status(L"已调整曲目顺序");
 		}
 		InvalidateRect(g_app.hwnd, NULL, FALSE);
@@ -2188,12 +2200,9 @@ static void handle_lbutton_up(float x, float y)
 	}
 
 	h = hit_test(x, y, &idx);
-	if (h == g_app.press_kind &&
-	    ((h != HIT_ROW && h != HIT_ROW_MORE) || idx == g_app.press_idx))
+	if (h == pressed &&
+	    ((h != HIT_ROW && h != HIT_ROW_MORE) || idx == pressed_idx))
 		execute_hit_action(h, idx, x, y);
-	g_app.press_kind = HIT_NONE;
-	g_app.press_idx = -1;
-	g_app.drag_cand_idx = -1;
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
