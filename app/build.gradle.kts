@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
   id("com.android.application")
   id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val keystorePropsFile = rootProject.file("keystore.properties")
-val keystoreProps = java.util.Properties().apply {
+val keystoreProps = Properties().apply {
   if (keystorePropsFile.exists()) {
-    java.io.FileInputStream(keystorePropsFile).use { load(it) }
+    FileInputStream(keystorePropsFile).use { load(it) }
   }
 }
 

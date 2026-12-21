@@ -33,7 +33,7 @@ jobs:
           echo "sdkmanager: $SDKM"
           export PATH="$(dirname "$SDKM"):$ANDROID_HOME/platform-tools:$PATH"
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;36.0.0"
+          sdkmanager --install "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - uses: gradle/actions/setup-gradle@v4
 
