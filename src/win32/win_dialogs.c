@@ -865,7 +865,7 @@ static void import_dlg_paint(struct import_dlg_state *st)
 		      win_d2d_rect(22.0f, 14.0f, w - 44.0f, 26.0f),
 		      st->pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
 	win_draw_text(st->rt, st->br, st->gfx->fmt_small,
-		      L"支持 B 站、抖音、快手视频链接（含分享口令），自动提取无损 FLAC",
+		      L"支持 B 站、抖音、快手视频链接（含分享口令），自动优化音频体积",
 		      win_d2d_rect(22.0f, 44.0f, w - 44.0f, 22.0f),
 		      st->pal.on_surface_variant,
 		      DWRITE_TEXT_ALIGNMENT_LEADING);

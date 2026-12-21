@@ -145,14 +145,14 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		}
 		return;
 	}
-	if (strcmp(sec, "palette") == 0 && strncmp(k, "color", 5) == 0) {
+	if (strcmp(sec, "palette") == 0 && strncmp(k, "color", 5) == 0 &&
+	    k[5] >= '1' && k[5] <= '3' && k[6] == '\0') {
 		int idx = k[5] - '1';
 		unsigned int ur = 0;
 		unsigned int ug = 0;
 		unsigned int ub = 0;
 
-		if (idx >= 0 && idx < 3 &&
-		    sscanf(v, "#%2x%2x%2x", &ur, &ug, &ub) == 3) {
+		if (sscanf(v, "#%2x%2x%2x", &ur, &ug, &ub) == 3) {
 			s->colors[idx][0] = (int)ur;
 			s->colors[idx][1] = (int)ug;
 			s->colors[idx][2] = (int)ub;

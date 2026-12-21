@@ -1,0 +1,702 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * 版本化音频体积优化引擎：
+ * - 将高体积无损/高码率音频（如 FLAC/WAV）优化为高兼容 128 kbps AAC-LC (.m4a)
+ *   （带 +faststart 原子头，Windows MFPlay 与 Android Media3 均原生硬解）
+ * - 使用 %LOCALAPPDATA%\lumigtk\audio_opt_state.tsv 记录每个已优化文件的
+ *   (文件名, 优化模块版本, 文件大小, 修改时间)；普通软件更新不重复转码，
+ *   仅当 WIN_AUDIO_OPT_VERSION 递增或遇到未优化新文件时才触发转换。
+ */
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#include "win_audio_opt.h"
+#include "win_messages.h"
+
+#define OPT_MIN_VALID_BYTES	1024ULL
+#define OPT_HEADER_LINE		"# lumigtk-audio-opt-state v1"
+
+struct opt_record {
+	wchar_t		fname[WIN_PATH_CAP];
+	int		version;
+	uint64_t	size_bytes;
+	uint64_t	mtime_ft;
+};
+
+struct opt_table {
+	struct opt_record	*items;
+	int			count;
+	int			cap;
+};
+
+struct opt_job {
+	HWND	hwnd;
+	wchar_t	playing_path[WIN_PATH_CAP];
+};
+
+static CRITICAL_SECTION g_state_cs;
+static INIT_ONCE g_cs_once = INIT_ONCE_STATIC_INIT;
+static wchar_t g_playing_path[WIN_PATH_CAP];
+static volatile LONG g_running;
+static volatile LONG g_stop_req;
+
+static BOOL CALLBACK init_state_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void)once;
+	(void)param;
+	(void)ctx;
+	InitializeCriticalSection(&g_state_cs);
+	return TRUE;
+}
+
+static void lock_state(void)
+{
+	InitOnceExecuteOnce(&g_cs_once, init_state_cs, NULL, NULL);
+	EnterCriticalSection(&g_state_cs);
+}
+
+static void unlock_state(void)
+{
+	LeaveCriticalSection(&g_state_cs);
+}
+
+static const wchar_t *basename_ptr(const wchar_t *path)
+{
+	const wchar_t *s1 = wcsrchr(path, L'\\');
+	const wchar_t *s2 = wcsrchr(path, L'/');
+	const wchar_t *p = path;
+
+	if (s1 && s1 + 1 > p)
+		p = s1 + 1;
+	if (s2 && s2 + 1 > p)
+		p = s2 + 1;
+	return p;
+}
+
+static bool get_file_stat(const wchar_t *path, uint64_t *out_size,
+			  uint64_t *out_mtime)
+{
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+
+	if (!path || !*path)
+		return false;
+	if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad))
+		return false;
+	if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		return false;
+	if (out_size)
+		*out_size = ((uint64_t)fad.nFileSizeHigh << 32) |
+			    (uint64_t)fad.nFileSizeLow;
+	if (out_mtime)
+		*out_mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime
+			      << 32) |
+			     (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+	return true;
+}
+
+static bool state_file_path(wchar_t *out, size_t cap)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	int n;
+
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return false;
+	n = _snwprintf(out, cap, L"%ls\\audio_opt_state.tsv", dir);
+	return n > 0 && (size_t)n < cap;
+}
+
+static void table_free(struct opt_table *t)
+{
+	free(t->items);
+	t->items = NULL;
+	t->count = 0;
+	t->cap = 0;
+}
+
+static int table_find(const struct opt_table *t, const wchar_t *fname)
+{
+	int i;
+
+	for (i = 0; i < t->count; ++i) {
+		if (_wcsicmp(t->items[i].fname, fname) == 0)
+			return i;
+	}
+	return -1;
+}
+
+static void table_upsert(struct opt_table *t, const wchar_t *fname,
+			 int ver, uint64_t sz, uint64_t mt)
+{
+	int idx = table_find(t, fname);
+	struct opt_record *r;
+
+	if (idx >= 0) {
+		r = &t->items[idx];
+	} else {
+		if (t->count >= t->cap) {
+			int ncap = t->cap ? t->cap * 2 : 64;
+			struct opt_record *ni = realloc(
+				t->items, (size_t)ncap * sizeof(*ni));
+
+			if (!ni)
+				return;
+			t->items = ni;
+			t->cap = ncap;
+		}
+		r = &t->items[t->count++];
+		memset(r, 0, sizeof(*r));
+	}
+	_snwprintf(r->fname, WIN_PATH_CAP, L"%ls", fname);
+	r->fname[WIN_PATH_CAP - 1] = L'\0';
+	r->version = ver;
+	r->size_bytes = sz;
+	r->mtime_ft = mt;
+}
+
+static void table_remove(struct opt_table *t, const wchar_t *fname)
+{
+	int idx = table_find(t, fname);
+	int i;
+
+	if (idx < 0)
+		return;
+	for (i = idx; i + 1 < t->count; ++i)
+		t->items[i] = t->items[i + 1];
+	--t->count;
+}
+
+static void table_load_locked(struct opt_table *t)
+{
+	wchar_t path[WIN_PATH_CAP];
+	char line[WIN_PATH_CAP * 4 + 128];
+	FILE *fp;
+
+	memset(t, 0, sizeof(*t));
+	if (!state_file_path(path, WIN_PATH_CAP))
+		return;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *t1, *t2, *t3;
+		char *end;
+		size_t len = strlen(line);
+		wchar_t *wname;
+		int ver;
+		uint64_t sz, mt;
+
+		while (len > 0 && (line[len - 1] == '\n' ||
+				   line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (!line[0] || line[0] == '#')
+			continue;
+		t1 = strchr(line, '\t');
+		if (!t1)
+			continue;
+		*t1++ = '\0';
+		t2 = strchr(t1, '\t');
+		if (!t2)
+			continue;
+		*t2++ = '\0';
+		t3 = strchr(t2, '\t');
+		if (!t3)
+			continue;
+		*t3++ = '\0';
+
+		ver = (int)strtol(t1, &end, 10);
+		if (end == t1 || ver <= 0)
+			continue;
+		sz = (uint64_t)strtoull(t2, &end, 10);
+		if (end == t2)
+			continue;
+		mt = (uint64_t)strtoull(t3, &end, 10);
+		if (end == t3)
+			continue;
+		wname = win_utf8_to_wide(line);
+		if (!wname || !*wname) {
+			free(wname);
+			continue;
+		}
+		table_upsert(t, wname, ver, sz, mt);
+		free(wname);
+	}
+	fclose(fp);
+}
+
+static void table_save_locked(const struct opt_table *t)
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+	int i;
+
+	if (!state_file_path(path, WIN_PATH_CAP))
+		return;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return;
+	fprintf(fp, "%s\n", OPT_HEADER_LINE);
+	for (i = 0; i < t->count; ++i) {
+		char *u8 = win_wide_to_utf8(t->items[i].fname);
+
+		if (u8) {
+			fprintf(fp, "%s\t%d\t%llu\t%llu\n", u8,
+				t->items[i].version,
+				(unsigned long long)t->items[i].size_bytes,
+				(unsigned long long)t->items[i].mtime_ft);
+			free(u8);
+		}
+	}
+	fclose(fp);
+	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+}
+
+static bool is_up_to_date(const struct opt_table *t, const wchar_t *fname,
+			  uint64_t sz, uint64_t mt)
+{
+	int idx = table_find(t, fname);
+
+	if (idx < 0)
+		return false;
+	return t->items[idx].version >= WIN_AUDIO_OPT_VERSION &&
+	       t->items[idx].size_bytes == sz &&
+	       t->items[idx].mtime_ft == mt;
+}
+
+bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
+			      char **err_out)
+{
+	const wchar_t *argv[] = {
+		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error", L"-y",
+		L"-i", src_path, L"-map", L"0:a:0", L"-vn",
+		L"-c:a", L"aac", L"-b:a", L"128k", L"-ar", L"44100",
+		L"-ac", L"2", L"-movflags", L"+faststart",
+		dst_path, NULL,
+	};
+	char *out = NULL;
+	uint64_t out_sz = 0;
+	bool ok;
+
+	if (!src_path || !*src_path || !dst_path || !*dst_path)
+		return false;
+	ok = win_run_command(argv, &out);
+	if (!ok || !get_file_stat(dst_path, &out_sz, NULL) ||
+	    out_sz < OPT_MIN_VALID_BYTES) {
+		DeleteFileW(dst_path);
+		if (err_out)
+			*err_out = out;
+		else
+			free(out);
+		return false;
+	}
+	free(out);
+	return true;
+}
+
+void win_audio_opt_mark_current(const wchar_t *audio_path)
+{
+	struct opt_table t;
+	uint64_t sz = 0;
+	uint64_t mt = 0;
+	const wchar_t *fname;
+
+	if (!audio_path || !*audio_path)
+		return;
+	if (!get_file_stat(audio_path, &sz, &mt))
+		return;
+	fname = basename_ptr(audio_path);
+	lock_state();
+	table_load_locked(&t);
+	table_upsert(&t, fname, WIN_AUDIO_OPT_VERSION, sz, mt);
+	table_save_locked(&t);
+	table_free(&t);
+	unlock_state();
+}
+
+void win_audio_opt_rename_record(const wchar_t *old_fname,
+				 const wchar_t *new_fname)
+{
+	struct opt_table t;
+	int idx;
+
+	if (!old_fname || !*old_fname || !new_fname || !*new_fname)
+		return;
+	if (_wcsicmp(old_fname, new_fname) == 0)
+		return;
+	lock_state();
+	table_load_locked(&t);
+	idx = table_find(&t, old_fname);
+	if (idx >= 0) {
+		int ver = t.items[idx].version;
+		uint64_t sz = t.items[idx].size_bytes;
+		uint64_t mt = t.items[idx].mtime_ft;
+
+		table_remove(&t, old_fname);
+		table_upsert(&t, new_fname, ver, sz, mt);
+		table_save_locked(&t);
+	}
+	table_free(&t);
+	unlock_state();
+}
+
+void win_audio_opt_remove_record(const wchar_t *fname)
+{
+	struct opt_table t;
+
+	if (!fname || !*fname)
+		return;
+	lock_state();
+	table_load_locked(&t);
+	if (table_find(&t, fname) >= 0) {
+		table_remove(&t, fname);
+		table_save_locked(&t);
+	}
+	table_free(&t);
+	unlock_state();
+}
+
+static void post_opt_progress(HWND hwnd, int done, int total,
+			      const wchar_t *old_fn, const wchar_t *new_fn,
+			      const wchar_t *text)
+{
+	struct win_opt_prog *ev;
+
+	if (!hwnd || !IsWindow(hwnd))
+		return;
+	ev = calloc(1, sizeof(*ev));
+	if (!ev)
+		return;
+	ev->done = done;
+	ev->total = total;
+	if (old_fn) {
+		_snwprintf(ev->old_fname, WIN_PATH_CAP, L"%ls", old_fn);
+		ev->old_fname[WIN_PATH_CAP - 1] = L'\0';
+	}
+	if (new_fn) {
+		_snwprintf(ev->new_fname, WIN_PATH_CAP, L"%ls", new_fn);
+		ev->new_fname[WIN_PATH_CAP - 1] = L'\0';
+	}
+	if (text) {
+		_snwprintf(ev->text, 160, L"%ls", text);
+		ev->text[159] = L'\0';
+	}
+	if (!PostMessageW(hwnd, WM_APP_OPT_PROGRESS, 0, (LPARAM)ev))
+		free(ev);
+}
+
+static bool is_lossless_or_heavy_ext(const wchar_t *fname)
+{
+	const wchar_t *dot = wcsrchr(fname, L'.');
+
+	if (!dot)
+		return false;
+	return _wcsicmp(dot, L".flac") == 0 || _wcsicmp(dot, L".wav") == 0 ||
+	       _wcsicmp(dot, L".ogg") == 0 || _wcsicmp(dot, L".opus") == 0;
+}
+
+static bool move_or_copy_replace(const wchar_t *src, const wchar_t *dst)
+{
+	if (MoveFileExW(src, dst,
+			MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+		return true;
+	if (CopyFileW(src, dst, FALSE)) {
+		DeleteFileW(src);
+		return true;
+	}
+	return false;
+}
+
+void win_audio_opt_set_playing(const wchar_t *playing_path)
+{
+	lock_state();
+	if (playing_path && *playing_path) {
+		_snwprintf(g_playing_path, WIN_PATH_CAP, L"%ls", playing_path);
+		g_playing_path[WIN_PATH_CAP - 1] = L'\0';
+	} else {
+		g_playing_path[0] = L'\0';
+	}
+	unlock_state();
+}
+
+static bool is_currently_playing(const wchar_t *full_path)
+{
+	bool busy;
+
+	lock_state();
+	busy = g_playing_path[0] != L'\0' &&
+	       _wcsicmp(full_path, g_playing_path) == 0;
+	unlock_state();
+	return busy;
+}
+
+static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
+			      const wchar_t *fname, wchar_t *out_new_fname,
+			      size_t out_cap, uint64_t *out_saved,
+			      bool *out_busy)
+{
+	wchar_t src_path[WIN_PATH_CAP];
+	wchar_t tmp_m4a[WIN_PATH_CAP];
+	wchar_t stem[WIN_PATH_CAP];
+	wchar_t dst_path[WIN_PATH_CAP];
+	const wchar_t *dot;
+	uint64_t old_sz = 0;
+	uint64_t new_sz = 0;
+	uint64_t new_mt = 0;
+	bool heavy;
+	bool same_path;
+
+	*out_saved = 0;
+	*out_busy = false;
+	out_new_fname[0] = L'\0';
+
+	_snwprintf(src_path, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
+	src_path[WIN_PATH_CAP - 1] = L'\0';
+	if (is_currently_playing(src_path)) {
+		*out_busy = true;
+		return false;
+	}
+	if (!get_file_stat(src_path, &old_sz, NULL))
+		return false;
+
+	_snwprintf(tmp_m4a, WIN_PATH_CAP, L"%ls\\opt_%08lx_%08lx.m4a",
+		   wdir, (unsigned long)GetCurrentProcessId(),
+		   (unsigned long)GetTickCount());
+	tmp_m4a[WIN_PATH_CAP - 1] = L'\0';
+	DeleteFileW(tmp_m4a);
+
+	if (!win_audio_opt_encode_m4a(src_path, tmp_m4a, NULL))
+		return false;
+	if (!get_file_stat(tmp_m4a, &new_sz, NULL)) {
+		DeleteFileW(tmp_m4a);
+		return false;
+	}
+
+	/* 转码期间用户可能刚好开始播放该曲目，替换前二次复核 */
+	if (is_currently_playing(src_path)) {
+		DeleteFileW(tmp_m4a);
+		*out_busy = true;
+		return false;
+	}
+
+	heavy = is_lossless_or_heavy_ext(fname);
+	/* 防止负优化：若非无损格式且压缩后反而更大/几乎没省空间，保留原文件并标记完成 */
+	if (!heavy && new_sz >= (old_sz * 95ULL) / 100ULL) {
+		DeleteFileW(tmp_m4a);
+		win_audio_opt_mark_current(src_path);
+		_snwprintf(out_new_fname, out_cap, L"%ls", fname);
+		out_new_fname[out_cap - 1] = L'\0';
+		return true;
+	}
+
+	_snwprintf(stem, WIN_PATH_CAP, L"%ls", fname);
+	stem[WIN_PATH_CAP - 1] = L'\0';
+	dot = wcsrchr(stem, L'.');
+	if (dot && dot > stem)
+		*(wchar_t *)dot = L'\0';
+
+	_snwprintf(dst_path, WIN_PATH_CAP, L"%ls\\%ls.m4a", dir, stem);
+	dst_path[WIN_PATH_CAP - 1] = L'\0';
+	same_path = _wcsicmp(src_path, dst_path) == 0;
+	if (!same_path && win_file_exists(dst_path))
+		win_unique_audio_path(dir, stem, L"m4a", dst_path,
+				      WIN_PATH_CAP);
+
+	if (!move_or_copy_replace(tmp_m4a, dst_path)) {
+		DeleteFileW(tmp_m4a);
+		if (GetLastError() == ERROR_SHARING_VIOLATION)
+			*out_busy = true;
+		return false;
+	}
+	if (!same_path && !DeleteFileW(src_path)) {
+		/* 原文件被占用无法移除，回滚新文件避免曲库出现双份 */
+		DeleteFileW(dst_path);
+		*out_busy = true;
+		return false;
+	}
+
+	if (get_file_stat(dst_path, &new_sz, &new_mt)) {
+		const wchar_t *nfn = basename_ptr(dst_path);
+		struct opt_table t;
+
+		lock_state();
+		table_load_locked(&t);
+		if (!same_path)
+			table_remove(&t, fname);
+		table_upsert(&t, nfn, WIN_AUDIO_OPT_VERSION, new_sz, new_mt);
+		table_save_locked(&t);
+		table_free(&t);
+		unlock_state();
+
+		_snwprintf(out_new_fname, out_cap, L"%ls", nfn);
+		out_new_fname[out_cap - 1] = L'\0';
+		if (old_sz > new_sz)
+			*out_saved = old_sz - new_sz;
+		return true;
+	}
+	return false;
+}
+
+static DWORD WINAPI opt_worker(LPVOID arg)
+{
+	struct opt_job *job = arg;
+	struct win_opt_done *done_ev;
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t wdir[WIN_PATH_CAP];
+	wchar_t pat[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	wchar_t **pending = NULL;
+	int pcount = 0;
+	int pcap = 0;
+	struct opt_table t;
+	int optimized = 0;
+	int skipped_busy = 0;
+	int failed = 0;
+	uint64_t bytes_saved = 0;
+	int i;
+
+	if (!win_audio_dir(dir, WIN_PATH_CAP) ||
+	    !win_tmp_work_dir(wdir, WIN_PATH_CAP))
+		goto finish;
+
+	lock_state();
+	table_load_locked(&t);
+	unlock_state();
+
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	pat[WIN_PATH_CAP - 1] = L'\0';
+	h = FindFirstFileW(pat, &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			uint64_t sz, mt;
+			wchar_t *copy;
+
+			if ((fd.dwFileAttributes &
+			     FILE_ATTRIBUTE_DIRECTORY) != 0)
+				continue;
+			if (!win_is_supported_audio(fd.cFileName))
+				continue;
+			sz = ((uint64_t)fd.nFileSizeHigh << 32) |
+			     (uint64_t)fd.nFileSizeLow;
+			mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime
+			      << 32) |
+			     (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+			if (is_up_to_date(&t, fd.cFileName, sz, mt))
+				continue;
+			if (pcount >= pcap) {
+				int ncap = pcap ? pcap * 2 : 32;
+				wchar_t **np = realloc(
+					pending, (size_t)ncap * sizeof(*np));
+
+				if (!np)
+					break;
+				pending = np;
+				pcap = ncap;
+			}
+			copy = _wcsdup(fd.cFileName);
+			if (copy)
+				pending[pcount++] = copy;
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+	table_free(&t);
+
+	for (i = 0; i < pcount && !InterlockedCompareExchange(&g_stop_req, 0, 0);
+	     ++i) {
+		wchar_t full[WIN_PATH_CAP];
+		wchar_t new_fn[WIN_PATH_CAP] = { 0 };
+		wchar_t msg[160];
+		uint64_t saved = 0;
+		bool busy = false;
+
+		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, pending[i]);
+		full[WIN_PATH_CAP - 1] = L'\0';
+		if (is_currently_playing(full)) {
+			++skipped_busy;
+			continue;
+		}
+
+		_snwprintf(msg, 160, L"正在优化曲库体积 (%d/%d): %ls",
+			   i + 1, pcount, pending[i]);
+		msg[159] = L'\0';
+		post_opt_progress(job->hwnd, i, pcount, NULL, NULL, msg);
+
+		if (optimize_one_file(dir, wdir, pending[i], new_fn,
+				      WIN_PATH_CAP, &saved, &busy)) {
+			if (saved > 0) {
+				++optimized;
+				bytes_saved += saved;
+			}
+			post_opt_progress(job->hwnd, i + 1, pcount,
+					  pending[i], new_fn, NULL);
+		} else if (busy) {
+			++skipped_busy;
+		} else {
+			++failed;
+		}
+	}
+
+	for (i = 0; i < pcount; ++i)
+		free(pending[i]);
+	free(pending);
+
+finish:
+	InterlockedExchange(&g_running, 0);
+	done_ev = calloc(1, sizeof(*done_ev));
+	if (done_ev && job->hwnd && IsWindow(job->hwnd)) {
+		done_ev->optimized = optimized;
+		done_ev->skipped_busy = skipped_busy;
+		done_ev->failed = failed;
+		done_ev->bytes_saved = bytes_saved;
+		if (!PostMessageW(job->hwnd, WM_APP_OPT_DONE, 0,
+				  (LPARAM)done_ev))
+			free(done_ev);
+	} else {
+		free(done_ev);
+	}
+	free(job);
+	return 0;
+}
+
+bool win_audio_opt_start_library(HWND hwnd, const wchar_t *playing_path)
+{
+	struct opt_job *job;
+	HANDLE th;
+
+	if (!hwnd)
+		return false;
+	if (InterlockedCompareExchange(&g_running, 1, 0) != 0)
+		return false;
+	InterlockedExchange(&g_stop_req, 0);
+
+	win_audio_opt_set_playing(playing_path);
+	job = calloc(1, sizeof(*job));
+	if (!job) {
+		InterlockedExchange(&g_running, 0);
+		return false;
+	}
+	job->hwnd = hwnd;
+	th = CreateThread(NULL, 0, opt_worker, job, 0, NULL);
+	if (!th) {
+		free(job);
+		InterlockedExchange(&g_running, 0);
+		return false;
+	}
+	CloseHandle(th);
+	return true;
+}
+
+bool win_audio_opt_is_running(void)
+{
+	return InterlockedCompareExchange(&g_running, 0, 0) != 0;
+}
+
+void win_audio_opt_request_stop(void)
+{
+	InterlockedExchange(&g_stop_req, 1);
+}

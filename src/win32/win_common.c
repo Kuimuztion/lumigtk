@@ -565,7 +565,8 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE,
 			    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
 			    env, NULL, &si, &pi)) {
-		const char *err = "无法启动外部程序";
+		const char *err =
+			"无法启动外部程序，请安装 yt-dlp 与 ffmpeg（或运行安装目录中的 install_deps.ps1）";
 
 		cbuf_append(&all, err, strlen(err));
 		/* 启动失败：关闭管道并释放缓冲 */
@@ -578,6 +579,14 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 
 	while (ReadFile(rpipe, chunk, sizeof(chunk), &nread, NULL) &&
 	       nread > 0) {
+		/* 限制子进程总日志缓存上限 256 KB，防止异常工具刷屏耗尽内存 */
+		if (all.len > 262144) {
+			size_t keep = 65536;
+
+			memmove(all.data, all.data + (all.len - keep), keep);
+			all.len = keep;
+			all.data[all.len] = '\0';
+		}
 		cbuf_append(&all, chunk, nread);
 		if (on_line)
 			feed_lines(&line, chunk, nread, on_line, data);

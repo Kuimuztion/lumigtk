@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_audio_opt.h"
 #include "win_common.h"
 #include "win_importer.h"
 #include "win_messages.h"
@@ -136,7 +137,7 @@ static void resolve_short_link(struct import_job *job)
 		L"curl", L"-sL", L"--proto", L"=http,https",
 		L"--proto-redir", L"=http,https", L"-o", L"NUL",
 		L"-w", L"%{url_effective}", L"--max-time", L"20",
-		job->url, NULL,
+		L"--", job->url, NULL,
 	};
 	char *out = NULL;
 	char *line = NULL;
@@ -149,7 +150,8 @@ static void resolve_short_link(struct import_job *job)
 		wurl = line && *line ? win_utf8_to_wide(line) : NULL;
 		if (wurl &&
 		    (_wcsnicmp(wurl, L"https://", 8) == 0 ||
-		     _wcsnicmp(wurl, L"http://", 7) == 0)) {
+		     _wcsnicmp(wurl, L"http://", 7) == 0) &&
+		    host_supported(wurl)) {
 			free(job->url);
 			job->url = wurl;
 			wurl = NULL;
@@ -270,9 +272,7 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	argv[n++] = L"--newline";
 	argv[n++] = L"--no-colors";
 	argv[n++] = L"-f";
-	argv[n++] = L"bv*+ba/b";
-	argv[n++] = L"--merge-output-format";
-	argv[n++] = L"mkv";
+	argv[n++] = L"ba/bv*+ba/b";
 	argv[n++] = L"--print-to-file";
 	argv[n++] = L"after_move:filepath";
 	argv[n++] = pathfile;
@@ -282,6 +282,7 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 		argv[n++] = L"--cookies";
 		argv[n++] = cookies;
 	}
+	argv[n++] = L"--";
 	argv[n++] = job->url;
 	argv[n] = NULL;
 
@@ -344,13 +345,8 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 static bool convert_audio(struct import_job *job, const wchar_t *video,
 			  const wchar_t *audio)
 {
-	const wchar_t *argv[] = {
-		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error", L"-y",
-		L"-i", video, L"-map", L"0:a:0", L"-vn", L"-c:a", L"flac",
-		audio, NULL,
-	};
 	char *out = NULL;
-	bool ok = win_run_command(argv, &out);
+	bool ok = win_audio_opt_encode_m4a(video, audio, &out);
 
 	if (!ok)
 		set_job_error(job, L"转换失败", out);
@@ -372,17 +368,22 @@ static bool run_import(struct import_job *job)
 
 	extract_track_name(video, name, WIN_PATH_CAP);
 	if (!win_audio_dir(dir, WIN_PATH_CAP)) {
+		DeleteFileW(video);
 		_snwprintf(job->message, 512, L"无法创建音频目录");
 		return false;
 	}
-	win_unique_audio_path(dir, name, L"flac", job->audio_path,
+	win_unique_audio_path(dir, name, L"m4a", job->audio_path,
 			      WIN_PATH_CAP);
 
-	post_progress(job, 0.90, L"转换为音频");
+	post_progress(job, 0.90, L"优化并转换音频");
 	if (!convert_audio(job, video, job->audio_path)) {
+		DeleteFileW(video);
 		job->audio_path[0] = L'\0';
 		return false;
 	}
+	/* 清理临时下载文件并登记当前音频优化版本，避免后续重复转码 */
+	DeleteFileW(video);
+	win_audio_opt_mark_current(job->audio_path);
 	_snwprintf(job->message, 512, L"已导入: %ls", name);
 	return true;
 }

@@ -22,6 +22,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_audio_opt.h"
 #include "win_common.h"
 #include "win_dialogs.h"
 #include "win_draw.h"
@@ -126,10 +127,11 @@ struct app_state {
 	double			import_frac;
 	wchar_t			import_text[128];
 
-	/* 睡眠定时与后台解析更新状态 */
+	/* 睡眠定时、后台解析更新与曲库体积优化状态 */
 	int			sleep_remaining_sec;
 	int			sleep_selected_min;
 	bool			updating_ytdl;
+	bool			opt_retry_after_play;
 
 	float			scroll_y;
 	float			max_scroll;
@@ -568,11 +570,16 @@ static void play_track(int idx)
 	}
 	_snwprintf(g_app.playing, WIN_PATH_CAP, L"%ls",
 		   g_app.tracks[idx].path);
+	win_audio_opt_set_playing(g_app.playing);
 	win_queue_on_selected(&g_app.queue, g_app.tracks[idx].path);
 	g_app.last_pos = 0;
 	g_app.last_dur = win_player_duration();
 	set_status(L"正在播放");
 	sync_anim_timer();
+	if (g_app.opt_retry_after_play && !win_audio_opt_is_running()) {
+		g_app.opt_retry_after_play = false;
+		win_audio_opt_start_library(g_app.hwnd, g_app.playing);
+	}
 }
 
 static void handle_eos(uintptr_t gen)
@@ -584,8 +591,13 @@ static void handle_eos(uintptr_t gen)
 	idx = win_queue_next(&g_app.queue, true);
 	if (idx < 0) {
 		win_player_stop();
+		win_audio_opt_set_playing(NULL);
 		set_status(L"播放结束");
 		sync_anim_timer();
+		if (g_app.opt_retry_after_play && !win_audio_opt_is_running()) {
+			g_app.opt_retry_after_play = false;
+			win_audio_opt_start_library(g_app.hwnd, NULL);
+		}
 		return;
 	}
 	play_track(idx);
@@ -682,6 +694,7 @@ static void do_rename_track(int idx)
 		/* 先停止播放释放文件句柄，避免 Windows 重命名冲突 */
 		win_player_stop();
 		g_app.playing[0] = L'\0';
+		win_audio_opt_set_playing(NULL);
 		win_queue_on_selected(&g_app.queue, NULL);
 		g_app.last_pos = 0;
 		g_app.last_dur = -1;
@@ -691,9 +704,10 @@ static void do_rename_track(int idx)
 		set_status(L"重命名失败");
 		return;
 	}
-	/* 先原地更新文件名并持久化顺序，保持该曲目在列表中的相对位置 */
+	/* 先原地更新文件名并持久化顺序，同步更新优化记录表 */
 	_snwprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls", new_fname);
 	g_app.tracks[idx].fname[WIN_PATH_CAP - 1] = L'\0';
+	win_audio_opt_rename_record(old_fname, new_fname);
 	save_current_track_order();
 	scan_library();
 	set_status(L"已重命名");
@@ -761,6 +775,7 @@ static void do_delete_track(int idx)
 	if (was_playing) {
 		win_player_stop();
 		g_app.playing[0] = L'\0';
+		win_audio_opt_set_playing(NULL);
 		win_queue_on_selected(&g_app.queue, NULL);
 		g_app.last_pos = 0;
 		g_app.last_dur = -1;
@@ -770,6 +785,7 @@ static void do_delete_track(int idx)
 		set_status(L"删除失败：文件可能正被占用");
 		return;
 	}
+	win_audio_opt_remove_record(g_app.tracks[idx].fname);
 	for (i = idx; i + 1 < g_app.track_count; ++i)
 		g_app.tracks[i] = g_app.tracks[i + 1];
 	--g_app.track_count;
@@ -860,6 +876,7 @@ static void do_import_local_audio(void)
 	if (g_app.cfg.autoplay_import && idx >= 0)
 		play_track(idx);
 	set_status(L"已导入本地音频");
+	win_audio_opt_start_library(g_app.hwnd, g_app.playing);
 }
 
 static void open_import_dialog_flow(void)
@@ -2621,7 +2638,61 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		refresh_settings_snapshot();
 		return 0;
 	}
+	case WM_APP_OPT_PROGRESS: {
+		struct win_opt_prog *ev = (struct win_opt_prog *)lp;
+
+		if (ev) {
+			if (ev->old_fname[0] && ev->new_fname[0] &&
+			    _wcsicmp(ev->old_fname, ev->new_fname) != 0) {
+				int ti;
+
+				for (ti = 0; ti < g_app.track_count; ++ti) {
+					if (_wcsicmp(g_app.tracks[ti].fname,
+						     ev->old_fname) == 0) {
+						_snwprintf(
+							g_app.tracks[ti].fname,
+							WIN_PATH_CAP, L"%ls",
+							ev->new_fname);
+						g_app.tracks[ti]
+							.fname[WIN_PATH_CAP - 1]
+							= L'\0';
+						save_current_track_order();
+						break;
+					}
+				}
+				scan_library();
+			}
+			if (ev->text[0])
+				set_status(ev->text);
+			free(ev);
+		}
+		return 0;
+	}
+	case WM_APP_OPT_DONE: {
+		struct win_opt_done *ev = (struct win_opt_done *)lp;
+
+		if (ev) {
+			if (ev->skipped_busy > 0)
+				g_app.opt_retry_after_play = true;
+			if (ev->optimized > 0) {
+				wchar_t omsg[160];
+
+				scan_library();
+				_snwprintf(
+					omsg, 160,
+					L"曲库体积优化完成：优化 %d 首，释放 %.1f MB",
+					ev->optimized,
+					(double)ev->bytes_saved /
+						(1024.0 * 1024.0));
+				omsg[159] = L'\0';
+				set_status(omsg);
+			}
+			free(ev);
+		}
+		return 0;
+	}
 	case WM_DESTROY:
+		win_audio_opt_request_stop();
 		KillTimer(hwnd, TIMER_TICK_ID);
 		KillTimer(hwnd, TIMER_SLEEP_ID);
 		if (g_app.anim_timer_on)
@@ -2744,6 +2815,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	ShowWindow(g_app.hwnd, show);
 	UpdateWindow(g_app.hwnd);
 	SetTimer(g_app.hwnd, TIMER_TICK_ID, TIMER_TICK_MS, NULL);
+	win_audio_opt_start_library(g_app.hwnd, g_app.playing);
 
 	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
 		TranslateMessage(&msg);

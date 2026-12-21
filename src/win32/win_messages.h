@@ -16,6 +16,8 @@
  *                            lParam = wchar_t *（堆分配结果提示，主线程 free）
  * - WM_APP_PLAYER_READY:     wParam = (WPARAM)gen（播放代次），lParam = 0，
  *                            表示媒体拓扑就绪，可在主线程安全应用播放倍速
+ * - WM_APP_OPT_PROGRESS:     wParam = 0，lParam = struct win_opt_prog *
+ * - WM_APP_OPT_DONE:         wParam = 0，lParam = struct win_opt_done *
  */
 #define WM_APP_PLAYER_EOS	(WM_APP + 1)
 #define WM_APP_IMPORT_PROGRESS	(WM_APP + 2)
@@ -23,5 +25,7 @@
 #define WM_APP_WALLPAPER_READY	(WM_APP + 4)
 #define WM_APP_YTDL_UPDATE_DONE	(WM_APP + 5)
 #define WM_APP_PLAYER_READY	(WM_APP + 6)
+#define WM_APP_OPT_PROGRESS	(WM_APP + 7)
+#define WM_APP_OPT_DONE		(WM_APP + 8)
 
 #endif /* LUMIGTK_WIN_MESSAGES_H */
