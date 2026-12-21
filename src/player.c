@@ -7,7 +7,8 @@
 
 static GstElement *playbin;
 static player_eos_fn eos_fn;
-static void *eos_data;
+static player_error_fn error_fn;
+static void *cb_data;
 static bool want_play;
 
 static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
@@ -18,11 +19,14 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 	switch (GST_MESSAGE_TYPE(msg)) {
 	case GST_MESSAGE_EOS:
 		if (eos_fn)
-			eos_fn(eos_data);
+			eos_fn(cb_data);
 		break;
 	case GST_MESSAGE_ERROR:
 		gst_message_parse_error(msg, &err, &dbg);
-		g_warning("播放错误: %s", err->message);
+		g_warning("播放错误: %s", err ? err->message : "未知错误");
+		if (error_fn)
+			error_fn(err && err->message ? err->message : "未知错误",
+				 cb_data);
 		g_clear_error(&err);
 		g_free(dbg);
 		break;
@@ -32,12 +36,13 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 	return G_SOURCE_CONTINUE;
 }
 
-bool player_init(player_eos_fn on_eos, void *data)
+bool player_init(player_eos_fn on_eos, player_error_fn on_error, void *data)
 {
 	GstBus *bus;
 
 	eos_fn = on_eos;
-	eos_data = data;
+	error_fn = on_error;
+	cb_data = data;
 	playbin = gst_element_factory_make("playbin", "player");
 	if (!playbin)
 		return false;
