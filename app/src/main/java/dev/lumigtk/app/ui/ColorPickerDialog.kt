@@ -35,8 +35,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -70,16 +72,21 @@ fun CustomColorPickerDialog(
 
         val pickedRgb = hsvToRgb(hue, sat, value)
         val previewPal = remember(pickedRgb, darkMode) {
-                MonetEngine.computePalette(
-                        LumiSettings(
-                                darkMode = darkMode,
-                                seedColor = pickedRgb,
-                        ),
-                )
+                val cfg = LumiSettings(darkMode = darkMode, seedColor = pickedRgb)
+                MonetEngine.computePalette(cfg)
         }
 
         fun syncHex() {
                 hexInput = rgbToHex(hsvToRgb(hue, sat, value))
+        }
+
+        fun applyHex(raw: String) {
+                hexInput = raw
+                val rgb = parseHexColor(raw) ?: return
+                val h = rgbToHsv(rgb)
+                hue = h[0]
+                sat = h[1]
+                value = h[2]
         }
 
         AlertDialog(
@@ -88,54 +95,31 @@ fun CustomColorPickerDialog(
                 titleContentColor = pal.onSurface,
                 shape = RoundedCornerShape(24.dp),
                 title = {
-                        Text(
-                                text = "自定义主题色盘",
-                                fontWeight = FontWeight.SemiBold,
-                        )
+                        Text(text = "自定义主题色盘", fontWeight = FontWeight.SemiBold)
                 },
                 text = {
-                        Column(
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                                SatValColorBoard(
-                                        hue = hue,
-                                        sat = sat,
-                                        value = value,
-                                        onChange = { s, v ->
-                                                sat = s
-                                                value = v
-                                                syncHex()
-                                        },
-                                )
-                                HueSpectrumBar(
-                                        hue = hue,
-                                        onChange = { h ->
-                                                hue = h
-                                                syncHex()
-                                        },
-                                )
-                                ColorPreviewRow(
-                                        picked = pickedRgb,
-                                        previewPal = previewPal,
-                                        hexInput = hexInput,
-                                        pal = pal,
-                                        onHexChange = { raw ->
-                                                hexInput = raw
-                                                parseHexColor(raw)?.let { rgb ->
-                                                        val h = rgbToHsv(rgb)
-                                                        hue = h[0]
-                                                        sat = h[1]
-                                                        value = h[2]
-                                                }
-                                        },
-                                )
-                        }
+                        ColorPickerBody(
+                                hue = hue,
+                                sat = sat,
+                                value = value,
+                                pickedRgb = pickedRgb,
+                                previewPal = previewPal,
+                                hexInput = hexInput,
+                                pal = pal,
+                                onSatValChange = { s, v ->
+                                        sat = s
+                                        value = v
+                                        syncHex()
+                                },
+                                onHueChange = { h ->
+                                        hue = h
+                                        syncHex()
+                                },
+                                onHexChange = ::applyHex,
+                        )
                 },
                 dismissButton = {
-                        TextButton(
-                                onClick = onDismiss,
-                                shape = CircleShape,
-                        ) {
+                        TextButton(onClick = onDismiss, shape = CircleShape) {
                                 Text("取消", color = pal.onSurfaceVariant)
                         }
                 },
@@ -155,6 +139,32 @@ fun CustomColorPickerDialog(
 }
 
 @Composable
+private fun ColorPickerBody(
+        hue: Float,
+        sat: Float,
+        value: Float,
+        pickedRgb: RgbColor,
+        previewPal: MonetPalette,
+        hexInput: String,
+        pal: MonetPalette,
+        onSatValChange: (Float, Float) -> Unit,
+        onHueChange: (Float) -> Unit,
+        onHexChange: (String) -> Unit,
+) {
+        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                SatValColorBoard(hue, sat, value, onSatValChange)
+                HueSpectrumBar(hue, onHueChange)
+                ColorPreviewRow(
+                        picked = pickedRgb,
+                        previewPal = previewPal,
+                        hexInput = hexInput,
+                        pal = pal,
+                        onHexChange = onHexChange,
+                )
+        }
+}
+
+@Composable
 private fun SatValColorBoard(
         hue: Float,
         sat: Float,
@@ -166,60 +176,43 @@ private fun SatValColorBoard(
                 Color(rgb.r, rgb.g, rgb.b)
         }
         val shape = RoundedCornerShape(16.dp)
+        val borderStroke = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))
 
         Canvas(
                 modifier = Modifier
                         .fillMaxWidth()
                         .height(176.dp)
                         .clip(shape)
-                        .border(
-                                BorderStroke(1.dp, Color.White.copy(alpha = 0.2f)),
-                                shape,
-                        )
-                        .pointerInput(Unit) {
-                                detectTapGestures { pt ->
-                                        val s = (pt.x / size.width)
-                                                .coerceIn(0f, 1f)
-                                        val v = (1f - pt.y / size.height)
-                                                .coerceIn(0f, 1f)
-                                        onChange(s, v)
-                                }
-                        }
-                        .pointerInput(Unit) {
-                                detectDragGestures { ch, _ ->
-                                        ch.consume()
-                                        val s = (ch.position.x / size.width)
-                                                .coerceIn(0f, 1f)
-                                        val v = (1f - ch.position.y /
-                                                size.height).coerceIn(0f, 1f)
-                                        onChange(s, v)
-                                }
-                        },
+                        .border(borderStroke, shape)
+                        .satValPointer(onChange),
         ) {
-                drawRect(
-                        brush = Brush.horizontalGradient(
-                                listOf(Color.White, pureHue),
-                        ),
+                val hGrad = Brush.horizontalGradient(listOf(Color.White, pureHue))
+                val vGrad = Brush.verticalGradient(
+                        listOf(Color.Transparent, Color.Black),
                 )
-                drawRect(
-                        brush = Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black),
-                        ),
-                )
+                drawRect(brush = hGrad)
+                drawRect(brush = vGrad)
                 val cx = (sat * size.width).coerceIn(0f, size.width)
                 val cy = ((1f - value) * size.height).coerceIn(0f, size.height)
-                drawCircle(
-                        color = Color.Black.copy(alpha = 0.45f),
-                        radius = 11.dp.toPx(),
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 3.dp.toPx()),
-                )
-                drawCircle(
-                        color = Color.White,
-                        radius = 9.dp.toPx(),
-                        center = Offset(cx, cy),
-                        style = Stroke(width = 2.5.dp.toPx()),
-                )
+                drawPickerThumb(Offset(cx, cy))
+        }
+}
+
+private fun Modifier.satValPointer(onChange: (Float, Float) -> Unit): Modifier {
+        return pointerInput(Unit) {
+                detectTapGestures { pt ->
+                        val s = (pt.x / size.width).coerceIn(0f, 1f)
+                        val v = (1f - pt.y / size.height).coerceIn(0f, 1f)
+                        onChange(s, v)
+                }
+        }.pointerInput(Unit) {
+                detectDragGestures { ch, _ ->
+                        ch.consume()
+                        val s = (ch.position.x / size.width).coerceIn(0f, 1f)
+                        val v = (1f - ch.position.y / size.height)
+                                .coerceIn(0f, 1f)
+                        onChange(s, v)
+                }
         }
 }
 
@@ -244,40 +237,44 @@ private fun HueSpectrumBar(
                         .fillMaxWidth()
                         .height(28.dp)
                         .clip(CircleShape)
-                        .pointerInput(Unit) {
-                                detectTapGestures { pt ->
-                                        val h = (pt.x / size.width * 360f)
-                                                .coerceIn(0f, 360f)
-                                        onChange(h)
-                                }
-                        }
-                        .pointerInput(Unit) {
-                                detectDragGestures { ch, _ ->
-                                        ch.consume()
-                                        val h = (ch.position.x / size.width *
-                                                360f).coerceIn(0f, 360f)
-                                        onChange(h)
-                                }
-                        },
+                        .huePointer(onChange),
         ) {
                 drawRect(brush = Brush.horizontalGradient(spectrum))
-                val cx = (hue / 360f * size.width).coerceIn(
-                        10.dp.toPx(),
-                        size.width - 10.dp.toPx(),
-                )
-                drawCircle(
-                        color = Color.Black.copy(alpha = 0.45f),
-                        radius = 11.dp.toPx(),
-                        center = Offset(cx, size.height * 0.5f),
-                        style = Stroke(width = 3.dp.toPx()),
-                )
-                drawCircle(
-                        color = Color.White,
-                        radius = 9.dp.toPx(),
-                        center = Offset(cx, size.height * 0.5f),
-                        style = Stroke(width = 2.5.dp.toPx()),
-                )
+                val margin = 10.dp.toPx()
+                val cx = (hue / 360f * size.width)
+                        .coerceIn(margin, size.width - margin)
+                drawPickerThumb(Offset(cx, size.height * 0.5f))
         }
+}
+
+private fun Modifier.huePointer(onChange: (Float) -> Unit): Modifier {
+        return pointerInput(Unit) {
+                detectTapGestures { pt ->
+                        onChange((pt.x / size.width * 360f).coerceIn(0f, 360f))
+                }
+        }.pointerInput(Unit) {
+                detectDragGestures { ch, _ ->
+                        ch.consume()
+                        val h = (ch.position.x / size.width * 360f)
+                                .coerceIn(0f, 360f)
+                        onChange(h)
+                }
+        }
+}
+
+private fun DrawScope.drawPickerThumb(center: Offset) {
+        drawCircle(
+                color = Color.Black.copy(alpha = 0.45f),
+                radius = 11.dp.toPx(),
+                center = center,
+                style = Stroke(width = 3.dp.toPx()),
+        )
+        drawCircle(
+                color = Color.White,
+                radius = 9.dp.toPx(),
+                center = center,
+                style = Stroke(width = 2.5.dp.toPx()),
+        )
 }
 
 @Composable
@@ -288,6 +285,14 @@ private fun ColorPreviewRow(
         pal: MonetPalette,
         onHexChange: (String) -> Unit,
 ) {
+        val swatchColor = Color(picked.r, picked.g, picked.b)
+        val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = previewPal.primary,
+                unfocusedBorderColor = pal.outline,
+                focusedTextColor = pal.onSurface,
+                unfocusedTextColor = pal.onSurface,
+                cursorColor = previewPal.primary,
+        )
         Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -297,32 +302,20 @@ private fun ColorPreviewRow(
                         modifier = Modifier
                                 .size(44.dp)
                                 .clip(CircleShape)
-                                .background(
-                                        Color(picked.r, picked.g, picked.b),
-                                )
-                                .border(
-                                        2.dp,
-                                        previewPal.primary,
-                                        CircleShape,
-                                ),
+                                .background(swatchColor)
+                                .border(2.dp, previewPal.primary, CircleShape),
                 )
                 OutlinedTextField(
                         value = hexInput,
                         onValueChange = onHexChange,
                         singleLine = true,
                         label = { Text("HEX 颜色值", fontSize = 12.sp) },
-                        textStyle = androidx.compose.ui.text.TextStyle(
+                        textStyle = TextStyle(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 14.sp,
                         ),
                         shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = previewPal.primary,
-                                unfocusedBorderColor = pal.outline,
-                                focusedTextColor = pal.onSurface,
-                                unfocusedTextColor = pal.onSurface,
-                                cursorColor = previewPal.primary,
-                        ),
+                        colors = fieldColors,
                         modifier = Modifier.weight(1f),
                 )
         }

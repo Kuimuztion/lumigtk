@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -72,6 +73,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -114,6 +116,8 @@ fun LumiAppScreen(
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
+        onOpenAudioDir: () -> Unit,
+        onRefreshCacheSize: () -> Unit,
         onClearTempCache: () -> Unit,
         onRenameTrack: (TrackItem, String) -> Unit,
         onDeleteTrack: (TrackItem) -> Unit,
@@ -142,68 +146,27 @@ fun LumiAppScreen(
         var deleteTarget by remember { mutableStateOf<TrackItem?>(null) }
 
         MaterialTheme(colorScheme = scheme) {
-                Box(
-                        modifier = Modifier
-                                .fillMaxSize()
-                                .background(basePal.surface),
-                ) {
-                        if (state.settings.wallpaperPath.isNotEmpty()) {
-                                AsyncImage(
-                                        model = File(
-                                                state.settings.wallpaperPath,
-                                        ),
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize(),
-                                )
-                        }
-
-                        Column(modifier = Modifier.fillMaxSize()) {
-                                TopBrandBar(
-                                        pal = basePal,
-                                        alphaProvider = alphaProvider,
-                                        importing = state.importState.importing,
-                                        onOpenSettings = { showSettings = true },
-                                        onQuickImport = {
-                                                val clip = onReadClipboard()
-                                                val ok = onImportText(clip)
-                                                if (!ok) {
-                                                        showImportDialog = true
-                                                }
-                                        },
-                                        onOpenImportDialog = {
-                                                showImportDialog = true
-                                        },
-                                )
-                                TrackListCard(
-                                        tracks = state.tracks,
-                                        currentPath = state.currentTrackPath,
-                                        pal = basePal,
-                                        alphaProvider = alphaProvider,
-                                        onPlayTrackAt = onPlayTrackAt,
-                                        onReorderTracks = onReorderTracks,
-                                        onOpenTrackMenu = { actionTrack = it },
-                                        modifier = Modifier
-                                                .weight(1f)
-                                                .fillMaxWidth()
-                                                .padding(
-                                                        horizontal = 14.dp,
-                                                        vertical = 10.dp,
-                                                ),
-                                )
-                                BottomPlayerCard(
-                                        state = state,
-                                        pal = basePal,
-                                        alphaProvider = alphaProvider,
-                                        onTogglePlay = onTogglePlay,
-                                        onPrev = onPrev,
-                                        onNext = onNext,
-                                        onSeekMute = onSeekMute,
-                                        onSeekTo = onSeekTo,
-                                        onPlayModeChange = onPlayModeChange,
-                                )
-                        }
-                }
+                LumiMainLayout(
+                        state = state,
+                        pal = basePal,
+                        alphaProvider = alphaProvider,
+                        onOpenSettings = { showSettings = true },
+                        onQuickImport = {
+                                if (!onImportText(onReadClipboard())) {
+                                        showImportDialog = true
+                                }
+                        },
+                        onOpenImportDialog = { showImportDialog = true },
+                        onPlayTrackAt = onPlayTrackAt,
+                        onReorderTracks = onReorderTracks,
+                        onOpenTrackMenu = { actionTrack = it },
+                        onTogglePlay = onTogglePlay,
+                        onPrev = onPrev,
+                        onNext = onNext,
+                        onSeekMute = onSeekMute,
+                        onSeekTo = onSeekTo,
+                        onPlayModeChange = onPlayModeChange,
+                )
 
                 if (showSettings) {
                         val totalBytes = remember(state.tracks) {
@@ -214,9 +177,11 @@ fun LumiAppScreen(
                                 pal = basePal,
                                 trackCount = state.tracks.size,
                                 totalLibraryBytes = totalBytes,
+                                audioDirPath = state.audioDirPath,
+                                tempCacheBytes = state.tempCacheBytes,
+                                optState = state.optState,
                                 sleepRemainingSec = state.sleepRemainingSec,
-                                sleepSelectedMinutes =
-                                        state.sleepSelectedMinutes,
+                                sleepSelectedMinutes = state.sleepSelectedMinutes,
                                 hasCookies = state.hasCookies,
                                 updatingYtdl = state.updatingYtdl,
                                 onDismiss = { showSettings = false },
@@ -224,9 +189,7 @@ fun LumiAppScreen(
                                 onSeedSelect = onSeedSelect,
                                 onPickWallpaper = onPickWallpaper,
                                 onClearWallpaper = onClearWallpaper,
-                                onAlphaPreview = {
-                                        previewAlpha.floatValue = it
-                                },
+                                onAlphaPreview = { previewAlpha.floatValue = it },
                                 onAlphaCommit = { v ->
                                         previewAlpha.floatValue = v
                                         onAlphaChange(v)
@@ -239,6 +202,8 @@ fun LumiAppScreen(
                                         showSettings = false
                                         onPickLocalAudio()
                                 },
+                                onOpenAudioDir = onOpenAudioDir,
+                                onRefreshCacheSize = onRefreshCacheSize,
                                 onClearTempCache = onClearTempCache,
                                 onImportCookies = onImportCookies,
                                 onClearCookies = onClearCookies,
@@ -246,59 +211,167 @@ fun LumiAppScreen(
                         )
                 }
 
-                if (showImportDialog) {
-                        ImportLinkDialog(
-                                initialText = "",
-                                pal = basePal,
-                                onReadClipboard = onReadClipboard,
-                                onConfirmUrl = { txt ->
-                                        if (onImportText(txt)) {
-                                                showImportDialog = false
-                                        }
-                                },
-                                onPickLocalAudio = onPickLocalAudio,
-                                onDismiss = { showImportDialog = false },
+                LumiOverlayDialogs(
+                        pal = basePal,
+                        showImportDialog = showImportDialog,
+                        actionTrack = actionTrack,
+                        renameTarget = renameTarget,
+                        deleteTarget = deleteTarget,
+                        onReadClipboard = onReadClipboard,
+                        onImportText = onImportText,
+                        onPickLocalAudio = onPickLocalAudio,
+                        onDismissImport = { showImportDialog = false },
+                        onDismissAction = { actionTrack = null },
+                        onRequestRename = { renameTarget = it },
+                        onShareTrack = onShareTrack,
+                        onRequestDelete = { deleteTarget = it },
+                        onConfirmRename = { trk, name ->
+                                onRenameTrack(trk, name)
+                                renameTarget = null
+                        },
+                        onDismissRename = { renameTarget = null },
+                        onConfirmDelete = { trk ->
+                                onDeleteTrack(trk)
+                                deleteTarget = null
+                        },
+                        onDismissDelete = { deleteTarget = null },
+                )
+        }
+}
+
+@Composable
+private fun LumiMainLayout(
+        state: LumiUiState,
+        pal: MonetPalette,
+        alphaProvider: () -> Float,
+        onOpenSettings: () -> Unit,
+        onQuickImport: () -> Unit,
+        onOpenImportDialog: () -> Unit,
+        onPlayTrackAt: (Int) -> Unit,
+        onReorderTracks: (Int, Int) -> Unit,
+        onOpenTrackMenu: (TrackItem) -> Unit,
+        onTogglePlay: () -> Unit,
+        onPrev: () -> Unit,
+        onNext: () -> Unit,
+        onSeekMute: (Boolean) -> Unit,
+        onSeekTo: (Long) -> Unit,
+        onPlayModeChange: (PlayMode) -> Unit,
+) {
+        Box(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .background(pal.surface),
+        ) {
+                if (state.settings.wallpaperPath.isNotEmpty()) {
+                        AsyncImage(
+                                model = File(state.settings.wallpaperPath),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
                         )
                 }
-
-                actionTrack?.let { trk ->
-                        TrackActionSheet(
-                                track = trk,
-                                pal = basePal,
-                                onRename = { renameTarget = trk },
-                                onShare = { onShareTrack(trk) },
-                                onDelete = { deleteTarget = trk },
-                                onDismiss = { actionTrack = null },
+                Column(modifier = Modifier.fillMaxSize()) {
+                        TopBrandBar(
+                                pal = pal,
+                                alphaProvider = alphaProvider,
+                                importing = state.importState.importing,
+                                onOpenSettings = onOpenSettings,
+                                onQuickImport = onQuickImport,
+                                onOpenImportDialog = onOpenImportDialog,
                         )
-                }
-
-                renameTarget?.let { trk ->
-                        RenameTrackDialog(
-                                track = trk,
-                                pal = basePal,
-                                onConfirm = { name ->
-                                        onRenameTrack(trk, name)
-                                        renameTarget = null
-                                },
-                                onDismiss = { renameTarget = null },
+                        TrackListCard(
+                                tracks = state.tracks,
+                                currentPath = state.currentTrackPath,
+                                pal = pal,
+                                alphaProvider = alphaProvider,
+                                onPlayTrackAt = onPlayTrackAt,
+                                onReorderTracks = onReorderTracks,
+                                onOpenTrackMenu = onOpenTrackMenu,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(
+                                                horizontal = 14.dp,
+                                                vertical = 10.dp,
+                                        ),
                         )
-                }
-
-                deleteTarget?.let { trk ->
-                        DeleteTrackDialog(
-                                track = trk,
-                                pal = basePal,
-                                onConfirm = {
-                                        onDeleteTrack(trk)
-                                        deleteTarget = null
-                                },
-                                onDismiss = { deleteTarget = null },
+                        BottomPlayerCard(
+                                state = state,
+                                pal = pal,
+                                alphaProvider = alphaProvider,
+                                onTogglePlay = onTogglePlay,
+                                onPrev = onPrev,
+                                onNext = onNext,
+                                onSeekMute = onSeekMute,
+                                onSeekTo = onSeekTo,
+                                onPlayModeChange = onPlayModeChange,
                         )
                 }
         }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LumiOverlayDialogs(
+        pal: MonetPalette,
+        showImportDialog: Boolean,
+        actionTrack: TrackItem?,
+        renameTarget: TrackItem?,
+        deleteTarget: TrackItem?,
+        onReadClipboard: () -> String,
+        onImportText: (String) -> Boolean,
+        onPickLocalAudio: () -> Unit,
+        onDismissImport: () -> Unit,
+        onDismissAction: () -> Unit,
+        onRequestRename: (TrackItem) -> Unit,
+        onShareTrack: (TrackItem) -> Unit,
+        onRequestDelete: (TrackItem) -> Unit,
+        onConfirmRename: (TrackItem, String) -> Unit,
+        onDismissRename: () -> Unit,
+        onConfirmDelete: (TrackItem) -> Unit,
+        onDismissDelete: () -> Unit,
+) {
+        if (showImportDialog) {
+                ImportLinkDialog(
+                        initialText = "",
+                        pal = pal,
+                        onReadClipboard = onReadClipboard,
+                        onConfirmUrl = { txt ->
+                                if (onImportText(txt)) {
+                                        onDismissImport()
+                                }
+                        },
+                        onPickLocalAudio = onPickLocalAudio,
+                        onDismiss = onDismissImport,
+                )
+        }
+        actionTrack?.let { trk ->
+                TrackActionSheet(
+                        track = trk,
+                        pal = pal,
+                        onRename = { onRequestRename(trk) },
+                        onShare = { onShareTrack(trk) },
+                        onDelete = { onRequestDelete(trk) },
+                        onDismiss = onDismissAction,
+                )
+        }
+        renameTarget?.let { trk ->
+                RenameTrackDialog(
+                        track = trk,
+                        pal = pal,
+                        onConfirm = { name -> onConfirmRename(trk, name) },
+                        onDismiss = onDismissRename,
+                )
+        }
+        deleteTarget?.let { trk ->
+                DeleteTrackDialog(
+                        track = trk,
+                        pal = pal,
+                        onConfirm = { onConfirmDelete(trk) },
+                        onDismiss = onDismissDelete,
+                )
+        }
+}
+
 @Composable
 private fun TopBrandBar(
         pal: MonetPalette,
@@ -327,91 +400,125 @@ private fun TopBrandBar(
                                 .statusBarsPadding()
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                        // 点击左上角 LumiGTK 品牌区直接打开设置
-                        Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement =
-                                        Arrangement.spacedBy(10.dp),
-                                modifier = Modifier
-                                        .clip(CircleShape)
-                                        .clickable(onClick = onOpenSettings)
-                                        .padding(
-                                                start = 4.dp,
-                                                end = 12.dp,
-                                                top = 4.dp,
-                                                bottom = 4.dp,
-                                        ),
-                        ) {
-                                Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                        pal.primaryContainer,
-                                                ),
-                                ) {
-                                        Icon(
-                                                imageVector =
-                                                        Icons.Rounded.MusicNote,
-                                                contentDescription = "打开设置",
-                                                tint = pal.onPrimaryContainer,
-                                                modifier = Modifier.size(19.dp),
-                                        )
-                                }
-                                Text(
-                                        text = "LumiGTK",
-                                        fontSize = 18.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = pal.onSurface,
-                                )
-                        }
-
-                        // 短按优先读取剪贴板一键导入，长按直接打开导入对话框
-                        Surface(
-                                shape = CircleShape,
-                                color = pal.primary,
-                                contentColor = pal.onPrimary,
-                                modifier = Modifier
-                                        .clip(CircleShape)
-                                        .combinedClickable(
-                                                enabled = !importing,
-                                                onClick = onQuickImport,
-                                                onLongClick = onOpenImportDialog,
-                                        ),
-                        ) {
-                                Row(
-                                        verticalAlignment =
-                                                Alignment.CenterVertically,
-                                        horizontalArrangement =
-                                                Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier.padding(
-                                                horizontal = 16.dp,
-                                                vertical = 8.dp,
-                                        ),
-                                ) {
-                                        Icon(
-                                                imageVector =
-                                                        Icons.Rounded.Download,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                                text = if (importing) {
-                                                        "导入中"
-                                                } else {
-                                                        "导入"
-                                                },
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Medium,
-                                        )
-                                }
-                        }
+                        BrandSettingsTrigger(pal, onOpenSettings)
+                        ImportActionPill(
+                                pal = pal,
+                                importing = importing,
+                                onQuickImport = onQuickImport,
+                                onOpenImportDialog = onOpenImportDialog,
+                        )
                 }
         }
 }
 
+@Composable
+private fun BrandSettingsTrigger(
+        pal: MonetPalette,
+        onOpenSettings: () -> Unit,
+) {
+        // 点击左上角 LumiGTK 品牌区直接打开设置
+        Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                        .clip(CircleShape)
+                        .clickable(onClick = onOpenSettings)
+                        .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+        ) {
+                Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(pal.primaryContainer),
+                ) {
+                        Icon(
+                                imageVector = Icons.Rounded.MusicNote,
+                                contentDescription = "打开设置",
+                                tint = pal.onPrimaryContainer,
+                                modifier = Modifier.size(19.dp),
+                        )
+                }
+                Text(
+                        text = "LumiGTK",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pal.onSurface,
+                )
+        }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ImportActionPill(
+        pal: MonetPalette,
+        importing: Boolean,
+        onQuickImport: () -> Unit,
+        onOpenImportDialog: () -> Unit,
+) {
+        // 短按优先读取剪贴板一键导入，长按直接打开导入对话框
+        Surface(
+                shape = CircleShape,
+                color = pal.primary,
+                contentColor = pal.onPrimary,
+                modifier = Modifier
+                        .clip(CircleShape)
+                        .combinedClickable(
+                                enabled = !importing,
+                                onClick = onQuickImport,
+                                onLongClick = onOpenImportDialog,
+                        ),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = 8.dp,
+                        ),
+                ) {
+                        Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                                text = if (importing) "导入中" else "导入",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                        )
+                }
+        }
+}
+
+private data class DragSwapTarget(
+        val fromIndex: Int,
+        val toIndex: Int,
+        val offsetShift: Int,
+)
+
+private fun findDragSwapTarget(
+        listState: LazyListState,
+        draggedKey: String?,
+        dragDeltaY: Float,
+        trackCount: Int,
+): DragSwapTarget? {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val cur = visible.firstOrNull { it.key == draggedKey } ?: return null
+        val midY = cur.offset + cur.size * 0.5f + dragDeltaY
+        val target = visible.firstOrNull { item ->
+                item.key != cur.key &&
+                        midY >= item.offset &&
+                        midY <= item.offset + item.size
+        } ?: return null
+        if (cur.index !in 0 until trackCount ||
+                target.index !in 0 until trackCount
+        ) {
+                return null
+        }
+        return DragSwapTarget(cur.index, target.index, target.offset - cur.offset)
+}
+
 @Composable
 private fun TrackListCard(
         tracks: List<TrackItem>,
@@ -431,15 +538,23 @@ private fun TrackListCard(
         val latestTracks by rememberUpdatedState(tracks)
         val latestReorder by rememberUpdatedState(onReorderTracks)
 
+        fun handleDragBy(dy: Float) {
+                dragDeltaY += dy
+                val swap = findDragSwapTarget(
+                        listState = listState,
+                        draggedKey = draggedKey,
+                        dragDeltaY = dragDeltaY,
+                        trackCount = latestTracks.size,
+                ) ?: return
+                latestReorder(swap.fromIndex, swap.toIndex)
+                dragDeltaY -= swap.offsetShift.toFloat()
+        }
+
         Box(
                 modifier = modifier
                         .clip(cardShape)
                         .drawBehind {
-                                drawRect(
-                                        pal.surfaceLow.copy(
-                                                alpha = alphaProvider(),
-                                        ),
-                                )
+                                drawRect(pal.surfaceLow.copy(alpha = alphaProvider()))
                         }
                         .border(
                                 1.dp,
@@ -448,107 +563,66 @@ private fun TrackListCard(
                         ),
         ) {
                 if (tracks.isEmpty()) {
-                        Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(24.dp),
-                        ) {
-                                Text(
-                                        text = "曲库为空：复制 B 站 / 抖音 / 快手链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
-                                        color = pal.onSurfaceVariant,
-                                        fontSize = 14.sp,
-                                        textAlign = TextAlign.Center,
-                                        lineHeight = 22.sp,
+                        EmptyTrackPlaceholder(pal)
+                        return@Box
+                }
+                LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxSize(),
+                ) {
+                        itemsIndexed(
+                                items = tracks,
+                                key = { _, item -> item.path },
+                        ) { idx, track ->
+                                val isDragged = draggedKey == track.path
+                                TrackRow(
+                                        track = track,
+                                        active = track.path == currentPath,
+                                        isDragged = isDragged,
+                                        dragOffsetY = if (isDragged) dragDeltaY else 0f,
+                                        pal = pal,
+                                        onClick = { onPlayTrackAt(idx) },
+                                        onMenu = { onOpenTrackMenu(track) },
+                                        onDragStart = {
+                                                haptic.performHapticFeedback(
+                                                        HapticFeedbackType.LongPress,
+                                                )
+                                                draggedKey = track.path
+                                                dragDeltaY = 0f
+                                        },
+                                        onDragBy = ::handleDragBy,
+                                        onDragEnd = {
+                                                draggedKey = null
+                                                dragDeltaY = 0f
+                                        },
+                                        modifier = if (isDragged) {
+                                                Modifier
+                                        } else {
+                                                Modifier.animateItem()
+                                        },
                                 )
                         }
-                } else {
-                        LazyColumn(
-                                state = listState,
-                                contentPadding = PaddingValues(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.fillMaxSize(),
-                        ) {
-                                itemsIndexed(
-                                        items = tracks,
-                                        key = { _, item -> item.path },
-                                ) { idx, track ->
-                                        val active = track.path == currentPath
-                                        val isDragged = draggedKey == track.path
-                                        TrackRow(
-                                                track = track,
-                                                active = active,
-                                                isDragged = isDragged,
-                                                dragOffsetY = if (isDragged) {
-                                                        dragDeltaY
-                                                } else {
-                                                        0f
-                                                },
-                                                pal = pal,
-                                                onClick = { onPlayTrackAt(idx) },
-                                                onMenu = {
-                                                        onOpenTrackMenu(track)
-                                                },
-                                                onDragStart = {
-                                                        haptic.performHapticFeedback(
-                                                                HapticFeedbackType
-                                                                        .LongPress,
-                                                        )
-                                                        draggedKey = track.path
-                                                        dragDeltaY = 0f
-                                                },
-                                                onDragBy = { dy ->
-                                                        dragDeltaY += dy
-                                                        val info = listState
-                                                                .layoutInfo
-                                                                .visibleItemsInfo
-                                                        val cur = info.firstOrNull {
-                                                                it.key ==
-                                                                        draggedKey
-                                                        } ?: return@TrackRow
-                                                        val midY = cur.offset +
-                                                                cur.size * 0.5f +
-                                                                dragDeltaY
-                                                        val target = info
-                                                                .firstOrNull {
-                                                                        it.key !=
-                                                                                cur.key &&
-                                                                                midY >=
-                                                                                it.offset &&
-                                                                                midY <=
-                                                                                it.offset +
-                                                                                it.size
-                                                                }
-                                                        if (target != null &&
-                                                                cur.index in
-                                                                latestTracks.indices &&
-                                                                target.index in
-                                                                latestTracks.indices
-                                                        ) {
-                                                                val shift =
-                                                                        target.offset -
-                                                                                cur.offset
-                                                                latestReorder(
-                                                                        cur.index,
-                                                                        target.index,
-                                                                )
-                                                                dragDeltaY -=
-                                                                        shift.toFloat()
-                                                        }
-                                                },
-                                                onDragEnd = {
-                                                        draggedKey = null
-                                                        dragDeltaY = 0f
-                                                },
-                                                modifier = if (isDragged) {
-                                                        Modifier
-                                                } else {
-                                                        Modifier.animateItem()
-                                                },
-                                        )
-                                }
-                        }
                 }
+        }
+}
+
+@Composable
+private fun EmptyTrackPlaceholder(pal: MonetPalette) {
+        Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+        ) {
+                Text(
+                        text = "曲库为空：复制 B 站 / 抖音 / 快手链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
+                        color = pal.onSurfaceVariant,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                        lineHeight = 22.sp,
+                )
         }
 }
 
@@ -567,20 +641,16 @@ private fun TrackRow(
         onDragEnd: () -> Unit,
         modifier: Modifier = Modifier,
 ) {
-        val latestMenu by rememberUpdatedState(onMenu)
-        val latestStart by rememberUpdatedState(onDragStart)
-        val latestBy by rememberUpdatedState(onDragBy)
-        val latestEnd by rememberUpdatedState(onDragEnd)
-
         val bg = when {
                 isDragged -> pal.surfaceHigh.copy(alpha = 0.96f)
                 active -> pal.secondaryContainer.copy(alpha = 0.90f)
                 else -> Color.Transparent
         }
-        val fg = if (active && !isDragged) {
-                pal.onSecondaryContainer
+        val fg = if (active && !isDragged) pal.onSecondaryContainer else pal.onSurface
+        val dragBorder = if (isDragged) {
+                Modifier.border(1.5.dp, pal.primary, CircleShape)
         } else {
-                pal.onSurface
+                Modifier
         }
 
         Row(
@@ -596,27 +666,9 @@ private fun TrackRow(
                         }
                         .clip(CircleShape)
                         .background(bg)
-                        .then(
-                                if (isDragged) {
-                                        Modifier.border(
-                                                1.5.dp,
-                                                pal.primary,
-                                                CircleShape,
-                                        )
-                                } else {
-                                        Modifier
-                                },
-                        )
-                        .combinedClickable(
-                                onClick = onClick,
-                                onLongClick = onMenu,
-                        )
-                        .padding(
-                                start = 14.dp,
-                                end = 4.dp,
-                                top = 4.dp,
-                                bottom = 4.dp,
-                        ),
+                        .then(dragBorder)
+                        .combinedClickable(onClick = onClick, onLongClick = onMenu)
+                        .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         ) {
                 if (active) {
                         Icon(
@@ -640,38 +692,58 @@ private fun TrackRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                 )
-                // 短按三点打开曲目菜单，长按三点上下拖动调整曲目顺序
-                Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .pointerInput(track.path) {
-                                        detectTapGestures { latestMenu() }
-                                }
-                                .pointerInput(track.path) {
-                                        detectDragGesturesAfterLongPress(
-                                                onDragStart = { latestStart() },
-                                                onDrag = { ch, amt ->
-                                                        ch.consume()
-                                                        latestBy(amt.y)
-                                                },
-                                                onDragEnd = { latestEnd() },
-                                                onDragCancel = { latestEnd() },
-                                        )
-                                },
-                ) {
-                        Icon(
-                                imageVector = Icons.Rounded.MoreVert,
-                                contentDescription = "长按拖动排序，点击更多操作",
-                                tint = if (isDragged) {
-                                        pal.primary
-                                } else {
-                                        fg.copy(alpha = 0.72f)
-                                },
-                                modifier = Modifier.size(18.dp),
-                        )
-                }
+                TrackDragMenuHandle(
+                        trackKey = track.path,
+                        tint = if (isDragged) pal.primary else fg.copy(alpha = 0.72f),
+                        onMenu = onMenu,
+                        onDragStart = onDragStart,
+                        onDragBy = onDragBy,
+                        onDragEnd = onDragEnd,
+                )
+        }
+}
+
+@Composable
+private fun TrackDragMenuHandle(
+        trackKey: String,
+        tint: Color,
+        onMenu: () -> Unit,
+        onDragStart: () -> Unit,
+        onDragBy: (Float) -> Unit,
+        onDragEnd: () -> Unit,
+) {
+        val latestMenu by rememberUpdatedState(onMenu)
+        val latestStart by rememberUpdatedState(onDragStart)
+        val latestBy by rememberUpdatedState(onDragBy)
+        val latestEnd by rememberUpdatedState(onDragEnd)
+
+        // 短按三点打开曲目菜单，长按三点上下拖动调整曲目顺序
+        Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .pointerInput(trackKey) {
+                                detectTapGestures { latestMenu() }
+                        }
+                        .pointerInput(trackKey) {
+                                detectDragGesturesAfterLongPress(
+                                        onDragStart = { latestStart() },
+                                        onDrag = { ch, amt ->
+                                                ch.consume()
+                                                latestBy(amt.y)
+                                        },
+                                        onDragEnd = { latestEnd() },
+                                        onDragCancel = { latestEnd() },
+                                )
+                        },
+        ) {
+                Icon(
+                        imageVector = Icons.Rounded.MoreVert,
+                        contentDescription = "长按拖动排序，点击更多操作",
+                        tint = tint,
+                        modifier = Modifier.size(18.dp),
+                )
         }
 }
 
@@ -687,9 +759,7 @@ private fun BottomPlayerCard(
         onSeekTo: (Long) -> Unit,
         onPlayModeChange: (PlayMode) -> Unit,
 ) {
-        val curTrack = state.tracks.firstOrNull {
-                it.path == state.currentTrackPath
-        }
+        val curTrack = state.tracks.firstOrNull { it.path == state.currentTrackPath }
         var dragPreviewFrac by remember { mutableFloatStateOf(-1f) }
         val dur = state.durationMs
         val pos = if (dragPreviewFrac >= 0f && dur > 0L) {
@@ -834,6 +904,7 @@ private fun ControlRow(
         onNext: () -> Unit,
         onPlayModeChange: (PlayMode) -> Unit,
 ) {
+        val playIcon = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow
         Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -845,65 +916,66 @@ private fun ControlRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                        // 上一首正圆 Tonal 按钮
-                        Surface(
+                        CircleIconButton(
+                                icon = Icons.Rounded.SkipPrevious,
+                                description = "上一首",
+                                buttonSize = 42.dp,
+                                iconSize = 22.dp,
+                                bg = pal.secondaryContainer,
+                                fg = pal.onSecondaryContainer,
                                 onClick = onPrev,
-                                shape = CircleShape,
-                                color = pal.secondaryContainer,
-                                contentColor = pal.onSecondaryContainer,
-                                modifier = Modifier.size(42.dp),
-                        ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                                Icons.Rounded.SkipPrevious,
-                                                contentDescription = "上一首",
-                                                modifier = Modifier.size(22.dp),
-                                        )
-                                }
-                        }
-                        // 主播放正圆 Primary FAB
-                        Surface(
+                        )
+                        CircleIconButton(
+                                icon = playIcon,
+                                description = "播放或暂停",
+                                buttonSize = 50.dp,
+                                iconSize = 27.dp,
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
                                 onClick = onTogglePlay,
-                                shape = CircleShape,
-                                color = pal.primary,
-                                contentColor = pal.onPrimary,
-                                modifier = Modifier.size(50.dp),
-                        ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                                imageVector = if (isPlaying) {
-                                                        Icons.Rounded.Pause
-                                                } else {
-                                                        Icons.Rounded.PlayArrow
-                                                },
-                                                contentDescription = "播放或暂停",
-                                                modifier = Modifier.size(27.dp),
-                                        )
-                                }
-                        }
-                        // 下一首正圆 Tonal 按钮
-                        Surface(
+                        )
+                        CircleIconButton(
+                                icon = Icons.Rounded.SkipNext,
+                                description = "下一首",
+                                buttonSize = 42.dp,
+                                iconSize = 22.dp,
+                                bg = pal.secondaryContainer,
+                                fg = pal.onSecondaryContainer,
                                 onClick = onNext,
-                                shape = CircleShape,
-                                color = pal.secondaryContainer,
-                                contentColor = pal.onSecondaryContainer,
-                                modifier = Modifier.size(42.dp),
-                        ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                                Icons.Rounded.SkipNext,
-                                                contentDescription = "下一首",
-                                                modifier = Modifier.size(22.dp),
-                                        )
-                                }
-                        }
+                        )
                 }
-
                 ModeSelectorPill(
                         current = playMode,
                         pal = pal,
                         onSelect = onPlayModeChange,
                 )
+        }
+}
+
+@Composable
+private fun CircleIconButton(
+        icon: ImageVector,
+        description: String,
+        buttonSize: Dp,
+        iconSize: Dp,
+        bg: Color,
+        fg: Color,
+        onClick: () -> Unit,
+) {
+        Surface(
+                onClick = onClick,
+                shape = CircleShape,
+                color = bg,
+                contentColor = fg,
+                modifier = Modifier.size(buttonSize),
+        ) {
+                Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                                imageVector = icon,
+                                contentDescription = description,
+                                modifier = Modifier.size(iconSize),
+                        )
+                }
         }
 }
 
@@ -921,6 +993,11 @@ private fun ModeSelectorPill(
         }
         val fg = if (expanded) pal.onSecondaryContainer else pal.onSurface
         val bdr = if (expanded) pal.primary else pal.outlineVariant
+        val arrow = if (expanded) {
+                Icons.Rounded.KeyboardArrowUp
+        } else {
+                Icons.Rounded.KeyboardArrowDown
+        }
 
         Box {
                 Surface(
@@ -928,16 +1005,12 @@ private fun ModeSelectorPill(
                         shape = CircleShape,
                         color = bg,
                         contentColor = fg,
-                        border = BorderStroke(
-                                if (expanded) 1.5.dp else 1.dp,
-                                bdr,
-                        ),
+                        border = BorderStroke(if (expanded) 1.5.dp else 1.dp, bdr),
                         modifier = Modifier.height(40.dp),
                 ) {
                         Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement =
-                                        Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.padding(horizontal = 14.dp),
                         ) {
                                 Icon(
@@ -951,17 +1024,12 @@ private fun ModeSelectorPill(
                                         fontWeight = FontWeight.Medium,
                                 )
                                 Icon(
-                                        imageVector = if (expanded) {
-                                                Icons.Rounded.KeyboardArrowUp
-                                        } else {
-                                                Icons.Rounded.KeyboardArrowDown
-                                        },
+                                        imageVector = arrow,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
                                 )
                         }
                 }
-
                 DropdownMenu(
                         expanded = expanded,
                         onDismissRequest = { expanded = false },
@@ -973,73 +1041,67 @@ private fun ModeSelectorPill(
                         ),
                 ) {
                         PlayMode.entries.forEach { mode ->
-                                val active = mode == current
-                                val itemBg = if (active) {
-                                        pal.secondaryContainer
-                                } else {
-                                        Color.Transparent
-                                }
-                                val itemFg = if (active) {
-                                        pal.onSecondaryContainer
-                                } else {
-                                        pal.onSurface
-                                }
-                                Surface(
+                                ModeMenuItem(
+                                        mode = mode,
+                                        active = mode == current,
+                                        pal = pal,
                                         onClick = {
                                                 onSelect(mode)
                                                 expanded = false
                                         },
-                                        shape = CircleShape,
-                                        color = itemBg,
-                                        contentColor = itemFg,
-                                        modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(
-                                                        horizontal = 8.dp,
-                                                        vertical = 2.dp,
-                                                ),
-                                ) {
-                                        Row(
-                                                verticalAlignment =
-                                                        Alignment.CenterVertically,
-                                                horizontalArrangement =
-                                                        Arrangement.spacedBy(
-                                                                10.dp,
-                                                        ),
-                                                modifier = Modifier.padding(
-                                                        horizontal = 12.dp,
-                                                        vertical = 9.dp,
-                                                ),
-                                        ) {
-                                                Icon(
-                                                        imageVector =
-                                                                modeIcon(mode),
-                                                        contentDescription = null,
-                                                        modifier =
-                                                                Modifier.size(
-                                                                        18.dp,
-                                                                ),
-                                                )
-                                                Text(
-                                                        text = mode.label,
-                                                        fontSize = 14.sp,
-                                                        fontWeight = if (active) {
-                                                                FontWeight.SemiBold
-                                                        } else {
-                                                                FontWeight.Normal
-                                                        },
-                                                        modifier = Modifier
-                                                                .weight(1f),
-                                                )
-                                                if (active) {
-                                                        Icon(
-                                                                Icons.Rounded.Check,
-                                                                contentDescription = null,
-                                                                modifier = Modifier.size(16.dp),
-                                                        )
-                                                }
-                                        }
-                                }
+                                )
+                        }
+                }
+        }
+}
+
+@Composable
+private fun ModeMenuItem(
+        mode: PlayMode,
+        active: Boolean,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+) {
+        val bg = if (active) pal.secondaryContainer else Color.Transparent
+        val fg = if (active) pal.onSecondaryContainer else pal.onSurface
+        Surface(
+                onClick = onClick,
+                shape = CircleShape,
+                color = bg,
+                contentColor = fg,
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 9.dp,
+                        ),
+                ) {
+                        Icon(
+                                imageVector = modeIcon(mode),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                                text = mode.label,
+                                fontSize = 14.sp,
+                                fontWeight = if (active) {
+                                        FontWeight.SemiBold
+                                } else {
+                                        FontWeight.Normal
+                                },
+                                modifier = Modifier.weight(1f),
+                        )
+                        if (active) {
+                                Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                )
                         }
                 }
         }

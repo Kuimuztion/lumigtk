@@ -18,6 +18,7 @@ import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.ImportUiState
 import dev.lumigtk.app.model.LumiSettings
+import dev.lumigtk.app.model.OptimizationUiState
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
@@ -45,6 +46,9 @@ data class LumiUiState(
         val durationMs: Long = 0L,
         val statusText: String = "就绪",
         val importState: ImportUiState = ImportUiState(),
+        val optState: OptimizationUiState = OptimizationUiState(),
+        val audioDirPath: String = "",
+        val tempCacheBytes: Long = 0L,
         val hasCookies: Boolean = false,
         val updatingYtdl: Boolean = false,
         val sleepRemainingSec: Int = 0,
@@ -71,6 +75,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var sleepJob: Job? = null
         private var optJob: Job? = null
         private var retryOptAfterPlay = false
+        @Volatile
+        private var optRescanRequested = false
 
         private val playerListener = object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -81,46 +87,11 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         mediaItem: MediaItem?,
                         reason: Int,
                 ) {
-                        val path = mediaItem?.mediaId.orEmpty()
-                        if (path.isNotEmpty()) {
-                                nav.onTrackSelected(path)
-                        }
-                        _uiState.update { st ->
-                                st.copy(
-                                        currentTrackPath = path,
-                                        positionMs = 0L,
-                                        durationMs = controller?.duration
-                                                ?.coerceAtLeast(0L) ?: 0L,
-                                )
-                        }
+                        handleMediaTransition(mediaItem?.mediaId.orEmpty())
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                        val c = controller ?: return
-                        if (playbackState == Player.STATE_ENDED) {
-                                // 若队列返回 null（多曲目顺序播放到结尾），更新停止提示
-                                val tracks = _uiState.value.tracks
-                                val mode = _uiState.value.settings.playMode
-                                val isSeqEnd = tracks.size > 1 &&
-                                        mode == PlayMode.SEQUENTIAL &&
-                                        tracks.lastOrNull()?.path ==
-                                        _uiState.value.currentTrackPath
-                                if (isSeqEnd) {
-                                        _uiState.update {
-                                                it.copy(
-                                                        isPlaying = false,
-                                                        statusText = "播放结束",
-                                                )
-                                        }
-                                }
-                        } else if (playbackState == Player.STATE_READY) {
-                                _uiState.update {
-                                        it.copy(
-                                                durationMs = c.duration
-                                                        .coerceAtLeast(0L),
-                                        )
-                                }
-                        }
+                        handlePlaybackStateChanged(playbackState)
                 }
         }
 
@@ -129,86 +100,179 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val tracks = library.scanTracks(store.loadTrackOrder())
                 nav.updateTracks(tracks)
                 nav.setPlayMode(cfg.playMode)
+                val status = if (tracks.isEmpty()) {
+                        "曲库为空，点击右上角“导入”添加音乐"
+                } else {
+                        "共 ${tracks.size} 首曲目"
+                }
                 _uiState.value = LumiUiState(
                         settings = cfg,
                         tracks = tracks,
-                        statusText = if (tracks.isEmpty()) {
-                                "曲库为空，点击右上角“导入”添加音乐"
-                        } else {
-                                "共 ${tracks.size} 首曲目"
-                        },
+                        audioDirPath = library.audioDir().absolutePath,
+                        statusText = status,
                         hasCookies = store.hasCookies(),
                 )
                 connectMediaController()
                 startProgressTicker()
+                refreshTempCacheSize()
                 scheduleLibraryOptimization()
+        }
+
+        private fun handleMediaTransition(path: String) {
+                if (path.isNotEmpty()) {
+                        nav.onTrackSelected(path)
+                }
+                val dur = controller?.duration?.coerceAtLeast(0L) ?: 0L
+                _uiState.update {
+                        it.copy(
+                                currentTrackPath = path,
+                                positionMs = 0L,
+                                durationMs = dur,
+                        )
+                }
+        }
+
+        private fun handlePlaybackStateChanged(playbackState: Int) {
+                val mc = controller ?: return
+                if (playbackState == Player.STATE_ENDED) {
+                        handlePlaybackEnded()
+                        return
+                }
+                if (playbackState == Player.STATE_READY) {
+                        val dur = mc.duration.coerceAtLeast(0L)
+                        _uiState.update { it.copy(durationMs = dur) }
+                }
+        }
+
+        private fun handlePlaybackEnded() {
+                val st = _uiState.value
+                val isSeqEnd = st.tracks.size > 1 &&
+                        st.settings.playMode == PlayMode.SEQUENTIAL &&
+                        st.tracks.lastOrNull()?.path == st.currentTrackPath
+                if (!isSeqEnd) {
+                        return
+                }
+                _uiState.update {
+                        it.copy(isPlaying = false, statusText = "播放结束")
+                }
         }
 
         private fun scheduleLibraryOptimization() {
                 if (optJob?.isActive == true) {
+                        // 优化进行中收到新导入曲目：登记重扫，确保完成后无缝接续处理
+                        optRescanRequested = true
                         return
                 }
+                optRescanRequested = false
                 optJob = viewModelScope.launch {
-                        val summary = withContext(Dispatchers.IO) {
+                        runOptimizationLoop()
+                }
+        }
+
+        private suspend fun runOptimizationLoop() {
+                var totalOpt = 0
+                var totalSkipped = 0
+                var totalFailed = 0
+                var totalSaved = 0L
+
+                do {
+                        optRescanRequested = false
+                        val part = withContext(Dispatchers.IO) {
                                 optimizer.optimizeLibrary(
                                         audioDir = library.audioDir(),
                                         currentPlayingPath = {
                                                 _uiState.value.currentTrackPath
                                         },
-                                ) { oldName, newName, _, _, status ->
-                                        if (oldName.isNotEmpty() &&
-                                                newName.isNotEmpty() &&
-                                                oldName != newName
-                                        ) {
-                                                val saved = store
-                                                        .loadTrackOrder()
-                                                        .map { n ->
-                                                                if (n == oldName) {
-                                                                        newName
-                                                                } else {
-                                                                        n
-                                                                }
-                                                        }
-                                                if (saved.isNotEmpty()) {
-                                                        store.saveTrackOrder(
-                                                                saved,
-                                                        )
-                                                }
-                                                val refreshed = library
-                                                        .scanTracks(saved)
-                                                nav.updateTracks(refreshed)
-                                                _uiState.update {
-                                                        it.copy(
-                                                                tracks = refreshed,
-                                                        )
-                                                }
-                                        }
-                                        if (status.isNotEmpty()) {
-                                                setStatus(status)
-                                        }
-                                }
-                        }
-                        if (summary.skippedBusyCount > 0) {
-                                retryOptAfterPlay = true
-                        }
-                        if (summary.optimizedCount > 0) {
-                                val refreshed = withContext(Dispatchers.IO) {
-                                        library.scanTracks(
-                                                store.loadTrackOrder(),
-                                        )
-                                }
-                                nav.updateTracks(refreshed)
-                                val mb = "%.1f".format(
-                                        summary.bytesSaved / (1024.0 * 1024.0),
+                                        onProgress = ::handleOptProgress,
                                 )
-                                _uiState.update {
-                                        it.copy(
-                                                tracks = refreshed,
-                                                statusText = "曲库体积优化完成：优化 ${summary.optimizedCount} 首，释放 $mb MB",
-                                        )
-                                }
                         }
+                        totalOpt += part.optimizedCount
+                        totalSkipped += part.skippedBusyCount
+                        totalFailed += part.failedCount
+                        totalSaved += part.bytesSaved
+                } while (optRescanRequested)
+
+                val summary = AudioOptimizer.OptSummary(
+                        optimizedCount = totalOpt,
+                        skippedBusyCount = totalSkipped,
+                        failedCount = totalFailed,
+                        bytesSaved = totalSaved,
+                )
+                finishLibraryOptimization(summary)
+                if (optRescanRequested) {
+                        scheduleLibraryOptimization()
                 }
+        }
+
+        private fun handleOptProgress(prog: AudioOptimizer.OptProgress) {
+                val nextOpt = OptimizationUiState(
+                        running = true,
+                        doneCount = prog.doneCount,
+                        totalCount = prog.totalCount,
+                        currentTitle = prog.currentTitle,
+                        currentFraction = prog.currentFraction,
+                        bytesSaved = prog.bytesSaved,
+                        inFlightSavedBytes = prog.inFlightSavedBytes,
+                )
+                if (prog.libraryChanged) {
+                        val order = syncOrderAfterOptimize(
+                                prog.oldName,
+                                prog.newName,
+                        )
+                        val refreshed = library.scanTracks(order)
+                        nav.updateTracks(refreshed)
+                        _uiState.update {
+                                it.copy(tracks = refreshed, optState = nextOpt)
+                        }
+                        return
+                }
+                _uiState.update { st ->
+                        val status = prog.statusText.ifEmpty { st.statusText }
+                        st.copy(optState = nextOpt, statusText = status)
+                }
+        }
+
+        private fun syncOrderAfterOptimize(
+                oldName: String,
+                newName: String,
+        ): List<String> {
+                val saved = store.loadTrackOrder()
+                if (oldName.isEmpty() || newName.isEmpty() ||
+                        oldName == newName || saved.isEmpty()
+                ) {
+                        return saved
+                }
+                val mapped = saved.map { if (it == oldName) newName else it }
+                store.saveTrackOrder(mapped)
+                return mapped
+        }
+
+        private suspend fun finishLibraryOptimization(
+                summary: AudioOptimizer.OptSummary,
+        ) {
+                if (summary.skippedBusyCount > 0) {
+                        retryOptAfterPlay = true
+                }
+                if (summary.optimizedCount <= 0) {
+                        _uiState.update {
+                                it.copy(optState = OptimizationUiState())
+                        }
+                        return
+                }
+                val refreshed = withContext(Dispatchers.IO) {
+                        library.scanTracks(store.loadTrackOrder())
+                }
+                nav.updateTracks(refreshed)
+                val mb = "%.1f".format(summary.bytesSaved / (1024.0 * 1024.0))
+                val msg = "曲库体积优化完成：优化 ${summary.optimizedCount} 首，释放 $mb MB"
+                _uiState.update {
+                        it.copy(
+                                tracks = refreshed,
+                                optState = OptimizationUiState(),
+                                statusText = msg,
+                        )
+                }
+                refreshTempCacheSize()
         }
 
         private fun connectMediaController() {
@@ -220,64 +284,65 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val future = MediaController.Builder(ctx, token).buildAsync()
                 controllerFuture = future
                 future.addListener(
-                        {
-                                val mc = runCatching { future.get() }
-                                        .getOrNull() ?: return@addListener
-                                controller = mc
-                                mc.addListener(playerListener)
-                                mc.setPlaybackSpeed(
-                                        _uiState.value.settings.playbackSpeed,
-                                )
-                                syncFromActivePlayer(mc)
-                        },
+                        { onControllerReady(future) },
                         ContextCompat.getMainExecutor(ctx),
                 )
         }
 
+        private fun onControllerReady(
+                future: ListenableFuture<MediaController>,
+        ) {
+                val mc = runCatching { future.get() }.getOrNull() ?: return
+                controller = mc
+                mc.addListener(playerListener)
+                mc.setPlaybackSpeed(_uiState.value.settings.playbackSpeed)
+                syncFromActivePlayer(mc)
+        }
+
         private fun syncFromActivePlayer(mc: MediaController) {
                 val curPath = mc.currentMediaItem?.mediaId.orEmpty()
-                if (curPath.isNotEmpty()) {
-                        nav.onTrackSelected(curPath)
-                        _uiState.update {
-                                it.copy(
-                                        currentTrackPath = curPath,
-                                        isPlaying = mc.isPlaying,
-                                        positionMs = mc.currentPosition
-                                                .coerceAtLeast(0L),
-                                        durationMs = mc.duration
-                                                .coerceAtLeast(0L),
-                                )
-                        }
+                if (curPath.isEmpty()) {
+                        return
+                }
+                nav.onTrackSelected(curPath)
+                _uiState.update {
+                        it.copy(
+                                currentTrackPath = curPath,
+                                isPlaying = mc.isPlaying,
+                                positionMs = mc.currentPosition.coerceAtLeast(0L),
+                                durationMs = mc.duration.coerceAtLeast(0L),
+                        )
                 }
         }
 
         private fun startProgressTicker() {
                 viewModelScope.launch {
                         while (isActive) {
-                                val mc = controller
-                                if (mc != null && mc.mediaItemCount > 0) {
-                                        val pos = mc.currentPosition
-                                                .coerceAtLeast(0L)
-                                        val dur = mc.duration
-                                                .coerceAtLeast(0L)
-                                        val playing = mc.isPlaying
-                                        _uiState.update { st ->
-                                                if (st.positionMs == pos &&
-                                                        st.durationMs == dur &&
-                                                        st.isPlaying == playing
-                                                ) {
-                                                        st
-                                                } else {
-                                                        st.copy(
-                                                                positionMs = pos,
-                                                                durationMs = dur,
-                                                                isPlaying = playing,
-                                                        )
-                                                }
-                                        }
-                                }
+                                pollPlayerProgress()
                                 delay(200L)
                         }
+                }
+        }
+
+        private fun pollPlayerProgress() {
+                val mc = controller ?: return
+                if (mc.mediaItemCount == 0) {
+                        return
+                }
+                val pos = mc.currentPosition.coerceAtLeast(0L)
+                val dur = mc.duration.coerceAtLeast(0L)
+                val playing = mc.isPlaying
+                _uiState.update { st ->
+                        if (st.positionMs == pos && st.durationMs == dur &&
+                                st.isPlaying == playing
+                        ) {
+                                return@update st
+                        }
+                        st.copy(
+                                positionMs = pos,
+                                durationMs = dur,
+                                isPlaying = playing,
+                        )
                 }
         }
 
@@ -334,13 +399,13 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 if (mc.isPlaying) {
                         mc.pause()
                         setStatus("已暂停")
-                } else {
-                        if (mc.playbackState == Player.STATE_ENDED) {
-                                mc.seekTo(0L)
-                        }
-                        mc.play()
-                        setStatus("正在播放")
+                        return
                 }
+                if (mc.playbackState == Player.STATE_ENDED) {
+                        mc.seekTo(0L)
+                }
+                mc.play()
+                setStatus("正在播放")
         }
 
         /**
@@ -380,8 +445,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         return
                 }
                 val mutable = cur.toMutableList()
-                val moved = mutable.removeAt(fromIndex)
-                mutable.add(toIndex, moved)
+                mutable.add(toIndex, mutable.removeAt(fromIndex))
                 nav.updateTracks(mutable)
                 store.saveTrackOrder(mutable.map { File(it.path).name })
                 _uiState.update { it.copy(tracks = mutable) }
@@ -473,13 +537,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 sleepJob?.cancel()
                 sleepJob = null
                 if (minutes <= 0) {
-                        _uiState.update {
-                                it.copy(
-                                        sleepRemainingSec = 0,
-                                        sleepSelectedMinutes = 0,
-                                        statusText = "已关闭定时停止",
-                                )
-                        }
+                        clearSleepTimer("已关闭定时停止")
                         return
                 }
                 val totalSec = minutes * 60
@@ -490,38 +548,75 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 statusText = "已设置 ${minutes} 分钟后自动暂停",
                         )
                 }
-                sleepJob = viewModelScope.launch {
-                        var left = totalSec
-                        while (left > 0 && isActive) {
-                                delay(1000L)
-                                left--
-                                _uiState.update {
-                                        it.copy(sleepRemainingSec = left)
-                                }
+                sleepJob = viewModelScope.launch { runSleepCountdown(totalSec) }
+        }
+
+        private suspend fun runSleepCountdown(totalSec: Int) {
+                var left = totalSec
+                while (left > 0 && sleepJob?.isActive == true) {
+                        delay(1000L)
+                        left--
+                        _uiState.update { it.copy(sleepRemainingSec = left) }
+                }
+                if (sleepJob?.isActive != true) {
+                        return
+                }
+                controller?.pause()
+                clearSleepTimer("定时停止已触发，已暂停播放")
+        }
+
+        private fun clearSleepTimer(status: String) {
+                _uiState.update {
+                        it.copy(
+                                sleepRemainingSec = 0,
+                                sleepSelectedMinutes = 0,
+                                statusText = status,
+                        )
+                }
+        }
+
+        /**
+         * 异步刷新当前可清理临时缓存的真实大小。
+         */
+        fun refreshTempCacheSize() {
+                viewModelScope.launch {
+                        val bytes = withContext(Dispatchers.IO) {
+                                store.getTempCacheBytes()
                         }
-                        if (isActive) {
-                                controller?.pause()
-                                _uiState.update {
-                                        it.copy(
-                                                sleepRemainingSec = 0,
-                                                sleepSelectedMinutes = 0,
-                                                statusText = "定时停止已触发，已暂停播放",
-                                        )
+                        _uiState.update { st ->
+                                if (st.tempCacheBytes == bytes) {
+                                        st
+                                } else {
+                                        st.copy(tempCacheBytes = bytes)
                                 }
                         }
                 }
         }
 
         /**
-         * 清理临时下载与解码缓存（绝不删除曲库、壁纸与配置）。
+         * 清理临时下载与解码缓存（绝不删除曲库、壁纸与配置），并真实回读剩余大小。
          */
         fun clearTempCache() {
                 viewModelScope.launch {
-                        val freed = withContext(Dispatchers.IO) {
-                                store.clearTempCache()
+                        val (freed, remain) = withContext(Dispatchers.IO) {
+                                val f = store.clearTempCache()
+                                f to store.getTempCacheBytes()
                         }
-                        val mb = "%.2f".format(freed / (1024.0 * 1024.0))
-                        setStatus("已清理临时缓存 $mb MB")
+                        val msg = if (freed <= 0L) {
+                                "当前无临时缓存可清理"
+                        } else if (freed >= 1024L * 1024L) {
+                                val mb = "%.1f".format(freed / (1024.0 * 1024.0))
+                                "已清理临时缓存 $mb MB"
+                        } else {
+                                val kb = "%.1f".format(freed / 1024.0)
+                                "已清理临时缓存 $kb KB"
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        tempCacheBytes = remain,
+                                        statusText = msg,
+                                )
+                        }
                 }
         }
 
@@ -602,15 +697,11 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 viewModelScope.launch {
                         val res = importer.updateEngine()
+                        val msg = res.getOrElse { e ->
+                                "更新失败: ${e.message.orEmpty()}"
+                        }
                         _uiState.update {
-                                val err = res.getOrElse { e ->
-                                        val m = e.message.orEmpty()
-                                        "更新失败: $m"
-                                }
-                                it.copy(
-                                        updatingYtdl = false,
-                                        statusText = err,
-                                )
+                                it.copy(updatingYtdl = false, statusText = msg)
                         }
                 }
         }
@@ -633,16 +724,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         private fun launchVideoImport(url: String) {
-                _uiState.update {
-                        it.copy(
-                                importState = ImportUiState(
-                                        importing = true,
-                                        fraction = 0.02f,
-                                        text = "准备解析链接",
-                                ),
-                                statusText = "开始导入",
-                        )
-                }
+                updateImportProgress(0.02f, "准备解析链接", "开始导入")
                 viewModelScope.launch {
                         val cookies = if (store.hasCookies()) {
                                 store.cookiesFile()
@@ -654,36 +736,48 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 audioDir = library.audioDir(),
                                 cookiesFile = cookies,
                         ) { frac, label ->
-                                _uiState.update { st ->
-                                        st.copy(
-                                                importState = ImportUiState(
-                                                        importing = true,
-                                                        fraction = frac,
-                                                        text = label,
-                                                ),
-                                        )
-                                }
+                                updateImportProgress(frac, label, null)
                         }
-                        val refreshed = withContext(Dispatchers.IO) {
-                                library.scanTracks(store.loadTrackOrder())
-                        }
-                        nav.updateTracks(refreshed)
-                        _uiState.update {
-                                it.copy(
-                                        tracks = refreshed,
-                                        importState = ImportUiState(),
-                                        statusText = res.message,
-                                )
-                        }
-                        if (res.ok && _uiState.value.settings.autoplayImport) {
-                                val idx = refreshed.indexOfFirst {
-                                        it.path == res.audioPath
-                                }
-                                if (idx >= 0) {
-                                        playTrackAt(idx)
-                                }
-                        }
+                        finishVideoImport(res)
                 }
+        }
+
+        private fun updateImportProgress(
+                frac: Float,
+                label: String,
+                statusOverride: String?,
+        ) {
+                val state = ImportUiState(
+                        importing = true,
+                        fraction = frac,
+                        text = label,
+                )
+                _uiState.update {
+                        it.copy(
+                                importState = state,
+                                statusText = statusOverride ?: it.statusText,
+                        )
+                }
+        }
+
+        private suspend fun finishVideoImport(
+                res: VideoImporter.ImportResult,
+        ) {
+                val refreshed = withContext(Dispatchers.IO) {
+                        library.scanTracks(store.loadTrackOrder())
+                }
+                nav.updateTracks(refreshed)
+                _uiState.update {
+                        it.copy(
+                                tracks = refreshed,
+                                importState = ImportUiState(),
+                                statusText = res.message,
+                        )
+                }
+                if (res.ok && _uiState.value.settings.autoplayImport) {
+                        playTrackByPath(refreshed, res.audioPath)
+                }
+                refreshTempCacheSize()
         }
 
         /**
@@ -698,26 +792,29 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 library.scanTracks(store.loadTrackOrder())
                         }
                         nav.updateTracks(refreshed)
-                        res.onSuccess { item ->
-                                val msg = "已导入: ${item.title}"
-                                _uiState.update {
-                                        it.copy(
-                                                tracks = refreshed,
-                                                statusText = msg,
-                                        )
-                                }
-                                if (_uiState.value.settings.autoplayImport) {
-                                        val idx = refreshed.indexOfFirst {
-                                                it.path == item.path
-                                        }
-                                        if (idx >= 0) {
-                                                playTrackAt(idx)
-                                        }
-                                }
-                                scheduleLibraryOptimization()
-                        }.onFailure { err ->
-                                setStatus(err.message ?: "导入本地音频失败")
+                        val item = res.getOrNull()
+                        if (item == null) {
+                                val err = res.exceptionOrNull()?.message
+                                setStatus(err ?: "导入本地音频失败")
+                                return@launch
                         }
+                        _uiState.update {
+                                it.copy(
+                                        tracks = refreshed,
+                                        statusText = "已导入: ${item.title}",
+                                )
+                        }
+                        if (_uiState.value.settings.autoplayImport) {
+                                playTrackByPath(refreshed, item.path)
+                        }
+                        scheduleLibraryOptimization()
+                }
+        }
+
+        private fun playTrackByPath(tracks: List<TrackItem>, path: String) {
+                val idx = tracks.indexOfFirst { it.path == path }
+                if (idx >= 0) {
+                        playTrackAt(idx)
                 }
         }
 
@@ -725,8 +822,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
          * 重命名曲库中的曲目，并原地保持其在用户自定义顺序中的位置。
          */
         fun renameTrack(track: TrackItem, newTitle: String) {
-                val wasPlaying = _uiState.value.currentTrackPath == track.path
-                if (wasPlaying) {
+                if (_uiState.value.currentTrackPath == track.path) {
                         stopPlayback()
                 }
                 viewModelScope.launch {
@@ -734,32 +830,27 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         val res = withContext(Dispatchers.IO) {
                                 library.renameTrack(track, newTitle)
                         }
-                        res.onSuccess { updated ->
+                        val updated = res.getOrNull()
+                        if (updated == null) {
+                                val err = res.exceptionOrNull()?.message
+                                setStatus(err ?: "重命名失败")
+                                return@launch
+                        }
+                        val refreshed = withContext(Dispatchers.IO) {
                                 val newName = File(updated.path).name
-                                val refreshed = withContext(Dispatchers.IO) {
-                                        optimizer.renameRecord(oldName, newName)
-                                        val saved = store.loadTrackOrder()
-                                                .map { name ->
-                                                        if (name == oldName) {
-                                                                newName
-                                                        } else {
-                                                                name
-                                                        }
-                                                }
-                                        if (saved.isNotEmpty()) {
-                                                store.saveTrackOrder(saved)
-                                        }
-                                        library.scanTracks(saved)
-                                }
-                                nav.updateTracks(refreshed)
-                                _uiState.update {
-                                        it.copy(
-                                                tracks = refreshed,
-                                                statusText = "已重命名",
-                                        )
-                                }
-                        }.onFailure { err ->
-                                setStatus(err.message ?: "重命名失败")
+                                optimizer.renameRecord(oldName, newName)
+                                val saved = syncOrderAfterOptimize(
+                                        oldName,
+                                        newName,
+                                )
+                                library.scanTracks(saved)
+                        }
+                        nav.updateTracks(refreshed)
+                        _uiState.update {
+                                it.copy(
+                                        tracks = refreshed,
+                                        statusText = "已重命名",
+                                )
                         }
                 }
         }
@@ -772,32 +863,31 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         stopPlayback()
                 }
                 viewModelScope.launch {
-                        val removedName = File(track.path).name
                         val (ok, refreshed) = withContext(Dispatchers.IO) {
-                                val deleted = library.deleteTrack(track)
-                                if (deleted) {
-                                        optimizer.removeRecord(removedName)
-                                }
-                                val oldSaved = store.loadTrackOrder()
-                                val saved = oldSaved
-                                        .filterNot { it == removedName }
-                                if (oldSaved.isNotEmpty()) {
-                                        store.saveTrackOrder(saved)
-                                }
-                                deleted to library.scanTracks(saved)
+                                deleteTrackOnDisk(track)
                         }
                         nav.updateTracks(refreshed)
+                        val msg = if (ok) "已删除: ${track.title}" else "删除失败"
                         _uiState.update {
-                                it.copy(
-                                        tracks = refreshed,
-                                        statusText = if (ok) {
-                                                "已删除: ${track.title}"
-                                        } else {
-                                                "删除失败"
-                                        },
-                                )
+                                it.copy(tracks = refreshed, statusText = msg)
                         }
                 }
+        }
+
+        private fun deleteTrackOnDisk(
+                track: TrackItem,
+        ): Pair<Boolean, List<TrackItem>> {
+                val removedName = File(track.path).name
+                val deleted = library.deleteTrack(track)
+                if (deleted) {
+                        optimizer.removeRecord(removedName)
+                }
+                val oldSaved = store.loadTrackOrder()
+                val saved = oldSaved.filterNot { it == removedName }
+                if (oldSaved.isNotEmpty()) {
+                        store.saveTrackOrder(saved)
+                }
+                return deleted to library.scanTracks(saved)
         }
 
         private fun stopPlayback() {

@@ -2,13 +2,17 @@
 package dev.lumigtk.app
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -35,27 +39,15 @@ class MainActivity : ComponentActivity() {
 
         private val pickWallpaperLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
-        ) { uri ->
-                if (uri != null) {
-                        vm.setWallpaperFromUri(uri)
-                }
-        }
+        ) { uri -> uri?.let(vm::setWallpaperFromUri) }
 
         private val pickAudioLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
-        ) { uri ->
-                if (uri != null) {
-                        vm.importLocalAudio(uri)
-                }
-        }
+        ) { uri -> uri?.let(vm::importLocalAudio) }
 
         private val pickCookiesLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
-        ) { uri ->
-                if (uri != null) {
-                        vm.importCookies(uri)
-                }
-        }
+        ) { uri -> uri?.let(vm::importCookies) }
 
         private val notifPermLauncher = registerForActivityResult(
                 ActivityResultContracts.RequestPermission(),
@@ -72,42 +64,16 @@ class MainActivity : ComponentActivity() {
                                 applyEdgeToEdge(state.settings.darkMode)
                         }
                         LaunchedEffect(state.settings.keepScreenOn) {
-                                if (state.settings.keepScreenOn) {
-                                        window.addFlags(
-                                                WindowManager.LayoutParams
-                                                        .FLAG_KEEP_SCREEN_ON,
-                                        )
-                                } else {
-                                        window.clearFlags(
-                                                WindowManager.LayoutParams
-                                                        .FLAG_KEEP_SCREEN_ON,
-                                        )
-                                }
+                                applyKeepScreenOn(state.settings.keepScreenOn)
                         }
                         LumiAppScreen(
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
                                 onImportText = vm::startImportFromText,
-                                onPickLocalAudio = {
-                                        pickAudioLauncher.launch(
-                                                arrayOf("audio/*"),
-                                        )
-                                },
-                                onPickWallpaper = {
-                                        pickWallpaperLauncher.launch(
-                                                PickVisualMediaRequest(
-                                                        ActivityResultContracts
-                                                                .PickVisualMedia
-                                                                .ImageOnly,
-                                                ),
-                                        )
-                                },
+                                onPickLocalAudio = ::launchAudioPicker,
+                                onPickWallpaper = ::launchWallpaperPicker,
                                 onClearWallpaper = vm::clearWallpaper,
-                                onImportCookies = {
-                                        pickCookiesLauncher.launch(
-                                                arrayOf("text/*", "*/*"),
-                                        )
-                                },
+                                onImportCookies = ::launchCookiesPicker,
                                 onClearCookies = vm::clearCookies,
                                 onUpdateYtdl = vm::updateYtdlEngine,
                                 onPlayTrackAt = vm::playTrackAt,
@@ -125,6 +91,8 @@ class MainActivity : ComponentActivity() {
                                 onSpeedChange = vm::setPlaybackSpeed,
                                 onKeepScreenOnChange = vm::setKeepScreenOn,
                                 onSleepTimerSelect = vm::setSleepTimerMinutes,
+                                onOpenAudioDir = ::openAudioDirectory,
+                                onRefreshCacheSize = vm::refreshTempCacheSize,
                                 onClearTempCache = vm::clearTempCache,
                                 onRenameTrack = vm::renameTrack,
                                 onDeleteTrack = vm::deleteTrack,
@@ -136,6 +104,28 @@ class MainActivity : ComponentActivity() {
         override fun onNewIntent(intent: Intent) {
                 super.onNewIntent(intent)
                 handleShareIntent(intent)
+        }
+
+        private fun launchAudioPicker() {
+                pickAudioLauncher.launch(arrayOf("audio/*"))
+        }
+
+        private fun launchWallpaperPicker() {
+                val media = ActivityResultContracts.PickVisualMedia.ImageOnly
+                pickWallpaperLauncher.launch(PickVisualMediaRequest(media))
+        }
+
+        private fun launchCookiesPicker() {
+                pickCookiesLauncher.launch(arrayOf("text/*", "*/*"))
+        }
+
+        private fun applyKeepScreenOn(enabled: Boolean) {
+                val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                if (enabled) {
+                        window.addFlags(flag)
+                } else {
+                        window.clearFlags(flag)
+                }
         }
 
         private fun applyEdgeToEdge(dark: Boolean) {
@@ -157,14 +147,10 @@ class MainActivity : ComponentActivity() {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                         return
                 }
-                val granted = ContextCompat.checkSelfPermission(
-                        this,
-                        Manifest.permission.POST_NOTIFICATIONS,
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
-                        notifPermLauncher.launch(
-                                Manifest.permission.POST_NOTIFICATIONS,
-                        )
+                val perm = Manifest.permission.POST_NOTIFICATIONS
+                val status = ContextCompat.checkSelfPermission(this, perm)
+                if (status != PackageManager.PERMISSION_GRANTED) {
+                        notifPermLauncher.launch(perm)
                 }
         }
 
@@ -185,8 +171,63 @@ class MainActivity : ComponentActivity() {
                 if (clip.itemCount == 0) {
                         return ""
                 }
-                return clip.getItemAt(0).coerceToText(this)
-                        ?.toString().orEmpty()
+                return clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        }
+
+        private fun openAudioDirectory() {
+                val base = getExternalFilesDir(null) ?: filesDir
+                val dir = File(base, "audio").apply { mkdirs() }
+                val candidates = buildAudioDirIntents(dir)
+                for ((idx, target) in candidates.withIndex()) {
+                        val ok = runCatching { startActivity(target) }.isSuccess
+                        if (!ok) {
+                                continue
+                        }
+                        if (idx >= 3) {
+                                copyPathWithToast(dir.absolutePath)
+                        }
+                        return
+                }
+                copyPathWithToast(dir.absolutePath)
+        }
+
+        private fun buildAudioDirIntents(dir: File): List<Intent> {
+                val authority = "com.android.externalstorage.documents"
+                val relPath = "Android/data/$packageName/files/audio"
+                val docUri = DocumentsContract.buildDocumentUri(
+                        authority,
+                        "primary:$relPath",
+                )
+                val rootUri = DocumentsContract.buildRootUri(
+                        authority,
+                        "primary",
+                )
+                return listOf(
+                        dirIntent(docUri, DocumentsContract.Document.MIME_TYPE_DIR),
+                        dirIntent(docUri, "resource/folder"),
+                        Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(Uri.fromFile(dir), "resource/folder")
+                        },
+                        Intent(Intent.ACTION_VIEW).apply { data = rootUri },
+                )
+        }
+
+        private fun dirIntent(uri: Uri, mime: String): Intent {
+                return Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+        }
+
+        private fun copyPathWithToast(path: String) {
+                val cm = getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("audio_dir", path))
+                vm.setStatus("已复制曲库目录路径：$path")
+                Toast.makeText(
+                        this,
+                        "已复制目录路径：$path",
+                        Toast.LENGTH_LONG,
+                ).show()
         }
 
         private fun shareTrackFile(track: TrackItem) {
@@ -197,7 +238,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val uri = FileProvider.getUriForFile(
                         this,
-                        "${packageName}.fileprovider",
+                        "$packageName.fileprovider",
                         file,
                 )
                 val send = Intent(Intent.ACTION_SEND).apply {

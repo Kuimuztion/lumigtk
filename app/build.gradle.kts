@@ -15,11 +15,14 @@ android {
     applicationId = "dev.lumigtk.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 3
+    versionCode = 9
     versionName = "1.2.0"
 
-    resourceConfigurations += listOf("zh", "en")
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+  }
+
+  androidResources {
+    localeFilters += listOf("zh", "en")
   }
 
   splits {

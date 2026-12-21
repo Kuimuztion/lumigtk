@@ -2,6 +2,7 @@
 package dev.lumigtk.app.ui
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
@@ -47,9 +49,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -57,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,7 +77,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
@@ -80,12 +88,18 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.lumigtk.app.model.LumiSettings
+import dev.lumigtk.app.model.OptimizationUiState
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.theme.MonetEngine
 import dev.lumigtk.app.theme.MonetPalette
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -102,6 +116,9 @@ fun SettingsSheet(
         pal: MonetPalette,
         trackCount: Int,
         totalLibraryBytes: Long,
+        audioDirPath: String,
+        tempCacheBytes: Long,
+        optState: OptimizationUiState,
         sleepRemainingSec: Int,
         sleepSelectedMinutes: Int,
         hasCookies: Boolean,
@@ -118,6 +135,8 @@ fun SettingsSheet(
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
+        onOpenAudioDir: () -> Unit,
+        onRefreshCacheSize: () -> Unit,
         onClearTempCache: () -> Unit,
         onImportCookies: () -> Unit,
         onClearCookies: () -> Unit,
@@ -127,12 +146,16 @@ fun SettingsSheet(
                 skipPartiallyExpanded = true,
         )
         val scope = rememberCoroutineScope()
-        val density = LocalDensity.current
         val dragOffsetY = remember { Animatable(0f) }
-        val dismissDistPx = with(density) { 88.dp.toPx() }
-        val dismissVelPx = with(density) { 900.dp.toPx() }
-        val latestDismiss by rememberUpdatedState(onDismiss)
         var showColorPicker by remember { mutableStateOf(false) }
+
+        // 打开设置页期间实时刷新临时缓存大小（每 1.5s 轻量同步磁盘变化）
+        LaunchedEffect(Unit) {
+                while (isActive) {
+                        onRefreshCacheSize()
+                        delay(1500L)
+                }
+        }
 
         ModalBottomSheet(
                 onDismissRequest = onDismiss,
@@ -148,142 +171,43 @@ fun SettingsSheet(
                 },
         ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                        // 纯视觉自定义顶部横条：仅此处响应下拉关闭，且清除语义/长按提示不弹出任何字符
-                        Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(34.dp)
-                                        .clearAndSetSemantics { }
-                                        .pointerInput(Unit) {
-                                                val tracker = VelocityTracker()
-                                                detectVerticalDragGestures(
-                                                        onDragStart = {
-                                                                tracker.resetTracking()
-                                                        },
-                                                        onVerticalDrag = { ch, dy ->
-                                                                ch.consume()
-                                                                tracker.addPosition(
-                                                                        ch.uptimeMillis,
-                                                                        ch.position,
-                                                                )
-                                                                val next =
-                                                                        (dragOffsetY.value + dy)
-                                                                                .coerceAtLeast(
-                                                                                        0f,
-                                                                                )
-                                                                scope.launch {
-                                                                        dragOffsetY.snapTo(
-                                                                                next,
-                                                                        )
-                                                                }
-                                                        },
-                                                        onDragEnd = {
-                                                                val vy = tracker
-                                                                        .calculateVelocity().y
-                                                                if (dragOffsetY.value >=
-                                                                        dismissDistPx ||
-                                                                        vy >= dismissVelPx
-                                                                ) {
-                                                                        scope.launch {
-                                                                                sheetState.hide()
-                                                                                latestDismiss()
-                                                                        }
-                                                                } else {
-                                                                        scope.launch {
-                                                                                dragOffsetY.animateTo(
-                                                                                        0f,
-                                                                                        spring(
-                                                                                                stiffness = Spring.StiffnessMediumLow,
-                                                                                        ),
-                                                                                )
-                                                                        }
-                                                                }
-                                                        },
-                                                        onDragCancel = {
-                                                                scope.launch {
-                                                                        dragOffsetY.animateTo(
-                                                                                0f,
-                                                                                spring(
-                                                                                        stiffness = Spring.StiffnessMediumLow,
-                                                                                ),
-                                                                        )
-                                                                }
-                                                        },
-                                                )
-                                        },
-                        ) {
-                                Box(
-                                        modifier = Modifier
-                                                .width(38.dp)
-                                                .height(4.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                        pal.onSurfaceVariant
-                                                                .copy(
-                                                                        alpha = 0.42f,
-                                                                ),
-                                                ),
-                                )
-                        }
-
-                        Column(
-                                modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(horizontal = 20.dp)
-                                        .navigationBarsPadding()
-                                        .padding(bottom = 24.dp),
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
-                                Text(
-                                        text = "外观与播放设置",
-                                        fontSize = 20.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = pal.onSurface,
-                                )
-                                AppearanceCard(
-                                        settings = settings,
-                                        pal = pal,
-                                        onDarkModeChange = onDarkModeChange,
-                                        onSeedSelect = onSeedSelect,
-                                        onOpenColorPicker = {
-                                                showColorPicker = true
-                                        },
-                                        onPickWallpaper = onPickWallpaper,
-                                        onClearWallpaper = onClearWallpaper,
-                                        onAlphaPreview = onAlphaPreview,
-                                        onAlphaCommit = onAlphaCommit,
-                                )
-                                PlaybackExperienceCard(
-                                        settings = settings,
-                                        sleepRemainingSec = sleepRemainingSec,
-                                        sleepSelectedMinutes =
-                                                sleepSelectedMinutes,
-                                        pal = pal,
-                                        onAutoplayChange = onAutoplayChange,
-                                        onSpeedChange = onSpeedChange,
-                                        onKeepScreenOnChange =
-                                                onKeepScreenOnChange,
-                                        onSleepTimerSelect = onSleepTimerSelect,
-                                )
-                                LibraryStorageCard(
-                                        trackCount = trackCount,
-                                        totalBytes = totalLibraryBytes,
-                                        pal = pal,
-                                        onImportLocalAudio = onImportLocalAudio,
-                                        onClearTempCache = onClearTempCache,
-                                )
-                                EngineCookiesCard(
-                                        pal = pal,
-                                        hasCookies = hasCookies,
-                                        updatingYtdl = updatingYtdl,
-                                        onImportCookies = onImportCookies,
-                                        onClearCookies = onClearCookies,
-                                        onUpdateYtdl = onUpdateYtdl,
-                                )
-                                LicenseFooter(pal = pal)
-                        }
+                        SettingsDragHandle(
+                                pal = pal,
+                                sheetState = sheetState,
+                                scope = scope,
+                                dragOffsetY = dragOffsetY,
+                                onDismiss = onDismiss,
+                        )
+                        SettingsContentColumn(
+                                settings = settings,
+                                pal = pal,
+                                trackCount = trackCount,
+                                totalLibraryBytes = totalLibraryBytes,
+                                audioDirPath = audioDirPath,
+                                tempCacheBytes = tempCacheBytes,
+                                optState = optState,
+                                sleepRemainingSec = sleepRemainingSec,
+                                sleepSelectedMinutes = sleepSelectedMinutes,
+                                hasCookies = hasCookies,
+                                updatingYtdl = updatingYtdl,
+                                onDarkModeChange = onDarkModeChange,
+                                onSeedSelect = onSeedSelect,
+                                onOpenColorPicker = { showColorPicker = true },
+                                onPickWallpaper = onPickWallpaper,
+                                onClearWallpaper = onClearWallpaper,
+                                onAlphaPreview = onAlphaPreview,
+                                onAlphaCommit = onAlphaCommit,
+                                onAutoplayChange = onAutoplayChange,
+                                onSpeedChange = onSpeedChange,
+                                onKeepScreenOnChange = onKeepScreenOnChange,
+                                onSleepTimerSelect = onSleepTimerSelect,
+                                onImportLocalAudio = onImportLocalAudio,
+                                onOpenAudioDir = onOpenAudioDir,
+                                onClearTempCache = onClearTempCache,
+                                onImportCookies = onImportCookies,
+                                onClearCookies = onClearCookies,
+                                onUpdateYtdl = onUpdateYtdl,
+                        )
                 }
         }
 
@@ -301,19 +225,186 @@ fun SettingsSheet(
         }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsDragHandle(
+        pal: MonetPalette,
+        sheetState: SheetState,
+        scope: CoroutineScope,
+        dragOffsetY: Animatable<Float, AnimationVector1D>,
+        onDismiss: () -> Unit,
+) {
+        val density = LocalDensity.current
+        val dismissDistPx = with(density) { 88.dp.toPx() }
+        val dismissVelPx = with(density) { 900.dp.toPx() }
+        val latestDismiss by rememberUpdatedState(onDismiss)
+
+        fun settleSheet(velocityY: Float) {
+                val shouldClose = dragOffsetY.value >= dismissDistPx ||
+                        velocityY >= dismissVelPx
+                scope.launch {
+                        if (shouldClose) {
+                                sheetState.hide()
+                                latestDismiss()
+                        } else {
+                                dragOffsetY.animateTo(
+                                        0f,
+                                        spring(stiffness = Spring.StiffnessMediumLow),
+                                )
+                        }
+                }
+        }
+
+        // 纯视觉自定义顶部横条：仅此处响应下拉关闭，清除语义与长按提示避免弹出字符
+        Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .clearAndSetSemantics { }
+                        .handleVerticalDrag(
+                                onDragDelta = { dy ->
+                                        val next = (dragOffsetY.value + dy)
+                                                .coerceAtLeast(0f)
+                                        scope.launch { dragOffsetY.snapTo(next) }
+                                },
+                                onRelease = ::settleSheet,
+                                onCancel = { settleSheet(0f) },
+                        ),
+        ) {
+                Box(
+                        modifier = Modifier
+                                .width(38.dp)
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(
+                                        pal.onSurfaceVariant.copy(alpha = 0.42f),
+                                ),
+                )
+        }
+}
+
+private fun Modifier.handleVerticalDrag(
+        onDragDelta: (Float) -> Unit,
+        onRelease: (Float) -> Unit,
+        onCancel: () -> Unit,
+): Modifier {
+        return pointerInput(Unit) {
+                val tracker = VelocityTracker()
+                detectVerticalDragGestures(
+                        onDragStart = { tracker.resetTracking() },
+                        onVerticalDrag = { ch, dy ->
+                                ch.consume()
+                                tracker.addPosition(ch.uptimeMillis, ch.position)
+                                onDragDelta(dy)
+                        },
+                        onDragEnd = { onRelease(tracker.calculateVelocity().y) },
+                        onDragCancel = onCancel,
+                )
+        }
+}
+
+@Composable
+private fun SettingsContentColumn(
+        settings: LumiSettings,
+        pal: MonetPalette,
+        trackCount: Int,
+        totalLibraryBytes: Long,
+        audioDirPath: String,
+        tempCacheBytes: Long,
+        optState: OptimizationUiState,
+        sleepRemainingSec: Int,
+        sleepSelectedMinutes: Int,
+        hasCookies: Boolean,
+        updatingYtdl: Boolean,
+        onDarkModeChange: (Boolean) -> Unit,
+        onSeedSelect: (RgbColor) -> Unit,
+        onOpenColorPicker: () -> Unit,
+        onPickWallpaper: () -> Unit,
+        onClearWallpaper: () -> Unit,
+        onAlphaPreview: (Float) -> Unit,
+        onAlphaCommit: (Float) -> Unit,
+        onAutoplayChange: (Boolean) -> Unit,
+        onSpeedChange: (Float) -> Unit,
+        onKeepScreenOnChange: (Boolean) -> Unit,
+        onSleepTimerSelect: (Int) -> Unit,
+        onImportLocalAudio: () -> Unit,
+        onOpenAudioDir: () -> Unit,
+        onClearTempCache: () -> Unit,
+        onImportCookies: () -> Unit,
+        onClearCookies: () -> Unit,
+        onUpdateYtdl: () -> Unit,
+) {
+        Column(
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .navigationBarsPadding()
+                        .padding(bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+                Text(
+                        text = "外观与播放设置",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pal.onSurface,
+                )
+                AppearanceCard(
+                        settings = settings,
+                        pal = pal,
+                        onDarkModeChange = onDarkModeChange,
+                        onSeedSelect = onSeedSelect,
+                        onOpenColorPicker = onOpenColorPicker,
+                        onPickWallpaper = onPickWallpaper,
+                        onClearWallpaper = onClearWallpaper,
+                        onAlphaPreview = onAlphaPreview,
+                        onAlphaCommit = onAlphaCommit,
+                )
+                PlaybackExperienceCard(
+                        settings = settings,
+                        sleepRemainingSec = sleepRemainingSec,
+                        sleepSelectedMinutes = sleepSelectedMinutes,
+                        pal = pal,
+                        onAutoplayChange = onAutoplayChange,
+                        onSpeedChange = onSpeedChange,
+                        onKeepScreenOnChange = onKeepScreenOnChange,
+                        onSleepTimerSelect = onSleepTimerSelect,
+                )
+                LibraryStorageCard(
+                        trackCount = trackCount,
+                        totalBytes = totalLibraryBytes,
+                        audioDirPath = audioDirPath,
+                        tempCacheBytes = tempCacheBytes,
+                        optState = optState,
+                        pal = pal,
+                        onImportLocalAudio = onImportLocalAudio,
+                        onOpenAudioDir = onOpenAudioDir,
+                        onClearTempCache = onClearTempCache,
+                )
+                EngineCookiesCard(
+                        pal = pal,
+                        hasCookies = hasCookies,
+                        updatingYtdl = updatingYtdl,
+                        onImportCookies = onImportCookies,
+                        onClearCookies = onClearCookies,
+                        onUpdateYtdl = onUpdateYtdl,
+                )
+                LicenseFooter(pal = pal)
+        }
+}
+
 @Composable
 private fun SettingsCard(
         title: String,
         pal: MonetPalette,
         content: @Composable () -> Unit,
 ) {
+        val borderColor = pal.outlineVariant.copy(alpha = 0.5f)
         Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = pal.surfaceLow,
-                border = BorderStroke(
-                        1.dp,
-                        pal.outlineVariant.copy(alpha = 0.5f),
-                ),
+                border = BorderStroke(1.dp, borderColor),
                 modifier = Modifier.fillMaxWidth(),
         ) {
                 Column(
@@ -356,51 +447,68 @@ private fun AppearanceCard(
                         onSelect = onSeedSelect,
                         onOpenColorPicker = onOpenColorPicker,
                 )
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                        Button(
-                                onClick = onPickWallpaper,
-                                shape = CircleShape,
-                                colors = ButtonDefaults.buttonColors(
-                                        containerColor = pal.primary,
-                                        contentColor = pal.onPrimary,
-                                ),
-                                modifier = Modifier.weight(1f),
-                        ) {
-                                Icon(
-                                        Icons.Rounded.Image,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("选择壁纸")
-                        }
-                        OutlinedButton(
-                                onClick = onClearWallpaper,
-                                enabled = settings.wallpaperPath.isNotEmpty(),
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, pal.outlineVariant),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = pal.onSurface,
-                                ),
-                        ) {
-                                Icon(
-                                        Icons.Rounded.DeleteOutline,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("清除")
-                        }
-                }
+                WallpaperActionRow(
+                        hasWallpaper = settings.wallpaperPath.isNotEmpty(),
+                        pal = pal,
+                        onPickWallpaper = onPickWallpaper,
+                        onClearWallpaper = onClearWallpaper,
+                )
                 PanelAlphaSlider(
                         savedAlpha = settings.panelAlpha,
                         pal = pal,
                         onPreview = onAlphaPreview,
                         onCommit = onAlphaCommit,
                 )
+        }
+}
+
+@Composable
+private fun WallpaperActionRow(
+        hasWallpaper: Boolean,
+        pal: MonetPalette,
+        onPickWallpaper: () -> Unit,
+        onClearWallpaper: () -> Unit,
+) {
+        val primaryColors = ButtonDefaults.buttonColors(
+                containerColor = pal.primary,
+                contentColor = pal.onPrimary,
+        )
+        val outlinedColors = ButtonDefaults.outlinedButtonColors(
+                contentColor = pal.onSurface,
+        )
+        Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+                Button(
+                        onClick = onPickWallpaper,
+                        shape = CircleShape,
+                        colors = primaryColors,
+                        modifier = Modifier.weight(1f),
+                ) {
+                        Icon(
+                                Icons.Rounded.Image,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("选择壁纸")
+                }
+                OutlinedButton(
+                        onClick = onClearWallpaper,
+                        enabled = hasWallpaper,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.outlineVariant),
+                        colors = outlinedColors,
+                ) {
+                        Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("清除")
+                }
         }
 }
 
@@ -430,12 +538,6 @@ private fun PanelAlphaSlider(
         )
         val pct = (localAlpha * 100f).roundToInt()
 
-        fun valueFromX(x: Float, width: Float, pad: Float): Float {
-                val span = (width - pad * 2f).coerceAtLeast(1f)
-                val frac = ((x - pad) / span).coerceIn(0f, 1f)
-                return 0.30f + frac * 0.70f
-        }
-
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -456,110 +558,128 @@ private fun PanelAlphaSlider(
                         modifier = Modifier
                                 .fillMaxWidth()
                                 .height(36.dp)
-                                .pointerInput(Unit) {
-                                        detectTapGestures { offset ->
-                                                val pad = 8.dp.toPx()
-                                                val v = valueFromX(
-                                                        offset.x,
-                                                        size.width.toFloat(),
-                                                        pad,
-                                                )
+                                .alphaSliderPointer(
+                                        onTap = { v ->
                                                 localAlpha = v
                                                 latestPreview(v)
                                                 latestCommit(v)
-                                        }
-                                }
-                                .pointerInput(Unit) {
-                                        detectHorizontalDragGestures(
-                                                onDragStart = { offset ->
-                                                        dragging = true
-                                                        val pad = 8.dp.toPx()
-                                                        val v = valueFromX(
-                                                                offset.x,
-                                                                size.width
-                                                                        .toFloat(),
-                                                                pad,
-                                                        )
-                                                        localAlpha = v
-                                                        latestPreview(v)
-                                                },
-                                                onHorizontalDrag = { ch, _ ->
-                                                        ch.consume()
-                                                        val pad = 8.dp.toPx()
-                                                        val v = valueFromX(
-                                                                ch.position.x,
-                                                                size.width
-                                                                        .toFloat(),
-                                                                pad,
-                                                        )
-                                                        localAlpha = v
-                                                        latestPreview(v)
-                                                },
-                                                onDragEnd = {
-                                                        dragging = false
-                                                        latestCommit(localAlpha)
-                                                },
-                                                onDragCancel = {
-                                                        dragging = false
-                                                        latestCommit(localAlpha)
-                                                },
-                                        )
-                                },
-                ) {
-                        val pad = 8.dp.toPx()
-                        val cy = size.height * 0.5f
-                        val x0 = pad
-                        val x1 = size.width - pad
-                        val frac = ((localAlpha - 0.30f) / 0.70f)
-                                .coerceIn(0f, 1f)
-                        val hx = x0 + (x1 - x0) * frac
-                        val trackH = 12.dp.toPx()
-                        val trackR = trackH * 0.5f
-                        val gap = 6.dp.toPx()
-
-                        val leftW = (hx - gap - x0).coerceAtLeast(0f)
-                        if (leftW > 0f) {
-                                drawRoundRect(
-                                        color = pal.primary,
-                                        topLeft = Offset(x0, cy - trackR),
-                                        size = Size(leftW, trackH),
-                                        cornerRadius = CornerRadius(
-                                                trackR,
-                                                trackR,
-                                        ),
-                                )
-                        }
-                        val rightX = hx + gap
-                        val rightW = (x1 - rightX).coerceAtLeast(0f)
-                        if (rightW > 0f) {
-                                drawRoundRect(
-                                        color = pal.surfaceHighest,
-                                        topLeft = Offset(rightX, cy - trackR),
-                                        size = Size(rightW, trackH),
-                                        cornerRadius = CornerRadius(
-                                                trackR,
-                                                trackR,
-                                        ),
-                                )
-                                drawCircle(
-                                        color = pal.primary,
-                                        radius = 2.2.dp.toPx(),
-                                        center = Offset(x1 - trackR, cy),
-                                )
-                        }
-                        val tw = thumbW.toPx()
-                        val th = thumbH.toPx()
-                        drawRoundRect(
-                                color = pal.primary,
-                                topLeft = Offset(hx - tw * 0.5f, cy - th * 0.5f),
-                                size = Size(tw, th),
-                                cornerRadius = CornerRadius(
-                                        tw * 0.5f,
-                                        tw * 0.5f,
+                                        },
+                                        onStart = { v ->
+                                                dragging = true
+                                                localAlpha = v
+                                                latestPreview(v)
+                                        },
+                                        onDrag = { v ->
+                                                localAlpha = v
+                                                latestPreview(v)
+                                        },
+                                        onFinish = {
+                                                dragging = false
+                                                latestCommit(localAlpha)
+                                        },
                                 ),
+                ) {
+                        drawAlphaSliderTrack(
+                                alpha = localAlpha,
+                                thumbW = thumbW,
+                                thumbH = thumbH,
+                                pal = pal,
                         )
                 }
         }
+}
+
+private fun Modifier.alphaSliderPointer(
+        onTap: (Float) -> Unit,
+        onStart: (Float) -> Unit,
+        onDrag: (Float) -> Unit,
+        onFinish: () -> Unit,
+): Modifier {
+        return pointerInput(Unit) {
+                detectTapGestures { pt ->
+                        onTap(alphaFromX(pt.x, size.width.toFloat(), 8.dp.toPx()))
+                }
+        }.pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                        onDragStart = { pt ->
+                                onStart(
+                                        alphaFromX(
+                                                pt.x,
+                                                size.width.toFloat(),
+                                                8.dp.toPx(),
+                                        ),
+                                )
+                        },
+                        onHorizontalDrag = { ch, _ ->
+                                ch.consume()
+                                onDrag(
+                                        alphaFromX(
+                                                ch.position.x,
+                                                size.width.toFloat(),
+                                                8.dp.toPx(),
+                                        ),
+                                )
+                        },
+                        onDragEnd = onFinish,
+                        onDragCancel = onFinish,
+                )
+        }
+}
+
+private fun alphaFromX(x: Float, width: Float, pad: Float): Float {
+        val span = (width - pad * 2f).coerceAtLeast(1f)
+        val frac = ((x - pad) / span).coerceIn(0f, 1f)
+        return 0.30f + frac * 0.70f
+}
+
+private fun DrawScope.drawAlphaSliderTrack(
+        alpha: Float,
+        thumbW: Dp,
+        thumbH: Dp,
+        pal: MonetPalette,
+) {
+        val pad = 8.dp.toPx()
+        val cy = size.height * 0.5f
+        val x0 = pad
+        val x1 = size.width - pad
+        val frac = ((alpha - 0.30f) / 0.70f).coerceIn(0f, 1f)
+        val hx = x0 + (x1 - x0) * frac
+        val trackH = 12.dp.toPx()
+        val trackR = trackH * 0.5f
+        val gap = 6.dp.toPx()
+
+        val leftW = (hx - gap - x0).coerceAtLeast(0f)
+        if (leftW > 0f) {
+                drawRoundRect(
+                        color = pal.primary,
+                        topLeft = Offset(x0, cy - trackR),
+                        size = Size(leftW, trackH),
+                        cornerRadius = CornerRadius(trackR, trackR),
+                )
+        }
+        val rightX = hx + gap
+        val rightW = (x1 - rightX).coerceAtLeast(0f)
+        if (rightW > 0f) {
+                drawRoundRect(
+                        color = pal.surfaceHighest,
+                        topLeft = Offset(rightX, cy - trackR),
+                        size = Size(rightW, trackH),
+                        cornerRadius = CornerRadius(trackR, trackR),
+                )
+                drawCircle(
+                        color = pal.primary,
+                        radius = 2.2.dp.toPx(),
+                        center = Offset(x1 - trackR, cy),
+                )
+        }
+        val tw = thumbW.toPx()
+        val th = thumbH.toPx()
+        drawRoundRect(
+                color = pal.primary,
+                topLeft = Offset(hx - tw * 0.5f, cy - th * 0.5f),
+                size = Size(tw, th),
+                cornerRadius = CornerRadius(tw * 0.5f, tw * 0.5f),
+        )
 }
 
 @Composable
@@ -581,13 +701,7 @@ private fun ThemeSegmentedPill(
                                 label = "浅色",
                                 selected = !darkMode,
                                 pal = pal,
-                                icon = {
-                                        Icon(
-                                                Icons.Rounded.LightMode,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                        )
-                                },
+                                icon = Icons.Rounded.LightMode,
                                 onClick = { onSelect(false) },
                                 modifier = Modifier.weight(1f),
                         )
@@ -595,13 +709,7 @@ private fun ThemeSegmentedPill(
                                 label = "深色",
                                 selected = darkMode,
                                 pal = pal,
-                                icon = {
-                                        Icon(
-                                                Icons.Rounded.DarkMode,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                        )
-                                },
+                                icon = Icons.Rounded.DarkMode,
                                 onClick = { onSelect(true) },
                                 modifier = Modifier.weight(1f),
                         )
@@ -614,16 +722,14 @@ private fun SegmentHalf(
         label: String,
         selected: Boolean,
         pal: MonetPalette,
-        icon: @Composable () -> Unit,
+        icon: ImageVector,
         onClick: () -> Unit,
         modifier: Modifier = Modifier,
 ) {
         val bg = if (selected) pal.secondaryContainer else Color.Transparent
-        val fg = if (selected) {
-                pal.onSecondaryContainer
-        } else {
-                pal.onSurfaceVariant
-        }
+        val fg = if (selected) pal.onSecondaryContainer else pal.onSurfaceVariant
+        val weight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+
         Box(
                 contentAlignment = Alignment.Center,
                 modifier = modifier
@@ -636,19 +742,13 @@ private fun SegmentHalf(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                        CompositionLocalProvider(
-                                LocalContentColor provides fg,
-                        ) {
-                                icon()
-                                Text(
-                                        text = label,
-                                        fontSize = 14.sp,
-                                        fontWeight = if (selected) {
-                                                FontWeight.SemiBold
-                                        } else {
-                                                FontWeight.Normal
-                                        },
+                        CompositionLocalProvider(LocalContentColor provides fg) {
+                                Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
                                 )
+                                Text(text = label, fontSize = 14.sp, fontWeight = weight)
                         }
                 }
         }
@@ -663,6 +763,63 @@ private fun MonetSeedRow(
         onOpenColorPicker: () -> Unit,
 ) {
         val isCustom = MonetEngine.presets.none { it == current }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(text = "主题色种子", fontSize = 14.sp, color = pal.onSurface)
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                ) {
+                        MonetEngine.presets.forEach { seed ->
+                                PresetSeedSwatch(
+                                        color = MonetEngine.swatchColor(seed, darkMode),
+                                        active = current == seed,
+                                        pal = pal,
+                                        onClick = { onSelect(seed) },
+                                )
+                        }
+                        RainbowSeedSwatch(
+                                active = isCustom,
+                                pal = pal,
+                                onClick = onOpenColorPicker,
+                        )
+                }
+        }
+}
+
+@Composable
+private fun PresetSeedSwatch(
+        color: Color,
+        active: Boolean,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+) {
+        SeedSwatchBall(active = active, pal = pal, onClick = onClick) {
+                Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(color),
+                ) {
+                        if (active) {
+                                Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = null,
+                                        tint = pal.onPrimary,
+                                        modifier = Modifier.size(16.dp),
+                                )
+                        }
+                }
+        }
+}
+
+@Composable
+private fun RainbowSeedSwatch(
+        active: Boolean,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+) {
         val rainbow = remember {
                 Brush.sweepGradient(
                         listOf(
@@ -676,71 +833,22 @@ private fun MonetSeedRow(
                         ),
                 )
         }
-
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                        text = "主题色种子",
-                        fontSize = 14.sp,
-                        color = pal.onSurface,
-                )
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+        val icon = if (active) Icons.Rounded.Check else Icons.Rounded.Palette
+        // 第 6 颗彩虹渐变球：点击弹出自定义 HSV 取色盘
+        SeedSwatchBall(active = active, pal = pal, onClick = onClick) {
+                Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(rainbow),
                 ) {
-                        MonetEngine.presets.forEach { seed ->
-                                val active = current == seed
-                                val sw = MonetEngine.swatchColor(seed, darkMode)
-                                SeedSwatchBall(
-                                        active = active,
-                                        pal = pal,
-                                        onClick = { onSelect(seed) },
-                                ) {
-                                        Box(
-                                                contentAlignment =
-                                                        Alignment.Center,
-                                                modifier = Modifier
-                                                        .size(30.dp)
-                                                        .clip(CircleShape)
-                                                        .background(sw),
-                                        ) {
-                                                if (active) {
-                                                        Icon(
-                                                                Icons.Rounded.Check,
-                                                                contentDescription = null,
-                                                                tint = pal.onPrimary,
-                                                                modifier = Modifier.size(16.dp),
-                                                        )
-                                                }
-                                        }
-                                }
-                        }
-
-                        // 第 6 颗彩虹渐变球：点击弹出自定义 HSV 取色盘
-                        SeedSwatchBall(
-                                active = isCustom,
-                                pal = pal,
-                                onClick = onOpenColorPicker,
-                        ) {
-                                Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                                .size(30.dp)
-                                                .clip(CircleShape)
-                                                .background(rainbow),
-                                ) {
-                                        Icon(
-                                                imageVector = if (isCustom) {
-                                                        Icons.Rounded.Check
-                                                } else {
-                                                        Icons.Rounded.Palette
-                                                },
-                                                contentDescription = "自定义色盘",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(16.dp),
-                                        )
-                                }
-                        }
+                        Icon(
+                                imageVector = icon,
+                                contentDescription = "自定义色盘",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                        )
                 }
         }
 }
@@ -752,21 +860,18 @@ private fun SeedSwatchBall(
         onClick: () -> Unit,
         content: @Composable () -> Unit,
 ) {
-        val mod = if (active) {
-                Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .border(2.5.dp, pal.primary, CircleShape)
-                        .clickable(onClick = onClick)
+        val ring = if (active) {
+                Modifier.border(2.5.dp, pal.primary, CircleShape)
         } else {
                 Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClick)
         }
         Box(
                 contentAlignment = Alignment.Center,
-                modifier = mod,
+                modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .then(ring)
+                        .clickable(onClick = onClick),
         ) {
                 content()
         }
@@ -783,9 +888,6 @@ private fun PlaybackExperienceCard(
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
 ) {
-        val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        val timers = listOf(0 to "关闭", 15 to "15分", 30 to "30分", 60 to "60分")
-
         SettingsCard(title = "播放体验", pal = pal) {
                 SwitchRow(
                         title = "导入后自动播放",
@@ -801,89 +903,100 @@ private fun PlaybackExperienceCard(
                         pal = pal,
                         onCheckedChange = onKeepScreenOnChange,
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                                Text(
-                                        text = "播放倍速",
-                                        fontSize = 14.sp,
-                                        color = pal.onSurface,
+                PlaybackSpeedSection(
+                        currentSpeed = settings.playbackSpeed,
+                        pal = pal,
+                        onSpeedChange = onSpeedChange,
+                )
+                SleepTimerSection(
+                        sleepRemainingSec = sleepRemainingSec,
+                        sleepSelectedMinutes = sleepSelectedMinutes,
+                        pal = pal,
+                        onSleepTimerSelect = onSleepTimerSelect,
+                )
+        }
+}
+
+@Composable
+private fun PlaybackSpeedSection(
+        currentSpeed: Float,
+        pal: MonetPalette,
+        onSpeedChange: (Float) -> Unit,
+) {
+        val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                        Text(text = "播放倍速", fontSize = 14.sp, color = pal.onSurface)
+                        Text(
+                                text = "${currentSpeed}x",
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = pal.onSurfaceVariant,
+                        )
+                }
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                        speeds.forEach { sp ->
+                                OptionPillChip(
+                                        label = "${sp}x",
+                                        selected = abs(currentSpeed - sp) < 0.02f,
+                                        pal = pal,
+                                        onClick = { onSpeedChange(sp) },
+                                        modifier = Modifier.weight(1f),
                                 )
-                                Text(
-                                        text = "${settings.playbackSpeed}x",
-                                        fontSize = 13.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = pal.onSurfaceVariant,
-                                )
-                        }
-                        Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement =
-                                        Arrangement.spacedBy(6.dp),
-                        ) {
-                                speeds.forEach { sp ->
-                                        val sel = abs(
-                                                settings.playbackSpeed - sp,
-                                        ) < 0.02f
-                                        OptionPillChip(
-                                                label = "${sp}x",
-                                                selected = sel,
-                                                pal = pal,
-                                                onClick = { onSpeedChange(sp) },
-                                                modifier = Modifier.weight(1f),
-                                        )
-                                }
                         }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
+        }
+}
+
+@Composable
+private fun SleepTimerSection(
+        sleepRemainingSec: Int,
+        sleepSelectedMinutes: Int,
+        pal: MonetPalette,
+        onSleepTimerSelect: (Int) -> Unit,
+) {
+        val timers = listOf(0 to "关闭", 15 to "15分", 30 to "30分", 60 to "60分")
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                        Text(text = "睡眠定时关闭", fontSize = 14.sp, color = pal.onSurface)
+                        if (sleepRemainingSec > 0) {
+                                val m = sleepRemainingSec / 60
+                                val s = sleepRemainingSec % 60
                                 Text(
-                                        text = "睡眠定时关闭",
-                                        fontSize = 14.sp,
-                                        color = pal.onSurface,
+                                        text = "剩余 %02d:%02d".format(m, s),
+                                        fontSize = 13.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = pal.primary,
                                 )
-                                if (sleepRemainingSec > 0) {
-                                        val m = sleepRemainingSec / 60
-                                        val s = sleepRemainingSec % 60
-                                        Text(
-                                                text = "剩余 %02d:%02d".format(
-                                                        m,
-                                                        s,
-                                                ),
-                                                fontSize = 13.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = pal.primary,
-                                        )
-                                }
                         }
-                        Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement =
-                                        Arrangement.spacedBy(8.dp),
-                        ) {
-                                timers.forEach { (mins, label) ->
-                                        val active = if (mins == 0) {
-                                                sleepRemainingSec == 0
-                                        } else {
-                                                sleepRemainingSec > 0 &&
-                                                        sleepSelectedMinutes ==
-                                                        mins
-                                        }
-                                        OptionPillChip(
-                                                label = label,
-                                                selected = active,
-                                                pal = pal,
-                                                onClick = {
-                                                        onSleepTimerSelect(mins)
-                                                },
-                                                modifier = Modifier.weight(1f),
-                                        )
+                }
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                        timers.forEach { (mins, label) ->
+                                val active = if (mins == 0) {
+                                        sleepRemainingSec == 0
+                                } else {
+                                        sleepRemainingSec > 0 &&
+                                                sleepSelectedMinutes == mins
                                 }
+                                OptionPillChip(
+                                        label = label,
+                                        selected = active,
+                                        pal = pal,
+                                        onClick = { onSleepTimerSelect(mins) },
+                                        modifier = Modifier.weight(1f),
+                                )
                         }
                 }
         }
@@ -897,6 +1010,13 @@ private fun SwitchRow(
         pal: MonetPalette,
         onCheckedChange: (Boolean) -> Unit,
 ) {
+        val colors = SwitchDefaults.colors(
+                checkedThumbColor = pal.onPrimary,
+                checkedTrackColor = pal.primary,
+                uncheckedThumbColor = pal.outline,
+                uncheckedTrackColor = pal.surfaceHighest,
+                uncheckedBorderColor = pal.outline,
+        )
         Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -907,11 +1027,7 @@ private fun SwitchRow(
                                 .weight(1f)
                                 .padding(end = 12.dp),
                 ) {
-                        Text(
-                                text = title,
-                                fontSize = 14.sp,
-                                color = pal.onSurface,
-                        )
+                        Text(text = title, fontSize = 14.sp, color = pal.onSurface)
                         Text(
                                 text = subtitle,
                                 fontSize = 12.sp,
@@ -921,13 +1037,7 @@ private fun SwitchRow(
                 Switch(
                         checked = checked,
                         onCheckedChange = onCheckedChange,
-                        colors = SwitchDefaults.colors(
-                                checkedThumbColor = pal.onPrimary,
-                                checkedTrackColor = pal.primary,
-                                uncheckedThumbColor = pal.outline,
-                                uncheckedTrackColor = pal.surfaceHighest,
-                                uncheckedBorderColor = pal.outline,
-                        ),
+                        colors = colors,
                 )
         }
 }
@@ -941,33 +1051,24 @@ private fun OptionPillChip(
         modifier: Modifier = Modifier,
 ) {
         val bg = if (selected) pal.secondaryContainer else pal.surfaceHighest
-        val fg = if (selected) {
-                pal.onSecondaryContainer
+        val fg = if (selected) pal.onSecondaryContainer else pal.onSurfaceVariant
+        val border = if (selected) {
+                BorderStroke(1.2.dp, pal.primary)
         } else {
-                pal.onSurfaceVariant
+                BorderStroke(1.dp, pal.outlineVariant.copy(alpha = 0.5f))
         }
+        val weight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+
         Surface(
                 onClick = onClick,
                 shape = CircleShape,
                 color = bg,
                 contentColor = fg,
-                border = if (selected) {
-                        BorderStroke(1.2.dp, pal.primary)
-                } else {
-                        BorderStroke(1.dp, pal.outlineVariant.copy(alpha = 0.5f))
-                },
+                border = border,
                 modifier = modifier.height(34.dp),
         ) {
                 Box(contentAlignment = Alignment.Center) {
-                        Text(
-                                text = label,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) {
-                                        FontWeight.SemiBold
-                                } else {
-                                        FontWeight.Normal
-                                },
-                        )
+                        Text(text = label, fontSize = 12.sp, fontWeight = weight)
                 }
         }
 }
@@ -976,67 +1077,206 @@ private fun OptionPillChip(
 private fun LibraryStorageCard(
         trackCount: Int,
         totalBytes: Long,
+        audioDirPath: String,
+        tempCacheBytes: Long,
+        optState: OptimizationUiState,
         pal: MonetPalette,
         onImportLocalAudio: () -> Unit,
+        onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
 ) {
-        val mb = "%.1f".format(totalBytes / (1024.0 * 1024.0))
+        val liveBytes = if (optState.running) {
+                (totalBytes - optState.inFlightSavedBytes).coerceAtLeast(0L)
+        } else {
+                totalBytes
+        }
+        val mb = "%.1f".format(liveBytes / (1024.0 * 1024.0))
+
         SettingsCard(title = "本地曲库与存储", pal = pal) {
+                LibraryStatsHeader(trackCount, mb, audioDirPath, pal)
+                if (optState.running && optState.totalCount > 0) {
+                        OptimizationProgressBlock(optState, pal)
+                }
+                StorageActionButtons(
+                        pal = pal,
+                        tempCacheBytes = tempCacheBytes,
+                        onImportLocalAudio = onImportLocalAudio,
+                        onOpenAudioDir = onOpenAudioDir,
+                        onClearTempCache = onClearTempCache,
+                )
+        }
+}
+
+@Composable
+private fun LibraryStatsHeader(
+        trackCount: Int,
+        sizeMbText: String,
+        audioDirPath: String,
+        pal: MonetPalette,
+) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                        Text(text = "当前曲库统计", fontSize = 14.sp, color = pal.onSurface)
                         Text(
-                                text = "当前曲库统计",
-                                fontSize = 14.sp,
-                                color = pal.onSurface,
-                        )
-                        Text(
-                                text = "$trackCount 首 · $mb MB",
+                                text = "$trackCount 首 · $sizeMbText MB",
                                 fontSize = 13.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = pal.onSurfaceVariant,
                         )
                 }
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                        FilledTonalButton(
-                                onClick = onImportLocalAudio,
-                                shape = CircleShape,
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = pal.secondaryContainer,
-                                        contentColor = pal.onSecondaryContainer,
-                                ),
-                                modifier = Modifier.weight(1f),
-                        ) {
-                                Icon(
-                                        Icons.Rounded.AudioFile,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("导入本地音频")
-                        }
-                        OutlinedButton(
-                                onClick = onClearTempCache,
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, pal.outlineVariant),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                        contentColor = pal.onSurface,
-                                ),
-                        ) {
-                                Icon(
-                                        Icons.Rounded.CleaningServices,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(17.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("清缓存")
-                        }
+                if (audioDirPath.isNotEmpty()) {
+                        Text(
+                                text = audioDirPath,
+                                fontSize = 11.sp,
+                                color = pal.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                        )
                 }
         }
+}
+
+@Composable
+private fun OptimizationProgressBlock(
+        optState: OptimizationUiState,
+        pal: MonetPalette,
+) {
+        val overall = ((optState.doneCount + optState.currentFraction) /
+                optState.totalCount.toFloat()).coerceIn(0f, 1f)
+        val savedMb = "%.1f".format(optState.bytesSaved / (1024.0 * 1024.0))
+        val curIdx = (optState.doneCount + 1).coerceAtMost(optState.totalCount)
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                        Text(
+                                text = "正在优化体积 ($curIdx/${optState.totalCount}): ${optState.currentTitle}",
+                                fontSize = 12.sp,
+                                color = pal.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                        )
+                        Text(
+                                text = "已省 $savedMb MB",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = pal.primary,
+                        )
+                }
+                LinearProgressIndicator(
+                        progress = { overall },
+                        color = pal.primary,
+                        trackColor = pal.surfaceHighest,
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                )
+        }
+}
+
+@Composable
+private fun StorageActionButtons(
+        pal: MonetPalette,
+        tempCacheBytes: Long,
+        onImportLocalAudio: () -> Unit,
+        onOpenAudioDir: () -> Unit,
+        onClearTempCache: () -> Unit,
+) {
+        val tonalColors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = pal.secondaryContainer,
+                contentColor = pal.onSecondaryContainer,
+        )
+        val outlinedColors = ButtonDefaults.outlinedButtonColors(
+                contentColor = pal.onSurface,
+        )
+        val border = BorderStroke(1.dp, pal.outlineVariant)
+        val cacheSizeText = formatCacheSize(tempCacheBytes)
+
+        FilledTonalButton(
+                onClick = onImportLocalAudio,
+                shape = CircleShape,
+                colors = tonalColors,
+                modifier = Modifier.fillMaxWidth(),
+        ) {
+                Icon(
+                        Icons.Rounded.AudioFile,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("导入本地音频")
+        }
+        Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+                OutlinedButton(
+                        onClick = onOpenAudioDir,
+                        shape = CircleShape,
+                        border = border,
+                        colors = outlinedColors,
+                        modifier = Modifier.weight(0.85f),
+                ) {
+                        Icon(
+                                Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                                text = "打开目录",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                        )
+                }
+                OutlinedButton(
+                        onClick = onClearTempCache,
+                        shape = CircleShape,
+                        border = border,
+                        colors = outlinedColors,
+                        modifier = Modifier.weight(1.15f),
+                ) {
+                        Icon(
+                                Icons.Rounded.CleaningServices,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                                text = "清缓存 ($cacheSizeText)",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                        )
+                }
+        }
+}
+
+internal fun formatCacheSize(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        if (safe == 0L) {
+                return "0 B"
+        }
+        if (safe < 1024L) {
+                return "$safe B"
+        }
+        if (safe < 1024L * 1024L) {
+                return "%.1f KB".format(safe / 1024.0)
+        }
+        if (safe < 1024L * 1024L * 1024L) {
+                return "%.1f MB".format(safe / (1024.0 * 1024.0))
+        }
+        return "%.2f GB".format(safe / (1024.0 * 1024.0 * 1024.0))
 }
 
 @Composable
@@ -1049,75 +1289,100 @@ private fun EngineCookiesCard(
         onUpdateYtdl: () -> Unit,
 ) {
         SettingsCard(title = "解析组件与 Cookies", pal = pal) {
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                        FilledTonalButton(
-                                onClick = onImportCookies,
-                                shape = CircleShape,
-                                colors = ButtonDefaults.filledTonalButtonColors(
-                                        containerColor = pal.secondaryContainer,
-                                        contentColor = pal.onSecondaryContainer,
-                                ),
-                                modifier = Modifier.weight(1f),
-                        ) {
-                                Icon(
-                                        Icons.Rounded.Cookie,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                        if (hasCookies) "更换 cookies.txt"
-                                        else "导入 cookies.txt",
-                                )
-                        }
-                        if (hasCookies) {
-                                OutlinedButton(
-                                        onClick = onClearCookies,
-                                        shape = CircleShape,
-                                        border = BorderStroke(
-                                                1.dp,
-                                                pal.outlineVariant,
-                                        ),
-                                        colors = ButtonDefaults
-                                                .outlinedButtonColors(
-                                                        contentColor = pal.onSurface,
-                                                ),
-                                ) {
-                                        Text("清除")
-                                }
-                        }
-                }
-                OutlinedButton(
-                        onClick = onUpdateYtdl,
-                        enabled = !updatingYtdl,
+                CookiesActionRow(
+                        pal = pal,
+                        hasCookies = hasCookies,
+                        onImportCookies = onImportCookies,
+                        onClearCookies = onClearCookies,
+                )
+                UpdateYtdlButton(
+                        pal = pal,
+                        updatingYtdl = updatingYtdl,
+                        onUpdateYtdl = onUpdateYtdl,
+                )
+        }
+}
+
+@Composable
+private fun CookiesActionRow(
+        pal: MonetPalette,
+        hasCookies: Boolean,
+        onImportCookies: () -> Unit,
+        onClearCookies: () -> Unit,
+) {
+        val tonalColors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = pal.secondaryContainer,
+                contentColor = pal.onSecondaryContainer,
+        )
+        val outlinedColors = ButtonDefaults.outlinedButtonColors(
+                contentColor = pal.onSurface,
+        )
+        val label = if (hasCookies) "更换 cookies.txt" else "导入 cookies.txt"
+
+        Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+                FilledTonalButton(
+                        onClick = onImportCookies,
                         shape = CircleShape,
-                        border = BorderStroke(1.dp, pal.outlineVariant),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = pal.onSurface,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
+                        colors = tonalColors,
+                        modifier = Modifier.weight(1f),
                 ) {
-                        if (updatingYtdl) {
-                                CircularProgressIndicator(
-                                        strokeWidth = 2.dp,
-                                        color = pal.primary,
-                                        modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("正在更新 yt-dlp 组件…")
-                        } else {
-                                Icon(
-                                        Icons.Rounded.SystemUpdate,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("在线更新 yt-dlp 解析组件")
+                        Icon(
+                                Icons.Rounded.Cookie,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(label)
+                }
+                if (hasCookies) {
+                        OutlinedButton(
+                                onClick = onClearCookies,
+                                shape = CircleShape,
+                                border = BorderStroke(1.dp, pal.outlineVariant),
+                                colors = outlinedColors,
+                        ) {
+                                Text("清除")
                         }
                 }
+        }
+}
+
+@Composable
+private fun UpdateYtdlButton(
+        pal: MonetPalette,
+        updatingYtdl: Boolean,
+        onUpdateYtdl: () -> Unit,
+) {
+        OutlinedButton(
+                onClick = onUpdateYtdl,
+                enabled = !updatingYtdl,
+                shape = CircleShape,
+                border = BorderStroke(1.dp, pal.outlineVariant),
+                colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = pal.onSurface,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+        ) {
+                if (updatingYtdl) {
+                        CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = pal.primary,
+                                modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("正在更新 yt-dlp 组件…")
+                        return@OutlinedButton
+                }
+                Icon(
+                        Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("在线更新 yt-dlp 解析组件")
         }
 }
 

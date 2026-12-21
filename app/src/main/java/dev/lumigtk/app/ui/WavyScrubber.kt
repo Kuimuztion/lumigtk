@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
@@ -63,145 +64,184 @@ fun WavyScrubber(
                 animationSpec = tween(durationMillis = 260),
                 label = "waveAmp",
         )
-        val phase = if (isPlaying || waveAmp > 0.05f) {
-                val inf = rememberInfiniteTransition(label = "wavePhase")
-                val v by inf.animateFloat(
-                        initialValue = 0f,
-                        targetValue = (2.0 * PI).toFloat(),
-                        animationSpec = infiniteRepeatable(
-                                animation = tween(
-                                        durationMillis = 1500,
-                                        easing = LinearEasing,
-                                ),
-                                repeatMode = RepeatMode.Restart,
-                        ),
-                        label = "phase",
-                )
-                v
-        } else {
-                0f
-        }
+        val phase = rememberWavePhase(isPlaying || waveAmp > 0.05f)
 
         Canvas(
                 modifier = modifier
                         .fillMaxWidth()
                         .height(34.dp)
-                        .pointerInput(enabled) {
-                                if (!enabled) {
-                                        return@pointerInput
-                                }
-                                detectTapGestures { offset ->
-                                        val pad = 8.dp.toPx()
-                                        val span = (size.width - pad * 2f)
-                                                .coerceAtLeast(1f)
-                                        val f = ((offset.x - pad) / span)
-                                                .coerceIn(0f, 1f)
-                                        latestCommit(f)
-                                }
-                        }
-                        .pointerInput(enabled) {
-                                if (!enabled) {
-                                        return@pointerInput
-                                }
-                                detectHorizontalDragGestures(
-                                        onDragStart = { offset ->
-                                                val pad = 8.dp.toPx()
-                                                val span = (size.width - pad * 2f)
-                                                        .coerceAtLeast(1f)
-                                                dragging = true
-                                                dragFrac = ((offset.x - pad) / span)
-                                                        .coerceIn(0f, 1f)
-                                                latestDragStart()
-                                                latestDragFrac(dragFrac)
-                                        },
-                                        onHorizontalDrag = { change, _ ->
-                                                change.consume()
-                                                val pad = 8.dp.toPx()
-                                                val span = (size.width - pad * 2f)
-                                                        .coerceAtLeast(1f)
-                                                dragFrac = ((change.position.x -
-                                                        pad) / span)
-                                                        .coerceIn(0f, 1f)
-                                                latestDragFrac(dragFrac)
-                                        },
-                                        onDragEnd = {
-                                                val target = dragFrac
-                                                dragging = false
-                                                latestCommit(target)
-                                        },
-                                        onDragCancel = {
-                                                val target = dragFrac
-                                                dragging = false
-                                                latestCommit(target)
-                                        },
-                                )
-                        },
+                        .scrubberPointer(
+                                enabled = enabled,
+                                onTap = { latestCommit(it) },
+                                onStart = { f ->
+                                        dragging = true
+                                        dragFrac = f
+                                        latestDragStart()
+                                        latestDragFrac(f)
+                                },
+                                onDrag = { f ->
+                                        dragFrac = f
+                                        latestDragFrac(f)
+                                },
+                                onFinish = {
+                                        val target = dragFrac
+                                        dragging = false
+                                        latestCommit(target)
+                                },
+                        ),
         ) {
-                val pad = 8.dp.toPx()
-                val cy = size.height * 0.5f
-                val x0 = pad
-                val x1 = size.width - pad
-                val span = (x1 - x0).coerceAtLeast(1f)
-                val hx = x0 + span * shownFrac
-                val gap = 7.dp.toPx()
-                val trackW = 4.dp.toPx()
-
-                // 右侧未播直轨道 + 末尾停止圆点
-                if (hx + gap < x1) {
-                        drawLine(
-                                color = inactiveColor,
-                                start = Offset(hx + gap, cy),
-                                end = Offset(x1, cy),
-                                strokeWidth = trackW,
-                                cap = StrokeCap.Round,
-                        )
-                        drawCircle(
-                                color = activeColor,
-                                radius = 2.2.dp.toPx(),
-                                center = Offset(x1, cy),
-                        )
-                }
-
-                // 左侧已播波浪轨道
-                val waveEnd = (hx - gap).coerceAtLeast(x0)
-                if (waveEnd > x0 + 1f) {
-                        val ampPx = waveAmp.dp.toPx()
-                        val freq = (2.0 * PI / 24.dp.toPx()).toFloat()
-                        val path = Path()
-                        val step = 2.dp.toPx()
-                        var x = x0
-                        var first = true
-                        while (x <= waveEnd) {
-                                val dy = ampPx * sin((x - x0) * freq - phase)
-                                if (first) {
-                                        path.moveTo(x, cy + dy)
-                                        first = false
-                                } else {
-                                        path.lineTo(x, cy + dy)
-                                }
-                                x += step
-                        }
-                        val endDy = ampPx * sin((waveEnd - x0) * freq - phase)
-                        path.lineTo(waveEnd, cy + endDy)
-                        drawPath(
-                                path = path,
-                                color = activeColor,
-                                style = Stroke(
-                                        width = trackW,
-                                        cap = StrokeCap.Round,
-                                        join = StrokeJoin.Round,
-                                ),
-                        )
-                }
-
-                // 中间 M3 Expressive 竖向胶囊手柄
-                val hw = 4.dp.toPx()
-                val hh = 22.dp.toPx()
-                drawRoundRect(
-                        color = activeColor,
-                        topLeft = Offset(hx - hw * 0.5f, cy - hh * 0.5f),
-                        size = Size(hw, hh),
-                        cornerRadius = CornerRadius(hw * 0.5f, hw * 0.5f),
+                drawWavyTrack(
+                        shownFrac = shownFrac,
+                        waveAmpDp = waveAmp,
+                        phase = phase,
+                        activeColor = activeColor,
+                        inactiveColor = inactiveColor,
                 )
         }
+}
+
+@Composable
+private fun rememberWavePhase(active: Boolean): Float {
+        if (!active) {
+                return 0f
+        }
+        val inf = rememberInfiniteTransition(label = "wavePhase")
+        val spec = infiniteRepeatable<Float>(
+                animation = tween(durationMillis = 1500, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+        )
+        val v by inf.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * PI).toFloat(),
+                animationSpec = spec,
+                label = "phase",
+        )
+        return v
+}
+
+private fun Modifier.scrubberPointer(
+        enabled: Boolean,
+        onTap: (Float) -> Unit,
+        onStart: (Float) -> Unit,
+        onDrag: (Float) -> Unit,
+        onFinish: () -> Unit,
+): Modifier {
+        return pointerInput(enabled) {
+                if (!enabled) {
+                        return@pointerInput
+                }
+                detectTapGestures { pt ->
+                        onTap(scrubberFrac(pt.x, size.width, 8.dp.toPx()))
+                }
+        }.pointerInput(enabled) {
+                if (!enabled) {
+                        return@pointerInput
+                }
+                detectHorizontalDragGestures(
+                        onDragStart = { pt ->
+                                onStart(scrubberFrac(pt.x, size.width, 8.dp.toPx()))
+                        },
+                        onHorizontalDrag = { ch, _ ->
+                                ch.consume()
+                                onDrag(
+                                        scrubberFrac(
+                                                ch.position.x,
+                                                size.width,
+                                                8.dp.toPx(),
+                                        ),
+                                )
+                        },
+                        onDragEnd = onFinish,
+                        onDragCancel = onFinish,
+                )
+        }
+}
+
+private fun scrubberFrac(x: Float, width: Int, pad: Float): Float {
+        val span = (width - pad * 2f).coerceAtLeast(1f)
+        return ((x - pad) / span).coerceIn(0f, 1f)
+}
+
+private fun DrawScope.drawWavyTrack(
+        shownFrac: Float,
+        waveAmpDp: Float,
+        phase: Float,
+        activeColor: Color,
+        inactiveColor: Color,
+) {
+        val pad = 8.dp.toPx()
+        val cy = size.height * 0.5f
+        val x0 = pad
+        val x1 = size.width - pad
+        val span = (x1 - x0).coerceAtLeast(1f)
+        val hx = x0 + span * shownFrac
+        val gap = 7.dp.toPx()
+        val trackW = 4.dp.toPx()
+
+        // 右侧未播直轨道 + 末尾停止圆点
+        if (hx + gap < x1) {
+                drawLine(
+                        color = inactiveColor,
+                        start = Offset(hx + gap, cy),
+                        end = Offset(x1, cy),
+                        strokeWidth = trackW,
+                        cap = StrokeCap.Round,
+                )
+                drawCircle(
+                        color = activeColor,
+                        radius = 2.2.dp.toPx(),
+                        center = Offset(x1, cy),
+                )
+        }
+
+        // 左侧已播波浪轨道
+        val waveEnd = (hx - gap).coerceAtLeast(x0)
+        if (waveEnd > x0 + 1f) {
+                drawSineSegment(x0, waveEnd, cy, waveAmpDp, phase, trackW, activeColor)
+        }
+
+        // 中间 M3 Expressive 竖向胶囊手柄
+        val hw = 4.dp.toPx()
+        val hh = 22.dp.toPx()
+        drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(hx - hw * 0.5f, cy - hh * 0.5f),
+                size = Size(hw, hh),
+                cornerRadius = CornerRadius(hw * 0.5f, hw * 0.5f),
+        )
+}
+
+private fun DrawScope.drawSineSegment(
+        x0: Float,
+        xEnd: Float,
+        cy: Float,
+        waveAmpDp: Float,
+        phase: Float,
+        trackW: Float,
+        color: Color,
+) {
+        val ampPx = waveAmpDp.dp.toPx()
+        val freq = (2.0 * PI / 24.dp.toPx()).toFloat()
+        val step = 2.dp.toPx()
+        val path = Path()
+        var x = x0
+        var first = true
+        while (x <= xEnd) {
+                val dy = ampPx * sin((x - x0) * freq - phase)
+                if (first) {
+                        path.moveTo(x, cy + dy)
+                        first = false
+                } else {
+                        path.lineTo(x, cy + dy)
+                }
+                x += step
+        }
+        val endDy = ampPx * sin((xEnd - x0) * freq - phase)
+        path.lineTo(xEnd, cy + endDy)
+        val stroke = Stroke(
+                width = trackW,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+        )
+        drawPath(path = path, color = color, style = stroke)
 }

@@ -58,3 +58,16 @@ data class ImportUiState(
         val fraction: Float = 0f,
         val text: String = "",
 )
+
+/**
+ * 后台曲库体积优化的实时进度状态。
+ */
+data class OptimizationUiState(
+        val running: Boolean = false,
+        val doneCount: Int = 0,
+        val totalCount: Int = 0,
+        val currentTitle: String = "",
+        val currentFraction: Float = 0f,
+        val bytesSaved: Long = 0L,
+        val inFlightSavedBytes: Long = 0L,
+)

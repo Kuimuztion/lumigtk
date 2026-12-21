@@ -206,16 +206,28 @@ class SettingsStore(private val context: Context) {
         }
 
         /**
+         * 实时统计当前可清理临时缓存目录总字节数（与 clearTempCache 范围完全一致）。
+         */
+        fun getTempCacheBytes(): Long {
+                val cache = context.cacheDir ?: return 0L
+                var total = 0L
+                cache.listFiles()?.forEach { child ->
+                        total += folderSize(child)
+                }
+                return total
+        }
+
+        /**
          * 清理导入临时目录与图片解码缓存（绝不触碰曲库、壁纸与用户设置）。
          */
         fun clearTempCache(): Long {
                 val cache = context.cacheDir ?: return 0L
-                var freed = 0L
+                val before = getTempCacheBytes()
                 cache.listFiles()?.forEach { child ->
-                        freed += folderSize(child)
                         child.deleteRecursively()
                 }
-                return freed
+                val after = getTempCacheBytes()
+                return (before - after).coerceAtLeast(0L)
         }
 
         private fun folderSize(file: File): Long {

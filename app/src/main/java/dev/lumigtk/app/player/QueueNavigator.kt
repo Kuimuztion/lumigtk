@@ -34,11 +34,12 @@ class QueueNavigator(private val random: Random = Random.Default) {
 
         fun setPlayMode(newMode: PlayMode) {
                 synchronized(lock) {
-                        if (mode != newMode) {
-                                mode = newMode
-                                if (newMode == PlayMode.SHUFFLE) {
-                                        resetShuffleBagLocked(exclude = currentPath)
-                                }
+                        if (mode == newMode) {
+                                return
+                        }
+                        mode = newMode
+                        if (newMode == PlayMode.SHUFFLE) {
+                                resetShuffleBagLocked(exclude = currentPath)
                         }
                 }
         }
@@ -69,44 +70,7 @@ class QueueNavigator(private val random: Random = Random.Default) {
          */
         fun nextTrack(naturalEnd: Boolean): TrackItem? {
                 synchronized(lock) {
-                        val list = tracks
-                        if (list.isEmpty()) {
-                                return null
-                        }
-                        // 单曲曲库：任意模式下自然播完或切歌均持续重播
-                        if (list.size == 1) {
-                                currentPath = list[0].path
-                                return list[0]
-                        }
-                        val curIdx = list.indexOfFirst { it.path == currentPath }
-                        return when (mode) {
-                                PlayMode.REPEAT_ONE -> {
-                                        if (naturalEnd && curIdx >= 0) {
-                                                list[curIdx]
-                                        } else {
-                                                val nxt = (curIdx + 1) % list.size
-                                                moveToLocked(list[nxt])
-                                        }
-                                }
-                                PlayMode.SEQUENTIAL -> {
-                                        if (curIdx < 0) {
-                                                moveToLocked(list[0])
-                                        } else if (curIdx + 1 < list.size) {
-                                                moveToLocked(list[curIdx + 1])
-                                        } else {
-                                                null
-                                        }
-                                }
-                                PlayMode.LOOP -> {
-                                        val nxt = if (curIdx < 0) {
-                                                0
-                                        } else {
-                                                (curIdx + 1) % list.size
-                                        }
-                                        moveToLocked(list[nxt])
-                                }
-                                PlayMode.SHUFFLE -> nextShuffleLocked()
-                        }
+                        return nextTrackLocked(naturalEnd)
                 }
         }
 
@@ -115,41 +79,97 @@ class QueueNavigator(private val random: Random = Random.Default) {
          */
         fun prevTrack(): TrackItem? {
                 synchronized(lock) {
-                        val list = tracks
-                        if (list.isEmpty()) {
-                                return null
-                        }
-                        if (list.size == 1) {
-                                currentPath = list[0].path
-                                return list[0]
-                        }
-                        if (mode == PlayMode.SHUFFLE) {
-                                while (shuffleHistory.isNotEmpty()) {
-                                        val prevPath = shuffleHistory.removeLast()
-                                        val hit = list.firstOrNull {
-                                                it.path == prevPath
-                                        }
-                                        if (hit != null &&
-                                                hit.path != currentPath
-                                        ) {
-                                                currentPath = hit.path
-                                                return hit
-                                        }
-                                }
-                                return nextShuffleLocked()
-                        }
-                        val curIdx = list.indexOfFirst { it.path == currentPath }
-                        val prevIdx = when {
-                                curIdx < 0 -> 0
-                                curIdx > 0 -> curIdx - 1
-                                mode == PlayMode.LOOP ||
-                                        mode == PlayMode.REPEAT_ONE ->
-                                        list.lastIndex
-                                else -> 0
-                        }
-                        currentPath = list[prevIdx].path
-                        return list[prevIdx]
+                        return prevTrackLocked()
                 }
+        }
+
+        private fun nextTrackLocked(naturalEnd: Boolean): TrackItem? {
+                val list = tracks
+                if (list.isEmpty()) {
+                        return null
+                }
+                // 单曲曲库：任意模式下自然播完或切歌均持续重播
+                if (list.size == 1) {
+                        currentPath = list[0].path
+                        return list[0]
+                }
+                val curIdx = list.indexOfFirst { it.path == currentPath }
+                return when (mode) {
+                        PlayMode.REPEAT_ONE ->
+                                nextRepeatOneLocked(list, curIdx, naturalEnd)
+                        PlayMode.SEQUENTIAL -> nextSequentialLocked(list, curIdx)
+                        PlayMode.LOOP -> nextLoopLocked(list, curIdx)
+                        PlayMode.SHUFFLE -> nextShuffleLocked()
+                }
+        }
+
+        private fun nextRepeatOneLocked(
+                list: List<TrackItem>,
+                curIdx: Int,
+                naturalEnd: Boolean,
+        ): TrackItem {
+                if (naturalEnd && curIdx >= 0) {
+                        return list[curIdx]
+                }
+                val nxt = (curIdx + 1) % list.size
+                return moveToLocked(list[nxt])
+        }
+
+        private fun nextSequentialLocked(
+                list: List<TrackItem>,
+                curIdx: Int,
+        ): TrackItem? {
+                if (curIdx < 0) {
+                        return moveToLocked(list[0])
+                }
+                if (curIdx + 1 < list.size) {
+                        return moveToLocked(list[curIdx + 1])
+                }
+                return null
+        }
+
+        private fun nextLoopLocked(
+                list: List<TrackItem>,
+                curIdx: Int,
+        ): TrackItem {
+                val nxt = if (curIdx < 0) 0 else (curIdx + 1) % list.size
+                return moveToLocked(list[nxt])
+        }
+
+        private fun prevTrackLocked(): TrackItem? {
+                val list = tracks
+                if (list.isEmpty()) {
+                        return null
+                }
+                if (list.size == 1) {
+                        currentPath = list[0].path
+                        return list[0]
+                }
+                if (mode == PlayMode.SHUFFLE) {
+                        return prevShuffleLocked(list)
+                }
+                val curIdx = list.indexOfFirst { it.path == currentPath }
+                val wrap = mode == PlayMode.LOOP || mode == PlayMode.REPEAT_ONE
+                val prevIdx = when {
+                        curIdx < 0 -> 0
+                        curIdx > 0 -> curIdx - 1
+                        wrap -> list.lastIndex
+                        else -> 0
+                }
+                currentPath = list[prevIdx].path
+                return list[prevIdx]
+        }
+
+        private fun prevShuffleLocked(list: List<TrackItem>): TrackItem? {
+                while (shuffleHistory.isNotEmpty()) {
+                        val prevPath = shuffleHistory.removeLast()
+                        val hit = list.firstOrNull { it.path == prevPath }
+                        if (hit != null && hit.path != currentPath) {
+                                currentPath = hit.path
+                                return hit
+                        }
+                }
+                return nextShuffleLocked()
         }
 
         private fun moveToLocked(target: TrackItem): TrackItem {

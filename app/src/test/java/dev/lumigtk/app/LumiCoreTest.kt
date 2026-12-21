@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app
 
+import dev.lumigtk.app.data.AudioOptimizer
 import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.LumiSettings
@@ -9,6 +10,7 @@ import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.QueueNavigator
 import dev.lumigtk.app.theme.MonetEngine
+import dev.lumigtk.app.ui.formatCacheSize
 import dev.lumigtk.app.ui.hsvToRgb
 import dev.lumigtk.app.ui.parseHexColor
 import dev.lumigtk.app.ui.rgbToHex
@@ -205,5 +207,66 @@ class LumiCoreTest {
                 } finally {
                         tmp.deleteRecursively()
                 }
+        }
+
+        @Test
+        fun downloadRequestPlacesEndOfOptionsAfterInjectedFlags() {
+                val url = "https://www.bilibili.com/video/BV1ND6jBREV9"
+                val req = VideoImporter.buildDownloadRequest(
+                        url = url,
+                        outputTemplate = "/tmp/%(title)s.%(ext)s",
+                        cookiesFile = null,
+                )
+                // 模拟 YoutubeDL.executeImpl() 在执行前自动追加的内部参数
+                req.addOption("--no-cache-dir")
+                req.addOption("--js-runtimes", "quickjs:/data/app/libqjs.so")
+                req.addOption("--ffmpeg-location", "/data/app/libffmpeg.so")
+
+                val cmd = req.buildCommand()
+                val dashIdx = cmd.indexOf("--")
+                val ffIdx = cmd.indexOf("--ffmpeg-location")
+                val urlIdx = cmd.indexOf(url)
+
+                assertTrue(ffIdx >= 0)
+                assertTrue(dashIdx > ffIdx + 1)
+                assertEquals(cmd.size - 2, dashIdx)
+                assertEquals(cmd.size - 1, urlIdx)
+        }
+
+        @Test
+        fun estimateInFlightSavedBytesTracksLiveCompressionProgress() {
+                val orig = 50L * 1024L * 1024L
+                assertEquals(
+                        0L,
+                        AudioOptimizer.estimateInFlightSavedBytes(
+                                oldSizeBytes = orig,
+                                fraction = 0f,
+                                writtenBytes = 0L,
+                        ),
+                )
+                val midSaved = AudioOptimizer.estimateInFlightSavedBytes(
+                        oldSizeBytes = orig,
+                        fraction = 0.5f,
+                        writtenBytes = 2L * 1024L * 1024L,
+                )
+                assertEquals(23L * 1024L * 1024L, midSaved)
+                // 低码率文件写出大于等于已处理源字节时钳制为 0，不出现负数
+                assertEquals(
+                        0L,
+                        AudioOptimizer.estimateInFlightSavedBytes(
+                                oldSizeBytes = 4L * 1024L * 1024L,
+                                fraction = 0.5f,
+                                writtenBytes = 3L * 1024L * 1024L,
+                        ),
+                )
+        }
+
+        @Test
+        fun formatCacheSizeDisplaysHumanReadableUnits() {
+                assertEquals("0 B", formatCacheSize(0L))
+                assertEquals("0 B", formatCacheSize(-12L))
+                assertEquals("512 B", formatCacheSize(512L))
+                assertEquals("2.5 KB", formatCacheSize(2560L))
+                assertEquals("12.5 MB", formatCacheSize(13_107_200L))
         }
 }
