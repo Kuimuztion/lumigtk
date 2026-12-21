@@ -215,6 +215,8 @@ fun LumiAppScreen(
                                 trackCount = state.tracks.size,
                                 totalLibraryBytes = totalBytes,
                                 sleepRemainingSec = state.sleepRemainingSec,
+                                sleepSelectedMinutes =
+                                        state.sleepSelectedMinutes,
                                 hasCookies = state.hasCookies,
                                 updatingYtdl = state.updatingYtdl,
                                 onDismiss = { showSettings = false },

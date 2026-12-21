@@ -2,12 +2,15 @@
 package dev.lumigtk.app.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,7 +84,7 @@ fun ImportLinkDialog(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                                 Text(
-                                        text = "支持 B 站、抖音、快手视频链接（含分享口令），自动提取无损 FLAC。",
+                                        text = "支持 B 站、抖音、快手视频链接（含分享口令），自动优化音频体积。",
                                         fontSize = 13.sp,
                                 )
                                 OutlinedTextField(
@@ -304,6 +308,28 @@ fun TrackActionSheet(
 ) {
         ModalBottomSheet(
                 onDismissRequest = onDismiss,
+                dragHandle = {
+                        Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(28.dp)
+                                        .clearAndSetSemantics { },
+                        ) {
+                                Box(
+                                        modifier = Modifier
+                                                .width(36.dp)
+                                                .height(4.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                        pal.onSurfaceVariant
+                                                                .copy(
+                                                                        alpha = 0.42f,
+                                                                ),
+                                                ),
+                                )
+                        }
+                },
                 containerColor = pal.surfaceHigh,
                 contentColor = pal.onSurface,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),

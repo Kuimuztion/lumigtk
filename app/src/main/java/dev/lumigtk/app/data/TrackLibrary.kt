@@ -226,7 +226,7 @@ class TrackLibrary(private val context: Context) {
                 ): File {
                         var candidate = File(dir, "$baseName.$ext")
                         var idx = 2
-                        while (candidate.exists()) {
+                        while (candidate.exists() && idx < 10_000) {
                                 candidate = File(dir, "$baseName ($idx).$ext")
                                 idx++
                         }

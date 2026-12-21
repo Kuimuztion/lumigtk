@@ -15,9 +15,10 @@ android {
     applicationId = "dev.lumigtk.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.1.0"
+    versionCode = 3
+    versionName = "1.2.0"
 
+    resourceConfigurations += listOf("zh", "en")
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
@@ -26,13 +27,14 @@ android {
       isEnable = true
       reset()
       include("arm64-v8a", "armeabi-v7a", "x86_64")
-      isUniversalApk = true
+      isUniversalApk = false
     }
   }
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
       signingConfig = signingConfigs.getByName("debug")
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -86,10 +88,9 @@ dependencies {
   implementation("androidx.media3:media3-session:$media3Version")
   implementation("androidx.media3:media3-common:$media3Version")
 
-  // 端侧 yt-dlp 与 FFmpeg（支持 B 站 / 抖音 / 快手下载并转码为无损 FLAC）
+  // 端侧 yt-dlp（使用 Android 原生 MediaCodec/MediaMuxer 优化音频，零 FFmpeg 依赖以大幅瘦身 APK）
   val ytdlVersion = "0.18.1"
   implementation("io.github.junkfood02.youtubedl-android:library:$ytdlVersion")
-  implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$ytdlVersion")
 
   // 异步壁纸解码与缓存
   implementation("io.coil-kt:coil-compose:2.7.0")

@@ -2,9 +2,9 @@
 package dev.lumigtk.app.importer
 
 import android.content.Context
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import dev.lumigtk.app.data.AudioOptimizer
 import dev.lumigtk.app.data.TrackLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,9 +15,13 @@ import java.util.UUID
 
 /**
  * 端侧视频链接导入引擎：支持 B 站、抖音、快手及其短链，
- * 借助内置 yt-dlp + FFmpeg 提取无损 FLAC 音频并写入曲库目录。
+ * 借助内置 yt-dlp 下载最佳音轨，并通过 Android 原生 MediaCodec/MediaMuxer
+ * 零 FFmpeg 依赖输出高压缩比 M4A (AAC-LC 128 kbps) 音频写入曲库目录。
  */
-class VideoImporter(private val context: Context) {
+class VideoImporter(
+        private val context: Context,
+        private val optimizer: AudioOptimizer = AudioOptimizer(context),
+) {
         @Volatile
         private var engineReady = false
 
@@ -33,7 +37,7 @@ class VideoImporter(private val context: Context) {
         )
 
         /**
-         * 懒加载初始化内置 Python / yt-dlp 与 FFmpeg 运行时。
+         * 懒加载初始化内置 Python / yt-dlp 运行时（无需 FFmpeg，大幅减小 APK 体积）。
          */
         private fun ensureEngineInit() {
                 if (engineReady) {
@@ -44,7 +48,6 @@ class VideoImporter(private val context: Context) {
                                 return
                         }
                         YoutubeDL.getInstance().init(context)
-                        FFmpeg.getInstance().init(context)
                         engineReady = true
                 }
         }
@@ -107,32 +110,57 @@ class VideoImporter(private val context: Context) {
                                 reportDownloadProgress(pct, line, onProgress)
                         }
 
-                        onProgress(0.92f, "整理无损音频")
-                        val produced = findProducedAudio(workDir)
+                        onProgress(0.88f, "优化音频体积")
+                        val produced = findProducedMedia(workDir)
                                 ?: return@withContext ImportResult(
                                         ok = false,
-                                        message = "下载完成，但未找到生成的音频文件",
+                                        message = "下载完成，但未找到生成的媒体文件",
                                 )
                         val title = extractTrackTitle(produced.name)
-                        val ext = produced.extension.lowercase()
-                                .ifEmpty { "flac" }
                         audioDir.mkdirs()
-                        val dst = TrackLibrary.uniqueAudioFile(
+                        val dstM4a = TrackLibrary.uniqueAudioFile(
                                 audioDir,
                                 title,
-                                ext,
+                                "m4a",
                         )
-                        if (!moveFile(produced, dst)) {
+                        val optOk = optimizer.optimizeSourceToM4a(
+                                produced,
+                                dstM4a,
+                        )
+                        val finalFile = if (optOk) {
+                                optimizer.markOptimized(dstM4a)
+                                dstM4a
+                        } else if (TrackLibrary.isSupportedAudio(
+                                        produced.name,
+                                )
+                        ) {
+                                dstM4a.delete()
+                                val ext = produced.extension.lowercase()
+                                        .ifEmpty { "m4a" }
+                                val fallback = TrackLibrary.uniqueAudioFile(
+                                        audioDir,
+                                        title,
+                                        ext,
+                                )
+                                if (!moveFile(produced, fallback)) {
+                                        return@withContext ImportResult(
+                                                ok = false,
+                                                message = "写入曲库目录失败",
+                                        )
+                                }
+                                fallback
+                        } else {
+                                dstM4a.delete()
                                 return@withContext ImportResult(
                                         ok = false,
-                                        message = "写入曲库目录失败",
+                                        message = "音频封装或转码失败",
                                 )
                         }
                         onProgress(1.0f, "导入完成")
                         ImportResult(
                                 ok = true,
                                 message = "已导入: $title",
-                                audioPath = dst.absolutePath,
+                                audioPath = finalFile.absolutePath,
                         )
                 } catch (e: Exception) {
                         val detail = e.message?.lineSequence()
@@ -157,16 +185,15 @@ class VideoImporter(private val context: Context) {
                 req.addOption("--no-playlist")
                 req.addOption("--newline")
                 req.addOption("--no-colors")
-                req.addOption("-f", "ba/bv*+ba/b")
-                req.addOption("-x")
-                req.addOption("--audio-format", "flac")
-                req.addOption("--audio-quality", "0")
+                // 优先直接下载纯音频流（M4A/AAC），无需 FFmpeg 合并视频流
+                req.addOption("-f", "ba[ext=m4a]/ba[acodec^=mp4a]/ba/b")
                 req.addOption("-o", outputTemplate)
                 if (cookiesFile != null && cookiesFile.isFile &&
                         cookiesFile.length() > 0L
                 ) {
                         req.addOption("--cookies", cookiesFile.absolutePath)
                 }
+                req.addOption("--")
                 return req
         }
 
@@ -176,8 +203,8 @@ class VideoImporter(private val context: Context) {
                 onProgress: (Float, String) -> Unit,
         ) {
                 val raw = line.orEmpty()
-                if (raw.contains("[ExtractAudio]") || raw.contains("ffmpeg")) {
-                        onProgress(0.88f, "转换为无损 FLAC")
+                if (raw.contains("[Fixup")) {
+                        onProgress(0.86f, "校验音频流")
                         return
                 }
                 if (pct >= 0f) {
@@ -188,14 +215,17 @@ class VideoImporter(private val context: Context) {
                 }
         }
 
-        private fun findProducedAudio(workDir: File): File? {
-                val files = workDir.listFiles()?.filter { it.isFile }
-                        ?: return null
+        private fun findProducedMedia(workDir: File): File? {
+                val files = workDir.listFiles()?.filter {
+                        it.isFile && it.length() > 0L &&
+                                !it.name.endsWith(".part") &&
+                                !it.name.endsWith(".ytdl")
+                } ?: return null
                 return files.firstOrNull {
-                        it.extension.equals("flac", ignoreCase = true)
+                        it.extension.equals("m4a", ignoreCase = true)
                 } ?: files.firstOrNull {
                         TrackLibrary.isSupportedAudio(it.name)
-                }
+                } ?: files.maxByOrNull { it.length() }
         }
 
         private fun moveFile(src: File, dst: File): Boolean {
@@ -243,7 +273,11 @@ class VideoImporter(private val context: Context) {
                                 if (proto != "http" && proto != "https") {
                                         return current
                                 }
-                                current = nextUrl.toString()
+                                val nextStr = nextUrl.toString()
+                                if (!isSupportedUrl(nextStr)) {
+                                        return current
+                                }
+                                current = nextStr
                         } catch (_: Exception) {
                                 return current
                         } finally {

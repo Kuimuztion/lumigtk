@@ -12,6 +12,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import dev.lumigtk.app.data.AudioOptimizer
 import dev.lumigtk.app.data.SettingsStore
 import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.importer.VideoImporter
@@ -47,16 +48,18 @@ data class LumiUiState(
         val hasCookies: Boolean = false,
         val updatingYtdl: Boolean = false,
         val sleepRemainingSec: Int = 0,
+        val sleepSelectedMinutes: Int = 0,
 )
 
 /**
  * LumiGTK 主视图模型：统一编排曲库、自定义排序、设置持久化、
- * 睡眠定时、倍速控制、视频导入与 Media3 后台播放控制。
+ * 睡眠定时、倍速控制、视频导入、版本化音频优化与 Media3 后台播放控制。
  */
 class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private val store = SettingsStore(app)
         private val library = TrackLibrary(app)
-        private val importer = VideoImporter(app)
+        private val optimizer = AudioOptimizer(app)
+        private val importer = VideoImporter(app, optimizer)
         private val nav = PlaybackRuntime.navigator
 
         private val _uiState = MutableStateFlow(LumiUiState())
@@ -66,6 +69,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var controller: MediaController? = null
         private var savedVolume = 1.0f
         private var sleepJob: Job? = null
+        private var optJob: Job? = null
+        private var retryOptAfterPlay = false
 
         private val playerListener = object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -136,6 +141,74 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 connectMediaController()
                 startProgressTicker()
+                scheduleLibraryOptimization()
+        }
+
+        private fun scheduleLibraryOptimization() {
+                if (optJob?.isActive == true) {
+                        return
+                }
+                optJob = viewModelScope.launch {
+                        val summary = withContext(Dispatchers.IO) {
+                                optimizer.optimizeLibrary(
+                                        audioDir = library.audioDir(),
+                                        currentPlayingPath = {
+                                                _uiState.value.currentTrackPath
+                                        },
+                                ) { oldName, newName, _, _, status ->
+                                        if (oldName.isNotEmpty() &&
+                                                newName.isNotEmpty() &&
+                                                oldName != newName
+                                        ) {
+                                                val saved = store
+                                                        .loadTrackOrder()
+                                                        .map { n ->
+                                                                if (n == oldName) {
+                                                                        newName
+                                                                } else {
+                                                                        n
+                                                                }
+                                                        }
+                                                if (saved.isNotEmpty()) {
+                                                        store.saveTrackOrder(
+                                                                saved,
+                                                        )
+                                                }
+                                                val refreshed = library
+                                                        .scanTracks(saved)
+                                                nav.updateTracks(refreshed)
+                                                _uiState.update {
+                                                        it.copy(
+                                                                tracks = refreshed,
+                                                        )
+                                                }
+                                        }
+                                        if (status.isNotEmpty()) {
+                                                setStatus(status)
+                                        }
+                                }
+                        }
+                        if (summary.skippedBusyCount > 0) {
+                                retryOptAfterPlay = true
+                        }
+                        if (summary.optimizedCount > 0) {
+                                val refreshed = withContext(Dispatchers.IO) {
+                                        library.scanTracks(
+                                                store.loadTrackOrder(),
+                                        )
+                                }
+                                nav.updateTracks(refreshed)
+                                val mb = "%.1f".format(
+                                        summary.bytesSaved / (1024.0 * 1024.0),
+                                )
+                                _uiState.update {
+                                        it.copy(
+                                                tracks = refreshed,
+                                                statusText = "曲库体积优化完成：优化 ${summary.optimizedCount} 首，释放 $mb MB",
+                                        )
+                                }
+                        }
+                }
         }
 
         private fun connectMediaController() {
@@ -226,6 +299,10 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 positionMs = 0L,
                                 statusText = "正在播放",
                         )
+                }
+                if (retryOptAfterPlay) {
+                        retryOptAfterPlay = false
+                        scheduleLibraryOptimization()
                 }
         }
 
@@ -399,6 +476,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         _uiState.update {
                                 it.copy(
                                         sleepRemainingSec = 0,
+                                        sleepSelectedMinutes = 0,
                                         statusText = "已关闭定时停止",
                                 )
                         }
@@ -408,6 +486,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 _uiState.update {
                         it.copy(
                                 sleepRemainingSec = totalSec,
+                                sleepSelectedMinutes = minutes,
                                 statusText = "已设置 ${minutes} 分钟后自动暂停",
                         )
                 }
@@ -425,6 +504,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 _uiState.update {
                                         it.copy(
                                                 sleepRemainingSec = 0,
+                                                sleepSelectedMinutes = 0,
                                                 statusText = "定时停止已触发，已暂停播放",
                                         )
                                 }
@@ -634,6 +714,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                                 playTrackAt(idx)
                                         }
                                 }
+                                scheduleLibraryOptimization()
                         }.onFailure { err ->
                                 setStatus(err.message ?: "导入本地音频失败")
                         }
@@ -648,51 +729,74 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 if (wasPlaying) {
                         stopPlayback()
                 }
-                val oldName = File(track.path).name
-                val res = library.renameTrack(track, newTitle)
-                res.onSuccess { updated ->
-                        val newName = File(updated.path).name
-                        val saved = store.loadTrackOrder().map { name ->
-                                if (name == oldName) newName else name
+                viewModelScope.launch {
+                        val oldName = File(track.path).name
+                        val res = withContext(Dispatchers.IO) {
+                                library.renameTrack(track, newTitle)
                         }
-                        if (saved.isNotEmpty()) {
-                                store.saveTrackOrder(saved)
+                        res.onSuccess { updated ->
+                                val newName = File(updated.path).name
+                                val refreshed = withContext(Dispatchers.IO) {
+                                        optimizer.renameRecord(oldName, newName)
+                                        val saved = store.loadTrackOrder()
+                                                .map { name ->
+                                                        if (name == oldName) {
+                                                                newName
+                                                        } else {
+                                                                name
+                                                        }
+                                                }
+                                        if (saved.isNotEmpty()) {
+                                                store.saveTrackOrder(saved)
+                                        }
+                                        library.scanTracks(saved)
+                                }
+                                nav.updateTracks(refreshed)
+                                _uiState.update {
+                                        it.copy(
+                                                tracks = refreshed,
+                                                statusText = "已重命名",
+                                        )
+                                }
+                        }.onFailure { err ->
+                                setStatus(err.message ?: "重命名失败")
                         }
-                        val refreshed = library.scanTracks(saved)
-                        nav.updateTracks(refreshed)
-                        _uiState.update {
-                                it.copy(
-                                        tracks = refreshed,
-                                        statusText = "已重命名",
-                                )
-                        }
-                }.onFailure { err ->
-                        setStatus(err.message ?: "重命名失败")
                 }
         }
 
         /**
-         * 删除曲库中的曲目并同步清理排序记录。
+         * 删除曲库中的曲目并同步清理排序记录与音频优化记录。
          */
         fun deleteTrack(track: TrackItem) {
                 if (_uiState.value.currentTrackPath == track.path) {
                         stopPlayback()
                 }
-                val removedName = File(track.path).name
-                val ok = library.deleteTrack(track)
-                val saved = store.loadTrackOrder()
-                        .filterNot { it == removedName }
-                if (saved.isNotEmpty()) {
-                        store.saveTrackOrder(saved)
-                }
-                val refreshed = library.scanTracks(saved)
-                nav.updateTracks(refreshed)
-                _uiState.update {
-                        it.copy(
-                                tracks = refreshed,
-                                statusText = if (ok) "已删除: ${track.title}"
-                                else "删除失败",
-                        )
+                viewModelScope.launch {
+                        val removedName = File(track.path).name
+                        val (ok, refreshed) = withContext(Dispatchers.IO) {
+                                val deleted = library.deleteTrack(track)
+                                if (deleted) {
+                                        optimizer.removeRecord(removedName)
+                                }
+                                val oldSaved = store.loadTrackOrder()
+                                val saved = oldSaved
+                                        .filterNot { it == removedName }
+                                if (oldSaved.isNotEmpty()) {
+                                        store.saveTrackOrder(saved)
+                                }
+                                deleted to library.scanTracks(saved)
+                        }
+                        nav.updateTracks(refreshed)
+                        _uiState.update {
+                                it.copy(
+                                        tracks = refreshed,
+                                        statusText = if (ok) {
+                                                "已删除: ${track.title}"
+                                        } else {
+                                                "删除失败"
+                                        },
+                                )
+                        }
                 }
         }
 
@@ -720,6 +824,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         override fun onCleared() {
+                optJob?.cancel()
                 sleepJob?.cancel()
                 controller?.removeListener(playerListener)
                 controllerFuture?.let { MediaController.releaseFuture(it) }

@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -10,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -67,7 +72,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -77,6 +86,7 @@ import dev.lumigtk.app.model.LumiSettings
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.theme.MonetEngine
 import dev.lumigtk.app.theme.MonetPalette
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -93,6 +103,7 @@ fun SettingsSheet(
         trackCount: Int,
         totalLibraryBytes: Long,
         sleepRemainingSec: Int,
+        sleepSelectedMinutes: Int,
         hasCookies: Boolean,
         updatingYtdl: Boolean,
         onDismiss: () -> Unit,
@@ -115,66 +126,164 @@ fun SettingsSheet(
         val sheetState = rememberModalBottomSheetState(
                 skipPartiallyExpanded = true,
         )
+        val scope = rememberCoroutineScope()
+        val density = LocalDensity.current
+        val dragOffsetY = remember { Animatable(0f) }
+        val dismissDistPx = with(density) { 88.dp.toPx() }
+        val dismissVelPx = with(density) { 900.dp.toPx() }
+        val latestDismiss by rememberUpdatedState(onDismiss)
         var showColorPicker by remember { mutableStateOf(false) }
 
         ModalBottomSheet(
                 onDismissRequest = onDismiss,
                 sheetState = sheetState,
+                // 禁掉内容区手势关闭，仅允许按住顶部横条往下拖关闭，彻底杜绝上下滑动误触
+                sheetGesturesEnabled = false,
+                dragHandle = null,
                 containerColor = pal.surfaceContainer,
                 contentColor = pal.onSurface,
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                modifier = Modifier.graphicsLayer {
+                        translationY = dragOffsetY.value
+                },
         ) {
-                Column(
-                        modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 20.dp)
-                                .navigationBarsPadding()
-                                .padding(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                        Text(
-                                text = "外观与播放设置",
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = pal.onSurface,
-                        )
-                        AppearanceCard(
-                                settings = settings,
-                                pal = pal,
-                                onDarkModeChange = onDarkModeChange,
-                                onSeedSelect = onSeedSelect,
-                                onOpenColorPicker = { showColorPicker = true },
-                                onPickWallpaper = onPickWallpaper,
-                                onClearWallpaper = onClearWallpaper,
-                                onAlphaPreview = onAlphaPreview,
-                                onAlphaCommit = onAlphaCommit,
-                        )
-                        PlaybackExperienceCard(
-                                settings = settings,
-                                sleepRemainingSec = sleepRemainingSec,
-                                pal = pal,
-                                onAutoplayChange = onAutoplayChange,
-                                onSpeedChange = onSpeedChange,
-                                onKeepScreenOnChange = onKeepScreenOnChange,
-                                onSleepTimerSelect = onSleepTimerSelect,
-                        )
-                        LibraryStorageCard(
-                                trackCount = trackCount,
-                                totalBytes = totalLibraryBytes,
-                                pal = pal,
-                                onImportLocalAudio = onImportLocalAudio,
-                                onClearTempCache = onClearTempCache,
-                        )
-                        EngineCookiesCard(
-                                pal = pal,
-                                hasCookies = hasCookies,
-                                updatingYtdl = updatingYtdl,
-                                onImportCookies = onImportCookies,
-                                onClearCookies = onClearCookies,
-                                onUpdateYtdl = onUpdateYtdl,
-                        )
-                        LicenseFooter(pal = pal)
+                Column(modifier = Modifier.fillMaxWidth()) {
+                        // 纯视觉自定义顶部横条：仅此处响应下拉关闭，且清除语义/长按提示不弹出任何字符
+                        Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(34.dp)
+                                        .clearAndSetSemantics { }
+                                        .pointerInput(Unit) {
+                                                val tracker = VelocityTracker()
+                                                detectVerticalDragGestures(
+                                                        onDragStart = {
+                                                                tracker.resetTracking()
+                                                        },
+                                                        onVerticalDrag = { ch, dy ->
+                                                                ch.consume()
+                                                                tracker.addPosition(
+                                                                        ch.uptimeMillis,
+                                                                        ch.position,
+                                                                )
+                                                                val next =
+                                                                        (dragOffsetY.value + dy)
+                                                                                .coerceAtLeast(
+                                                                                        0f,
+                                                                                )
+                                                                scope.launch {
+                                                                        dragOffsetY.snapTo(
+                                                                                next,
+                                                                        )
+                                                                }
+                                                        },
+                                                        onDragEnd = {
+                                                                val vy = tracker
+                                                                        .calculateVelocity().y
+                                                                if (dragOffsetY.value >=
+                                                                        dismissDistPx ||
+                                                                        vy >= dismissVelPx
+                                                                ) {
+                                                                        scope.launch {
+                                                                                sheetState.hide()
+                                                                                latestDismiss()
+                                                                        }
+                                                                } else {
+                                                                        scope.launch {
+                                                                                dragOffsetY.animateTo(
+                                                                                        0f,
+                                                                                        spring(
+                                                                                                stiffness = Spring.StiffnessMediumLow,
+                                                                                        ),
+                                                                                )
+                                                                        }
+                                                                }
+                                                        },
+                                                        onDragCancel = {
+                                                                scope.launch {
+                                                                        dragOffsetY.animateTo(
+                                                                                0f,
+                                                                                spring(
+                                                                                        stiffness = Spring.StiffnessMediumLow,
+                                                                                ),
+                                                                        )
+                                                                }
+                                                        },
+                                                )
+                                        },
+                        ) {
+                                Box(
+                                        modifier = Modifier
+                                                .width(38.dp)
+                                                .height(4.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                        pal.onSurfaceVariant
+                                                                .copy(
+                                                                        alpha = 0.42f,
+                                                                ),
+                                                ),
+                                )
+                        }
+
+                        Column(
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 20.dp)
+                                        .navigationBarsPadding()
+                                        .padding(bottom = 24.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                                Text(
+                                        text = "外观与播放设置",
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = pal.onSurface,
+                                )
+                                AppearanceCard(
+                                        settings = settings,
+                                        pal = pal,
+                                        onDarkModeChange = onDarkModeChange,
+                                        onSeedSelect = onSeedSelect,
+                                        onOpenColorPicker = {
+                                                showColorPicker = true
+                                        },
+                                        onPickWallpaper = onPickWallpaper,
+                                        onClearWallpaper = onClearWallpaper,
+                                        onAlphaPreview = onAlphaPreview,
+                                        onAlphaCommit = onAlphaCommit,
+                                )
+                                PlaybackExperienceCard(
+                                        settings = settings,
+                                        sleepRemainingSec = sleepRemainingSec,
+                                        sleepSelectedMinutes =
+                                                sleepSelectedMinutes,
+                                        pal = pal,
+                                        onAutoplayChange = onAutoplayChange,
+                                        onSpeedChange = onSpeedChange,
+                                        onKeepScreenOnChange =
+                                                onKeepScreenOnChange,
+                                        onSleepTimerSelect = onSleepTimerSelect,
+                                )
+                                LibraryStorageCard(
+                                        trackCount = trackCount,
+                                        totalBytes = totalLibraryBytes,
+                                        pal = pal,
+                                        onImportLocalAudio = onImportLocalAudio,
+                                        onClearTempCache = onClearTempCache,
+                                )
+                                EngineCookiesCard(
+                                        pal = pal,
+                                        hasCookies = hasCookies,
+                                        updatingYtdl = updatingYtdl,
+                                        onImportCookies = onImportCookies,
+                                        onClearCookies = onClearCookies,
+                                        onUpdateYtdl = onUpdateYtdl,
+                                )
+                                LicenseFooter(pal = pal)
+                        }
                 }
         }
 
@@ -667,6 +776,7 @@ private fun SeedSwatchBall(
 private fun PlaybackExperienceCard(
         settings: LumiSettings,
         sleepRemainingSec: Int,
+        sleepSelectedMinutes: Int,
         pal: MonetPalette,
         onAutoplayChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
@@ -761,8 +871,8 @@ private fun PlaybackExperienceCard(
                                                 sleepRemainingSec == 0
                                         } else {
                                                 sleepRemainingSec > 0 &&
-                                                        (sleepRemainingSec + 59) /
-                                                        60 == mins
+                                                        sleepSelectedMinutes ==
+                                                        mins
                                         }
                                         OptionPillChip(
                                                 label = label,

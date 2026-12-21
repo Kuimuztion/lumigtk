@@ -171,18 +171,30 @@ class SettingsStore(private val context: Context) {
         }
 
         /**
-         * 从外部文件选择器导入 cookies.txt。
+         * 从外部文件选择器安全导入 cookies.txt（先写入临时文件校验非空再替换，
+         * 防止误选空文件破坏原有 Cookies）。
          */
         fun importCookies(uri: Uri): Boolean {
                 val dst = cookiesFile()
+                val tmp = File(context.filesDir, "cookies.txt.tmp")
                 return runCatching {
                         val cr = context.contentResolver
                         cr.openInputStream(uri)?.use { ins ->
-                                dst.outputStream().use { out ->
+                                tmp.outputStream().use { out ->
                                         ins.copyTo(out)
                                 }
                         } ?: return false
+                        if (!tmp.isFile || tmp.length() == 0L) {
+                                tmp.delete()
+                                return false
+                        }
+                        if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                        }
                         dst.isFile && dst.length() > 0L
+                }.onFailure {
+                        tmp.delete()
                 }.getOrDefault(false)
         }
 
