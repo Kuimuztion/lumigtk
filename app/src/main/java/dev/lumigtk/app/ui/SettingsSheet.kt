@@ -131,6 +131,7 @@ fun SettingsSheet(
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
+        onAutoOptimizeChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
@@ -198,6 +199,7 @@ fun SettingsSheet(
                                 onAlphaPreview = onAlphaPreview,
                                 onAlphaCommit = onAlphaCommit,
                                 onAutoplayChange = onAutoplayChange,
+                                onAutoOptimizeChange = onAutoOptimizeChange,
                                 onSpeedChange = onSpeedChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
@@ -325,6 +327,7 @@ private fun SettingsContentColumn(
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
+        onAutoOptimizeChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
@@ -367,6 +370,7 @@ private fun SettingsContentColumn(
                         sleepSelectedMinutes = sleepSelectedMinutes,
                         pal = pal,
                         onAutoplayChange = onAutoplayChange,
+                        onAutoOptimizeChange = onAutoOptimizeChange,
                         onSpeedChange = onSpeedChange,
                         onKeepScreenOnChange = onKeepScreenOnChange,
                         onSleepTimerSelect = onSleepTimerSelect,
@@ -884,6 +888,7 @@ private fun PlaybackExperienceCard(
         sleepSelectedMinutes: Int,
         pal: MonetPalette,
         onAutoplayChange: (Boolean) -> Unit,
+        onAutoOptimizeChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
@@ -902,6 +907,13 @@ private fun PlaybackExperienceCard(
                         checked = settings.keepScreenOn,
                         pal = pal,
                         onCheckedChange = onKeepScreenOnChange,
+                )
+                SwitchRow(
+                        title = "自动压缩曲库音频",
+                        subtitle = "默认关闭；开启后将 FLAC / WAV 等压缩为 128 kbps AAC，仅在更小时替换原文件",
+                        checked = settings.autoOptimize,
+                        pal = pal,
+                        onCheckedChange = onAutoOptimizeChange,
                 )
                 PlaybackSpeedSection(
                         currentSpeed = settings.playbackSpeed,

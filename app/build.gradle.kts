@@ -4,7 +4,24 @@ plugins {
   id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = java.util.Properties().apply {
+  if (keystorePropsFile.exists()) {
+    java.io.FileInputStream(keystorePropsFile).use { load(it) }
+  }
+}
+
 android {
+  signingConfigs {
+    if (keystorePropsFile.exists()) {
+      create("release") {
+        storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+        storePassword = keystoreProps.getProperty("storePassword")
+        keyAlias = keystoreProps.getProperty("keyAlias")
+        keyPassword = keystoreProps.getProperty("keyPassword")
+      }
+    }
+  }
   namespace = "dev.lumigtk.app"
   compileSdk {
     version = release(37)
@@ -38,7 +55,7 @@ android {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfigs.findByName("release")?.let { signingConfig = it }
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro",

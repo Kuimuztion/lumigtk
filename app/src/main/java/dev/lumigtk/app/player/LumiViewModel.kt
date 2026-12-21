@@ -130,6 +130,10 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 durationMs = dur,
                         )
                 }
+                if (retryOptAfterPlay && optJob?.isActive != true) {
+                        retryOptAfterPlay = false
+                        scheduleLibraryOptimization()
+                }
         }
 
         private fun handlePlaybackStateChanged(playbackState: Int) {
@@ -158,6 +162,9 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         private fun scheduleLibraryOptimization() {
+                if (!_uiState.value.settings.autoOptimize) {
+                        return
+                }
                 if (optJob?.isActive == true) {
                         // 优化进行中收到新导入曲目：登记重扫，确保完成后无缝接续处理
                         optRescanRequested = true
@@ -165,11 +172,12 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 optRescanRequested = false
                 optJob = viewModelScope.launch {
-                        runOptimizationLoop()
+                        val self = coroutineContext[Job]
+                        runOptimizationLoop { self?.isActive == true }
                 }
         }
 
-        private suspend fun runOptimizationLoop() {
+        private suspend fun runOptimizationLoop(shouldRun: () -> Boolean) {
                 var totalOpt = 0
                 var totalSkipped = 0
                 var totalFailed = 0
@@ -181,16 +189,23 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 optimizer.optimizeLibrary(
                                         audioDir = library.audioDir(),
                                         currentPlayingPath = {
-                                                _uiState.value.currentTrackPath
+                                                PlaybackRuntime.navigator
+                                                        .getCurrentPath()
                                         },
                                         onProgress = ::handleOptProgress,
+                                        isCancelled = {
+                                                !shouldRun() ||
+                                                        !_uiState.value.settings
+                                                                .autoOptimize
+                                        },
                                 )
                         }
                         totalOpt += part.optimizedCount
                         totalSkipped += part.skippedBusyCount
                         totalFailed += part.failedCount
                         totalSaved += part.bytesSaved
-                } while (optRescanRequested)
+                } while (optRescanRequested && shouldRun() &&
+                        _uiState.value.settings.autoOptimize)
 
                 val summary = AudioOptimizer.OptSummary(
                         optimizedCount = totalOpt,
@@ -199,7 +214,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         bytesSaved = totalSaved,
                 )
                 finishLibraryOptimization(summary)
-                if (optRescanRequested) {
+                optJob = null
+                if (optRescanRequested && shouldRun()) {
                         scheduleLibraryOptimization()
                 }
         }
@@ -531,6 +547,21 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         /**
+         * 设置是否自动压缩曲库音频（默认关闭；关闭后当前任务会在完成当前曲目后停止）。
+         */
+        fun setAutoOptimize(enabled: Boolean) {
+                updateSettings { it.copy(autoOptimize = enabled) }
+                if (enabled) {
+                        if (optJob?.isActive != true) {
+                                scheduleLibraryOptimization()
+                        }
+                } else {
+                        optRescanRequested = false
+                        setStatus("已关闭自动压缩，当前优化会在完成当前曲目后停止")
+                }
+        }
+
+        /**
          * 设置睡眠定时关闭（minutes <= 0 表示取消定时）。
          */
         fun setSleepTimerMinutes(minutes: Int) {
@@ -597,6 +628,12 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
          * 清理临时下载与解码缓存（绝不删除曲库、壁纸与配置），并真实回读剩余大小。
          */
         fun clearTempCache() {
+                if (_uiState.value.importState.importing ||
+                        optJob?.isActive == true
+                ) {
+                        setStatus("导入或优化进行中，请稍后再清理缓存")
+                        return
+                }
                 viewModelScope.launch {
                         val (freed, remain) = withContext(Dispatchers.IO) {
                                 val f = store.clearTempCache()

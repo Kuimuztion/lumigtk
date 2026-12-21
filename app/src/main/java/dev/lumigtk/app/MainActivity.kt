@@ -56,7 +56,9 @@ class MainActivity : ComponentActivity() {
         override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
                 requestNotificationPermIfNeeded()
-                handleShareIntent(intent)
+                if (savedInstanceState == null) {
+                        handleShareIntent(intent)
+                }
 
                 setContent {
                         val state by vm.uiState.collectAsStateWithLifecycle()
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
                                 onSeedSelect = vm::setSeedColor,
                                 onAlphaChange = vm::setPanelAlpha,
                                 onAutoplayChange = vm::setAutoplayImport,
+                                onAutoOptimizeChange = vm::setAutoOptimize,
                                 onSpeedChange = vm::setPlaybackSpeed,
                                 onKeepScreenOnChange = vm::setKeepScreenOn,
                                 onSleepTimerSelect = vm::setSleepTimerMinutes,
@@ -103,6 +106,7 @@ class MainActivity : ComponentActivity() {
 
         override fun onNewIntent(intent: Intent) {
                 super.onNewIntent(intent)
+                setIntent(intent)
                 handleShareIntent(intent)
         }
 
@@ -161,6 +165,8 @@ class MainActivity : ComponentActivity() {
                 val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!shared.isNullOrBlank()) {
                         vm.startImportFromText(shared)
+                        intent.removeExtra(Intent.EXTRA_TEXT)
+                        intent.action = Intent.ACTION_MAIN
                 }
         }
 
