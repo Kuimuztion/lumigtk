@@ -357,10 +357,12 @@ static void play_track(int idx)
 		return;
 	path = g_ptr_array_index(tracks, idx);
 	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+		clear_playing_ui();
 		set_status("文件不存在");
 		return;
 	}
 	if (!player_open(path)) {
+		clear_playing_ui();
 		set_status("无法播放该文件");
 		return;
 	}

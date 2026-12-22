@@ -44,9 +44,14 @@ void run_cancel(void)
 
 static void set_active_proc(GSubprocess *proc)
 {
+	bool cancel;
+
 	g_mutex_lock(&proc_lock);
 	active_proc = proc;
+	cancel = cancel_requested;
 	g_mutex_unlock(&proc_lock);
+	if (cancel)
+		g_subprocess_send_signal(proc, SIGTERM);
 }
 
 static void clear_active_proc(GSubprocess *proc)
