@@ -113,6 +113,7 @@ fun LumiAppScreen(
         onSeedSelect: (RgbColor) -> Unit,
         onAlphaChange: (Float) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
+        onAutoOptimizeChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
@@ -195,6 +196,7 @@ fun LumiAppScreen(
                                         onAlphaChange(v)
                                 },
                                 onAutoplayChange = onAutoplayChange,
+                                onAutoOptimizeChange = onAutoOptimizeChange,
                                 onSpeedChange = onSpeedChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onSleepTimerSelect = onSleepTimerSelect,

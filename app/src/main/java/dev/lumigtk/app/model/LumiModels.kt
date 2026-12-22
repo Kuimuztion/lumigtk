@@ -39,6 +39,7 @@ data class LumiSettings(
         val seedColor: RgbColor = RgbColor(27, 110, 243),
         val playbackSpeed: Float = 1.0f,
         val keepScreenOn: Boolean = false,
+        val autoOptimize: Boolean = true,
 )
 
 /**

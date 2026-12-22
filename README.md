@@ -16,8 +16,8 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 - **轻量体积与零 FFmpeg 原生转码**：
   - 彻底移除笨重的内置 FFmpeg 二进制，改用 Android 8.0+ 系统原生硬件 `MediaExtractor` + `MediaCodec` + `MediaMuxer` 进行音频提取与 128 kbps AAC-LC（`.m4a`）转码，配合 R8 代码与资源裁剪显著减小安装包体积。
-- **版本化音频体积优化引擎**：
-  - 后台自动将曲库中的旧高体积音频（如 `.flac` / `.wav`）增量优化为紧凑 `.m4a`，显著节省手机存储空间，并同步生效于在线链接导入与本地音频导入。
+- **版本化音频体积优化引擎（默认开启）**：
+  - 后台会将曲库中的 `.flac` / `.wav` 增量压缩为 128 kbps AAC-LC（`.m4a`），仅在压缩后确实更小（小于原体积 95%）时才替换原文件，不重编码 `.ogg` / `.opus`；如不希望自动转换，可在设置页“播放体验”中手动关闭“自动压缩曲库音频”。
   - 通过应用私有目录 `audio_opt_state.tsv` 记录每首曲目的优化模块版本与文件状态：普通软件更新不重复处理已优化曲目，仅当音频优化模块版本升级或存在未优化文件时自动触发，且保持用户自定义曲目顺序。
 - **Material Design 3 Expressive 与 OKLCH Monet 取色**：
   - 支持浅色 / 深色主题切换、5 套内置精选主题色与第 6 个自定义 HSV / HEX 取色盘色球。
@@ -56,9 +56,11 @@ sdk.dir=/path/to/Android/Sdk
 # 编译 Debug APK
 ./gradlew assembleDebug
 
-# 编译开启 R8 裁剪、按 ABI 拆分的签名 APK（arm64-v8a / armeabi-v7a / x86_64）
+# 编译开启 R8 裁剪、按 ABI 拆分的 APK（arm64-v8a / armeabi-v7a / x86_64）
 ./gradlew assembleRelease
 ```
+
+在项目根目录放置 `keystore.properties`（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`，已加入 `.gitignore`）时 `assembleRelease` 会优先使用该 release 密钥签名；未提供时回退到 debug 签名，便于本地构建以及兼容旧版本覆盖安装，正式分发建议配置 release 密钥后再签名发布。
 
 Windows PowerShell 下将 `./gradlew` 替换为 `.\gradlew.bat` 即可。
 

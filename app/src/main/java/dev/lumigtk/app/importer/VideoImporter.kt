@@ -214,10 +214,10 @@ class VideoImporter(
         }
 
         private fun resolveShortLink(url: String): String {
-                if (!isShortLink(url)) {
-                        return url
+                var current = upgradeHttpToHttps(url)
+                if (!isShortLink(current)) {
+                        return current
                 }
-                var current = url
                 repeat(5) {
                         val next = resolveSingleHop(current) ?: return current
                         current = next
@@ -226,18 +226,19 @@ class VideoImporter(
         }
 
         private fun resolveSingleHop(current: String): String? {
-                val conn = openNoRedirectConn(current) ?: return null
+                val requestUrl = upgradeHttpToHttps(current)
+                val conn = openNoRedirectConn(requestUrl) ?: return null
                 try {
                         if (conn.responseCode !in 300..399) {
                                 return null
                         }
                         val loc = conn.getHeaderField("Location") ?: return null
-                        val nextUrl = URL(URL(current), loc)
+                        val nextUrl = URL(URL(requestUrl), loc)
                         val proto = nextUrl.protocol.lowercase()
                         if (proto != "http" && proto != "https") {
                                 return null
                         }
-                        val nextStr = nextUrl.toString()
+                        val nextStr = upgradeHttpToHttps(nextUrl.toString())
                         return if (isSupportedUrl(nextStr)) nextStr else null
                 } catch (_: Exception) {
                         return null
@@ -246,9 +247,17 @@ class VideoImporter(
                 }
         }
 
+        private fun upgradeHttpToHttps(url: String): String {
+                return if (url.startsWith("http://", ignoreCase = true)) {
+                        "https://" + url.substring(7)
+                } else {
+                        url
+                }
+        }
+
         private fun openNoRedirectConn(url: String): HttpURLConnection? {
                 return runCatching {
-                        val c = URL(url).openConnection() as HttpURLConnection
+                        val c = URL(upgradeHttpToHttps(url)).openConnection() as HttpURLConnection
                         c.instanceFollowRedirects = false
                         c.connectTimeout = 10_000
                         c.readTimeout = 10_000

@@ -46,6 +46,10 @@ class SettingsStore(private val context: Context) {
                         ),
                         playbackSpeed = speed,
                         keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN, false),
+                        autoOptimize = prefs.getBoolean(
+                                KEY_AUTO_OPTIMIZE,
+                                true,
+                        ),
                 )
         }
 
@@ -70,6 +74,7 @@ class SettingsStore(private val context: Context) {
                                 cfg.playbackSpeed.coerceIn(0.5f, 2.0f),
                         )
                         .putBoolean(KEY_KEEP_SCREEN, cfg.keepScreenOn)
+                        .putBoolean(KEY_AUTO_OPTIMIZE, cfg.autoOptimize)
                         .apply()
         }
 
@@ -251,6 +256,7 @@ class SettingsStore(private val context: Context) {
                 private const val KEY_SEED_B = "seed_b"
                 private const val KEY_SPEED = "playback_speed"
                 private const val KEY_KEEP_SCREEN = "keep_screen_on"
+                private const val KEY_AUTO_OPTIMIZE = "auto_optimize"
                 private const val KEY_TRACK_ORDER = "track_order_json"
         }
 }
