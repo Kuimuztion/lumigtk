@@ -547,7 +547,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         /**
-         * 设置是否自动压缩曲库音频（默认关闭；关闭后当前任务会在完成当前曲目后停止）。
+         * 设置是否自动压缩曲库音频（默认开启；关闭后立即中断当前正在进行的优化）。
          */
         fun setAutoOptimize(enabled: Boolean) {
                 updateSettings { it.copy(autoOptimize = enabled) }
@@ -557,7 +557,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         }
                 } else {
                         optRescanRequested = false
-                        setStatus("已关闭自动压缩，当前优化会在完成当前曲目后停止")
+                        setStatus("已关闭自动压缩，正在停止当前优化")
                 }
         }
 

@@ -48,7 +48,7 @@ class SettingsStore(private val context: Context) {
                         keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN, false),
                         autoOptimize = prefs.getBoolean(
                                 KEY_AUTO_OPTIMIZE,
-                                false,
+                                true,
                         ),
                 )
         }
@@ -229,12 +229,6 @@ class SettingsStore(private val context: Context) {
                 val cache = context.cacheDir ?: return 0L
                 val before = getTempCacheBytes()
                 cache.listFiles()?.forEach { child ->
-                        val name = child.name
-                        if (name.startsWith("lumi_imp_") ||
-                                name.startsWith("lumi_opt_")
-                        ) {
-                                return@forEach
-                        }
                         child.deleteRecursively()
                 }
                 val after = getTempCacheBytes()

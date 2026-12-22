@@ -175,6 +175,11 @@ class LumiCoreTest {
                         "https://v.kuaishou.com/xyz123",
                         VideoImporter.extractSupportedUrl(ks),
                 )
+                val httpBili = "http://www.bilibili.com/video/BV1ssFZzHE45"
+                assertEquals(
+                        httpBili,
+                        VideoImporter.extractSupportedUrl(httpBili),
+                )
                 assertNull(
                         VideoImporter.extractSupportedUrl(
                                 "https://example.com/watch?v=1",

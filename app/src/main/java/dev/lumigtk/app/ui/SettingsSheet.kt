@@ -910,7 +910,7 @@ private fun PlaybackExperienceCard(
                 )
                 SwitchRow(
                         title = "自动压缩曲库音频",
-                        subtitle = "默认关闭；开启后将 FLAC / WAV 等压缩为 128 kbps AAC，仅在更小时替换原文件",
+                        subtitle = "默认开启；将 FLAC / WAV 等压缩为 128 kbps AAC，仅在更小时替换原文件",
                         checked = settings.autoOptimize,
                         pal = pal,
                         onCheckedChange = onAutoOptimizeChange,
