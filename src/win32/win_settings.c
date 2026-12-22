@@ -175,6 +175,7 @@ void win_settings_load(struct win_settings *s)
 	s->play_mode = 0;
 	s->playback_speed = 1.0;
 	s->keep_screen_on = false;
+	s->optimize_audio = true;
 	set_default_colors(s);
 
 	if (!settings_path(path, WIN_PATH_CAP))

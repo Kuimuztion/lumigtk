@@ -145,7 +145,7 @@ static void resolve_short_link(struct import_job *job)
 
 	if (!is_short_link(job->url))
 		return;
-	if (win_run_command(argv, &out) && out && *out) {
+	if (win_run_command_cancelable(argv, &out) && out && *out) {
 		line = win_last_line_utf8(out);
 		wurl = line && *line ? win_utf8_to_wide(line) : NULL;
 		if (wurl &&
@@ -349,10 +349,14 @@ static bool convert_audio(struct import_job *job, const wchar_t *video,
 			  const wchar_t *audio)
 {
 	char *out = NULL;
-	bool ok = win_audio_opt_encode_m4a(video, audio, &out);
+	bool ok = win_audio_opt_encode_m4a_cancelable(video, audio, &out);
 
-	if (!ok)
-		set_job_error(job, L"转换失败", out);
+	if (!ok) {
+		if (win_run_is_cancelled())
+			_snwprintf(job->message, 512, L"已取消导入");
+		else
+			set_job_error(job, L"转换失败", out);
+	}
 	free(out);
 	return ok;
 }

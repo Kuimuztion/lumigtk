@@ -15,8 +15,8 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 ## 功能特性
 
 - **纯原生高性能架构**：直接基于 Windows 系统组件与 Media Foundation 解码播放，原生支持 `.m4a` / `.flac` / `.mp3` / `.ogg` / `.opus` / `.wav` / `.aac`，冷启动迅速。
-- **版本化音频体积优化引擎（默认关闭）**：
-  - 可选功能：在 `%LOCALAPPDATA%\lumigtk\settings.ini` 的 `[player]` 段加入 `optimize_audio=true` 后，启动时会把曲库中的高体积音频优化为高兼容 128 kbps AAC-LC（`.m4a`, `+faststart`），仅在压缩后确实更小（小于原体积 95%）时才替换原文件；默认不自动转码，避免无损原件被不可逆替换。
+- **版本化音频体积优化引擎（默认开启）**：
+  - 启动时会把曲库中的高体积音频优化为高兼容 128 kbps AAC-LC（`.m4a`, `+faststart`），仅在压缩后确实更小（小于原体积 95%）时才替换原文件，不重编码 `.ogg` / `.opus`；如不希望自动转码，可在 `%LOCALAPPDATA%\lumigtk\settings.ini` 的 `[player]` 段写入 `optimize_audio=false` 关闭。
   - 通过 `%LOCALAPPDATA%\lumigtk\audio_opt_state.tsv` 记录已优化曲目的优化模块版本与文件指纹：普通软件更新不重复转码，仅当优化模块版本升级或存在未优化文件时才自动触发；自动避让当前播放曲目并保留自定义曲目顺序。
 - **Material Design 3 Expressive 界面**：自绘无边框窗口、半透明标题栏与面板、动态波浪进度条、自绘播放模式与曲目操作浮层菜单及可滚动 4 卡片设置窗口。
 - **OKLCH Monet 动态取色与自定义 HSV 色盘**：内置浅色 / 深色模式、5 套精选预设色与第 6 颗彩虹自定义 HSV / HEX 取色球，并支持自定义背景壁纸（PNG / JPG / WebP / BMP）自动取色与流畅不透明度调节。

@@ -269,8 +269,8 @@ static bool is_up_to_date(const struct opt_table *t, const wchar_t *fname,
 	       t->items[idx].mtime_ft == mt;
 }
 
-bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
-			      char **err_out)
+static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
+			    char **err_out, bool cancelable)
 {
 	const wchar_t *argv[] = {
 		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error", L"-y",
@@ -285,7 +285,8 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 
 	if (!src_path || !*src_path || !dst_path || !*dst_path)
 		return false;
-	ok = win_run_command(argv, &out);
+	ok = cancelable ? win_run_command_cancelable(argv, &out)
+			: win_run_command(argv, &out);
 	if (!ok || !get_file_stat(dst_path, &out_sz, NULL) ||
 	    out_sz < OPT_MIN_VALID_BYTES) {
 		DeleteFileW(dst_path);
@@ -297,6 +298,19 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 	}
 	free(out);
 	return true;
+}
+
+bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
+			      char **err_out)
+{
+	return encode_m4a_impl(src_path, dst_path, err_out, false);
+}
+
+bool win_audio_opt_encode_m4a_cancelable(const wchar_t *src_path,
+					 const wchar_t *dst_path,
+					 char **err_out)
+{
+	return encode_m4a_impl(src_path, dst_path, err_out, true);
 }
 
 void win_audio_opt_mark_current(const wchar_t *audio_path)
