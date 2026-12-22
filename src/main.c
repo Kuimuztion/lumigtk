@@ -30,6 +30,7 @@ static GtkWidget *play_button;
 static GtkWidget *mode_dropdown;
 static GtkWidget *progress_bar;
 static GtkWidget *status_label;
+static GtkWidget *import_button;
 
 /* 设置窗口控件；窗口销毁时由 on_settings_destroy 清空 */
 static GtkWidget *settings_win;
@@ -51,6 +52,9 @@ static void rebuild_list(void);
 static void play_track(int idx);
 static void on_row_left_click(GtkGesture *g, gint n, gdouble x, gdouble y, gpointer unused);
 static void apply_look(void);
+static void clear_playing_ui(void);
+static bool ui_ready;
+static bool tick_started;
 
 static void set_status(const char *msg)
 {
@@ -183,10 +187,7 @@ static void do_rename(struct rename_ctx *c)
 		}
 		if (playing && strcmp(playing, c->old_path) == 0) {
 			/* 正在播放的文件被改名：停止播放，避免读取失效 */
-			player_stop();
-			g_clear_pointer(&playing, g_free);
-			gtk_label_set_text(GTK_LABEL(title_label), "未播放");
-			update_play_button();
+			clear_playing_ui();
 		}
 		scan_library();
 		rebuild_list();
@@ -355,6 +356,10 @@ static void play_track(int idx)
 	if (idx < 0 || idx >= (int)tracks->len)
 		return;
 	path = g_ptr_array_index(tracks, idx);
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+		set_status("文件不存在");
+		return;
+	}
 	if (!player_open(path)) {
 		set_status("无法播放该文件");
 		return;
@@ -374,12 +379,21 @@ static void on_eos(void *unused)
 	int idx = auto_next_track(find_track(playing));
 
 	if (idx < 0) {
-		player_stop();
-		update_play_button();
+		clear_playing_ui();
 		set_status("播放结束");
 		return;
 	}
 	play_track(idx);
+}
+
+static void on_player_error(const char *msg, void *unused)
+{
+	char buf[512];
+
+	clear_playing_ui();
+	g_snprintf(buf, sizeof(buf), "播放失败: %s",
+		   msg && *msg ? msg : "未知错误");
+	set_status(buf);
 }
 
 static void format_mmss(char *buf, size_t len, int64_t ns)
@@ -399,6 +413,25 @@ static void show_time(int64_t pos, int64_t dur)
 	format_mmss(b, sizeof(b), dur);
 	g_snprintf(buf, sizeof(buf), "%s / %s", a, b);
 	gtk_label_set_text(GTK_LABEL(time_label), buf);
+}
+
+static void clear_playing_ui(void)
+{
+	player_stop();
+	g_clear_pointer(&playing, g_free);
+	if (title_label)
+		gtk_label_set_text(GTK_LABEL(title_label), "未播放");
+	if (play_button)
+		update_play_button();
+	if (track_list)
+		select_row(-1);
+	if (seek_scale) {
+		seek_updating = true;
+		gtk_range_set_value(GTK_RANGE(seek_scale), 0.0);
+		seek_updating = false;
+	}
+	if (time_label)
+		show_time(0, 0);
 }
 
 static gboolean on_tick(gpointer unused)
@@ -435,6 +468,7 @@ static void on_play_clicked(GtkWidget *w, gpointer unused)
 	}
 	player_toggle();
 	update_play_button();
+	set_status(player_is_playing() ? "正在播放" : "已暂停");
 }
 
 static void on_prev_clicked(GtkWidget *w, gpointer unused)
@@ -478,12 +512,22 @@ static gboolean on_seek_event(GtkEventControllerLegacy *c, GdkEvent *ev,
 	GtkWidget *scale = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c));
 	GdkEventType type = gdk_event_get_event_type(ev);
 
-	if (type == GDK_BUTTON_PRESS && !seek_dragging) {
-		seek_dragging = true;
-		player_set_mute(true);
-	} else if (type == GDK_BUTTON_RELEASE && seek_dragging) {
+	if (type == GDK_BUTTON_PRESS) {
+		if (gdk_button_event_get_button(ev) != GDK_BUTTON_PRIMARY)
+			return FALSE;
+		if (!seek_dragging) {
+			seek_dragging = true;
+			player_set_mute(true);
+		}
+	} else if (type == GDK_TOUCH_BEGIN) {
+		if (!seek_dragging) {
+			seek_dragging = true;
+			player_set_mute(true);
+		}
+	} else if ((type == GDK_BUTTON_RELEASE || type == GDK_TOUCH_END ||
+		    type == GDK_TOUCH_CANCEL) && seek_dragging) {
 		seek_dragging = false;
-		if (playing)
+		if (type != GDK_TOUCH_CANCEL && playing)
 			player_seek((int64_t)(gtk_range_get_value(GTK_RANGE(scale)) * 1000000000.0));
 		player_set_mute(false);
 	}
@@ -508,6 +552,35 @@ static void on_seek_changed(GtkRange *range, gpointer unused)
 
 /* ---------- 导入（剪贴板） ---------- */
 
+static void set_importing(bool on)
+{
+	importing = on;
+	if (import_button)
+		gtk_button_set_label(GTK_BUTTON(import_button),
+				     on ? "取消" : "导入");
+}
+
+static void show_error_dialog(const char *heading, const char *detail)
+{
+	GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", heading);
+
+	gtk_alert_dialog_set_detail(dlg, detail);
+	gtk_alert_dialog_show(dlg, GTK_WINDOW(window));
+	g_object_unref(dlg);
+}
+
+static void write_import_log(const char *msg)
+{
+	char *dir = g_build_filename(g_get_user_cache_dir(), APP_NAME, NULL);
+	char *path;
+
+	g_mkdir_with_parents(dir, 0700);
+	path = g_build_filename(dir, "import.log", NULL);
+	g_file_set_contents(path, msg ? msg : "", -1, NULL);
+	g_free(path);
+	g_free(dir);
+}
+
 static void on_import_progress(double fraction, const char *text,
 			       void *unused)
 {
@@ -522,11 +595,16 @@ static void on_import_done(bool ok, const char *message,
 {
 	int idx;
 
-	importing = false;
+	set_importing(false);
 	gtk_widget_set_visible(progress_bar, FALSE);
 	set_status(message);
-	if (!ok)
+	if (!ok) {
+		if (!message || strcmp(message, "已取消导入") == 0)
+			return;
+		write_import_log(message);
+		show_error_dialog("导入失败", message);
 		return;
+	}
 
 	scan_library();
 	rebuild_list();
@@ -545,7 +623,7 @@ static void on_clipboard_read(GObject *src, GAsyncResult *res, gpointer unused)
 	char *url = NULL;
 
 	if (err) {
-		importing = false;
+		set_importing(false);
 		set_status("无法读取剪贴板");
 		g_error_free(err);
 		return;
@@ -553,8 +631,14 @@ static void on_clipboard_read(GObject *src, GAsyncResult *res, gpointer unused)
 	url = text ? importer_extract_url(text) : NULL;
 	g_free(text);
 	if (!url) {
-		importing = false;
+		set_importing(false);
 		set_status("剪贴板中没有受支持的链接（B 站 / 抖音 / 快手）");
+		return;
+	}
+	if (run_is_cancelled()) {
+		g_free(url);
+		set_importing(false);
+		set_status("已取消导入");
 		return;
 	}
 
@@ -569,10 +653,12 @@ static void on_import_clicked(GtkWidget *w, gpointer unused)
 	GdkClipboard *clip;
 
 	if (importing) {
-		set_status("已有导入任务在进行中");
+		importer_cancel();
+		set_status("正在取消导入…");
 		return;
 	}
-	importing = true;
+	run_cancel_reset();
+	set_importing(true);
 	clip = gdk_display_get_clipboard(gtk_widget_get_display(window));
 	set_status("正在读取剪贴板");
 	gdk_clipboard_read_text_async(clip, NULL, on_clipboard_read, NULL);
@@ -822,8 +908,13 @@ static void open_settings(GtkWidget *w, gpointer unused)
 
 static void on_window_destroy(GtkWidget *w, gpointer unused)
 {
-	if (settings_win)
-		gtk_window_destroy(GTK_WINDOW(settings_win));
+	if (window == w) {
+		if (importing)
+			importer_cancel();
+		if (settings_win)
+			gtk_window_destroy(GTK_WINDOW(settings_win));
+		window = NULL;
+	}
 }
 
 static void build_ui(GtkApplication *app)
@@ -832,7 +923,6 @@ static void build_ui(GtkApplication *app)
 		"顺序播放", "列表循环", "单曲循环", "随机播放", NULL,
 	};
 	GtkWidget *header;
-	GtkWidget *import_button;
 	GtkWidget *vbox;
 	GtkWidget *scroller;
 	GtkWidget *bottom;
@@ -963,12 +1053,22 @@ gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), track_list);
 
 static void on_activate(GtkApplication *app, gpointer unused)
 {
-	settings_init_css();
+	if (window) {
+		gtk_window_present(GTK_WINDOW(window));
+		return;
+	}
+	if (!ui_ready) {
+		settings_init_css();
+		ui_ready = true;
+	}
 	build_ui(app);
 	apply_look();
 	scan_library();
 	rebuild_list();
-	g_timeout_add(250, on_tick, NULL);
+	if (!tick_started) {
+		g_timeout_add(250, on_tick, NULL);
+		tick_started = true;
+	}
 	if (tracks->len == 0)
 		set_status("曲库为空：复制视频链接后点击右上角“导入”");
 	else
@@ -982,7 +1082,7 @@ int main(int argc, char **argv)
 
 	gst_init(&argc, &argv);
 	settings_load(&cfg);
-	if (!player_init(on_eos, NULL)) {
+	if (!player_init(on_eos, on_player_error, NULL)) {
 		g_printerr("GStreamer playbin 初始化失败\n");
 		return 1;
 	}

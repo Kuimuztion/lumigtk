@@ -14,8 +14,12 @@ typedef void (*import_done_fn)(bool ok, const char *message,
  * 没有则返回 NULL；返回值需 g_free()。 */
 char *importer_extract_url(const char *text);
 
-/* 在后台线程中下载视频（/tmp）并转换为 flac（~/.config/lumigtk/audio） */
+/* 在后台线程中下载视频（每次导入的私有临时目录，结束自动清理）
+ * 并转换为 flac（~/.config/lumigtk/audio） */
 void importer_start(const char *url, import_progress_fn progress,
 		    import_done_fn done, void *data);
+
+/* 取消当前导入（向正在运行的子进程发送 SIGTERM） */
+void importer_cancel(void);
 
 #endif

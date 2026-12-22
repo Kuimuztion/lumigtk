@@ -5,7 +5,7 @@ PREFIX ?= /usr/local
 CC ?= cc
 SRCS := src/main.c src/common.c src/settings.c src/player.c src/importer.c
 OBJS := $(SRCS:.c=.o)
-PKGS := gtk4 gstreamer-1.0 gdk-pixbuf-2.0
+PKGS := "gtk4 >= 4.12" gstreamer-1.0 gdk-pixbuf-2.0
 
 CFLAGS += -std=gnu17 -O2 -Wall -Wextra -Wno-unused-parameter \
 	$(shell pkg-config --cflags $(PKGS))

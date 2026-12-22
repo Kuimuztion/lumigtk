@@ -6,8 +6,9 @@
 #include <stdint.h>
 
 typedef void (*player_eos_fn)(void *data);
+typedef void (*player_error_fn)(const char *message, void *data);
 
-bool player_init(player_eos_fn on_eos, void *data);
+bool player_init(player_eos_fn on_eos, player_error_fn on_error, void *data);
 void player_shutdown(void);
 bool player_open(const char *path);
 void player_toggle(void);

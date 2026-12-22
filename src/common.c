@@ -1,9 +1,61 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <glib.h>
 #include <gio/gio.h>
+#include <signal.h>
 #include <string.h>
 
 #include "common.h"
+
+static GMutex proc_lock;
+static GSubprocess *active_proc;
+static bool cancel_requested;
+
+void run_cancel_reset(void)
+{
+	g_mutex_lock(&proc_lock);
+	cancel_requested = false;
+	g_mutex_unlock(&proc_lock);
+}
+
+bool run_is_cancelled(void)
+{
+	bool v;
+
+	g_mutex_lock(&proc_lock);
+	v = cancel_requested;
+	g_mutex_unlock(&proc_lock);
+	return v;
+}
+
+void run_cancel(void)
+{
+	GSubprocess *proc = NULL;
+
+	g_mutex_lock(&proc_lock);
+	cancel_requested = true;
+	if (active_proc)
+		proc = g_object_ref(active_proc);
+	g_mutex_unlock(&proc_lock);
+	if (proc) {
+		g_subprocess_send_signal(proc, SIGTERM);
+		g_object_unref(proc);
+	}
+}
+
+static void set_active_proc(GSubprocess *proc)
+{
+	g_mutex_lock(&proc_lock);
+	active_proc = proc;
+	g_mutex_unlock(&proc_lock);
+}
+
+static void clear_active_proc(GSubprocess *proc)
+{
+	g_mutex_lock(&proc_lock);
+	if (active_proc == proc)
+		active_proc = NULL;
+	g_mutex_unlock(&proc_lock);
+}
 
 char *config_dir(void)
 {
@@ -69,7 +121,7 @@ char *tail_text(const char *s, size_t max)
 
 char *error_message(const char *prefix, const char *err)
 {
-	char *tail = tail_text(err ? err : "", 300);
+	char *tail = tail_text(err ? err : "", 1200);
 	char *msg = g_strdup_printf("%s: %s", prefix,
 				    *tail ? tail : "未知错误");
 
@@ -80,21 +132,30 @@ char *error_message(const char *prefix, const char *err)
 bool run_command(const char **argv, char **out, char **err)
 {
 	GError *error = NULL;
-	gint status = 0;
+	GSubprocess *proc;
+	char *stdout_buf = NULL;
+	char *stderr_buf = NULL;
+	bool ok;
 
-	if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH,
-			  NULL, NULL, out, err, &status, &error)) {
+	proc = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+				 G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
+	if (!proc) {
 		*out = g_strdup("");
 		*err = g_strdup(error->message);
 		g_error_free(error);
 		return false;
 	}
-	if (!g_spawn_check_wait_status(status, &error)) {
-		if (error)
-			g_error_free(error);
-		return false;
-	}
-	return true;
+	set_active_proc(proc);
+	g_subprocess_communicate_utf8(proc, NULL, NULL, &stdout_buf,
+				      &stderr_buf, &error);
+	clear_active_proc(proc);
+	*out = stdout_buf ? stdout_buf : g_strdup("");
+	*err = stderr_buf ? stderr_buf : g_strdup("");
+	ok = g_subprocess_get_successful(proc);
+	if (error)
+		g_error_free(error);
+	g_object_unref(proc);
+	return ok;
 }
 
 bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
@@ -114,6 +175,7 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 		g_string_free(all, TRUE);
 		return false;
 	}
+	set_active_proc(proc);
 
 	din = g_data_input_stream_new(g_subprocess_get_stdout_pipe(proc));
 	g_data_input_stream_set_newline_type(din,
@@ -128,7 +190,8 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	}
 
 	ok = g_subprocess_wait_check(proc, NULL, NULL);
-	*tail = tail_text(all->str, 400);
+	clear_active_proc(proc);
+	*tail = tail_text(all->str, 1200);
 
 	g_string_free(all, TRUE);
 	g_object_unref(din);

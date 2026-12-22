@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,25 +66,69 @@ static bool host_supported(const char *url)
 	return false;
 }
 
+static bool url_trailing_punct(unsigned char c)
+{
+	return c == '.' || c == ',' || c == ';' || c == ':' || c == '!' ||
+	       c == '?' || c == '\'' || c == '"' || c == '*';
+}
+
+static const char *next_url_start(const char *p)
+{
+	const char *a = strstr(p, "https://");
+	const char *b = strstr(p, "http://");
+
+	if (!a)
+		return b;
+	if (!b)
+		return a;
+	return a < b ? a : b;
+}
+
 char *importer_extract_url(const char *text)
 {
-	const char *p = strstr(text, "https://");
-	GString *s;
-	char *url;
+	const char *p = text;
 
-	if (!p)
-		p = strstr(text, "http://");
-	if (!p)
+	if (!text)
 		return NULL;
-	s = g_string_new(NULL);
-	while (url_char((unsigned char)*p))
-		g_string_append_c(s, *p++);
-	url = g_string_free(s, FALSE);
-	if (!host_supported(url)) {
+	while ((p = next_url_start(p))) {
+		const char *end = p;
+		GString *s;
+		char *url;
+
+		while (*end && url_char((unsigned char)*end))
+			++end;
+		while (end > p && url_trailing_punct((unsigned char)end[-1]))
+			--end;
+		s = g_string_new_len(p, (gssize)(end - p));
+		url = g_string_free(s, FALSE);
+		if (host_supported(url))
+			return url;
 		g_free(url);
-		return NULL;
+		p = end > p ? end : p + 1;
 	}
-	return url;
+	return NULL;
+}
+
+static void remove_tree(const char *path)
+{
+	GDir *d = g_dir_open(path, 0, NULL);
+	const char *name;
+
+	if (!d) {
+		g_unlink(path);
+		return;
+	}
+	while ((name = g_dir_read_name(d))) {
+		char *child = g_build_filename(path, name, NULL);
+
+		if (g_file_test(child, G_FILE_TEST_IS_DIR))
+			remove_tree(child);
+		else
+			g_unlink(child);
+		g_free(child);
+	}
+	g_dir_close(d);
+	g_rmdir(path);
 }
 
 static bool is_short_link(const char *url)
@@ -132,8 +177,10 @@ static void resolve_short_link(struct import_job *job)
 		return;
 	if (run_command(argv, &out, &err) && out && *out) {
 		g_strstrip(out);
-		g_free(job->url);
-		job->url = g_strdup(out);
+		if (host_supported(out)) {
+			g_free(job->url);
+			job->url = g_strdup(out);
+		}
 	}
 	g_free(out);
 	g_free(err);
@@ -170,20 +217,18 @@ static void on_ytdlp_line(const char *line, void *data)
 	}
 }
 
-static bool download_video(struct import_job *job, char **video)
+static bool download_video(struct import_job *job, const char *tmpdir,
+			   char **video)
 {
-	const char *tmpl = TMP_VIDEO_DIR "/%(title)s [%(id)s].%(ext)s";
-	char *pathfile = g_strdup_printf(TMP_WORK_DIR "/%08x.path",
-					 g_random_int());
+	char *tmpl = g_strdup_printf("%s/%%(title)s [%%(id)s].%%(ext)s",
+				     tmpdir);
+	char *pathfile = g_build_filename(tmpdir, "video.path", NULL);
 	char *cookies = cookies_path();
 	const char *argv[32];
 	char *tail = NULL;
 	char *content = NULL;
 	bool ok = false;
 	int n = 0;
-
-	g_mkdir_with_parents(TMP_VIDEO_DIR, 0755);
-	g_mkdir_with_parents(TMP_WORK_DIR, 0755);
 
 	argv[n++] = "yt-dlp";
 	argv[n++] = "--no-playlist";
@@ -208,7 +253,9 @@ static bool download_video(struct import_job *job, char **video)
 	argv[n] = NULL;
 
 	if (!run_streamed(argv, on_ytdlp_line, job, &tail)) {
-		job->message = error_message("下载失败", tail);
+		job->message = run_is_cancelled()
+			       ? g_strdup("已取消导入")
+			       : error_message("下载失败", tail);
 		goto out;	/* 跳到 out：yt-dlp 退出码非零 */
 	}
 	if (!g_file_get_contents(pathfile, &content, NULL, NULL)) {
@@ -224,6 +271,7 @@ static bool download_video(struct import_job *job, char **video)
 	}
 	ok = true;
 out:	/* 统一释放临时资源 */
+	g_free(tmpl);
 	g_free(pathfile);
 	g_free(cookies);
 	g_free(tail);
@@ -277,8 +325,11 @@ static bool convert_audio(struct import_job *job, const char *video,
 	bool ok;
 
 	ok = run_command(argv, &out, &err);
-	if (!ok)
-		job->message = error_message("转换失败", err);
+	if (!ok) {
+		job->message = run_is_cancelled()
+			       ? g_strdup("已取消导入")
+			       : error_message("转换失败", err);
+	}
 	g_free(out);
 	g_free(err);
 	return ok;
@@ -286,17 +337,35 @@ static bool convert_audio(struct import_job *job, const char *video,
 
 static bool run_import(struct import_job *job)
 {
+	char *tmpdir = g_dir_make_tmp("lumigtk-XXXXXX", NULL);
 	char *video = NULL;
 	char *name = NULL;
 	char *dir = NULL;
 	char *audio = NULL;
 	bool ok = false;
 
-	post_progress(job, 0.02, "解析链接");
-	resolve_short_link(job);
+	if (!tmpdir) {
+		job->message = g_strdup("无法创建临时目录");
+		return false;
+	}
 
-	if (!download_video(job, &video))
+	post_progress(job, 0.02, "解析链接");
+	if (run_is_cancelled()) {
+		job->message = g_strdup("已取消导入");
+		goto out;
+	}
+	resolve_short_link(job);
+	if (run_is_cancelled()) {
+		job->message = g_strdup("已取消导入");
+		goto out;
+	}
+
+	if (!download_video(job, tmpdir, &video))
 		goto out;	/* 跳到 out：下载失败，message 已设置 */
+	if (run_is_cancelled()) {
+		job->message = g_strdup("已取消导入");
+		goto out;
+	}
 
 	name = track_name(video);
 	dir = audio_dir();
@@ -305,12 +374,19 @@ static bool run_import(struct import_job *job)
 	post_progress(job, 0.90, "转换为音频");
 	if (!convert_audio(job, video, audio))
 		goto out;	/* 跳到 out：转换失败，message 已设置 */
+	if (run_is_cancelled()) {
+		g_unlink(audio);
+		job->message = g_strdup("已取消导入");
+		goto out;
+	}
 
 	job->audio_path = audio;
 	audio = NULL;
 	job->message = g_strdup_printf("已导入: %s", name);
 	ok = true;
 out:	/* 统一释放临时资源 */
+	remove_tree(tmpdir);
+	g_free(tmpdir);
 	g_free(video);
 	g_free(name);
 	g_free(dir);
@@ -350,6 +426,7 @@ void importer_start(const char *url, import_progress_fn progress,
 	struct import_job *job = g_new0(struct import_job, 1);
 	GThread *thread;
 
+	run_cancel_reset();
 	job->url = g_strdup(url);
 	job->progress = progress;
 	job->done = done;
@@ -361,4 +438,9 @@ void importer_start(const char *url, import_progress_fn progress,
 		return;
 	}
 	g_thread_unref(thread);
+}
+
+void importer_cancel(void)
+{
+	run_cancel();
 }
