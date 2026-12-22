@@ -153,6 +153,11 @@ static void STDMETHODCALLTYPE cb_on_event(IMFPMediaPlayerCallback *self,
 
 	if (!hdr || !cb->hwnd)
 		return;
+	if (hdr->eEventType == MFP_EVENT_TYPE_ERROR || FAILED(hdr->hrEvent)) {
+		PostMessageW(cb->hwnd, WM_APP_PLAYER_ERROR, (WPARAM)cb->gen,
+			     (LPARAM)hdr->hrEvent);
+		return;
+	}
 	if (hdr->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED)
 		PostMessageW(cb->hwnd, WM_APP_PLAYER_EOS, (WPARAM)cb->gen, 0);
 	else if (hdr->eEventType == MFP_EVENT_TYPE_MEDIAITEM_SET ||

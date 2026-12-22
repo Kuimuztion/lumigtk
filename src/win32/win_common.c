@@ -10,6 +10,32 @@
 
 #include "win_common.h"
 
+static SRWLOCK proc_lock = SRWLOCK_INIT;
+static HANDLE active_proc;
+static HANDLE active_job;
+static volatile LONG cancel_flag;
+
+void win_run_cancel_reset(void)
+{
+	InterlockedExchange(&cancel_flag, 0);
+}
+
+bool win_run_is_cancelled(void)
+{
+	return InterlockedCompareExchange(&cancel_flag, 0, 0) != 0;
+}
+
+void win_run_cancel(void)
+{
+	AcquireSRWLockExclusive(&proc_lock);
+	InterlockedExchange(&cancel_flag, 1);
+	if (active_job)
+		TerminateJobObject(active_job, 1);
+	else if (active_proc)
+		TerminateProcess(active_proc, 1);
+	ReleaseSRWLockExclusive(&proc_lock);
+}
+
 /* Windows 保留设备名（不区分大小写，独立或后接 '.' 均不可作文件名） */
 static const wchar_t *const reserved_names[] = {
 	L"CON", L"PRN", L"AUX", L"NUL",
@@ -830,11 +856,12 @@ static void feed_lines(struct cbuf *line, const char *chunk, size_t n,
 }
 
 static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
-			   void *data, char **all_out)
+			   void *data, char **all_out, bool cancelable)
 {
 	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
 	HANDLE rpipe = NULL;
 	HANDLE wpipe = NULL;
+	HANDLE job = NULL;
 	STARTUPINFOW si = { 0 };
 	PROCESS_INFORMATION pi = { 0 };
 	wchar_t *cmdline = NULL;
@@ -890,6 +917,36 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	/* 父进程关闭写端，以便子进程退出后 ReadFile 及时返回 EOF */
 	CloseHandle(wpipe);
 	wpipe = NULL;
+	if (cancelable) {
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+		bool cancelled;
+
+		/* 独立 Job：杀进程时连同它派生的转码等子进程一起收掉 */
+		job = CreateJobObjectW(NULL, NULL);
+		if (job) {
+			jeli.BasicLimitInformation.LimitFlags =
+				JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			if (!SetInformationJobObject(job,
+					JobObjectExtendedLimitInformation,
+					&jeli, sizeof(jeli)) ||
+			    !AssignProcessToJobObject(job, pi.hProcess)) {
+				CloseHandle(job);
+				job = NULL;
+			}
+		}
+		AcquireSRWLockExclusive(&proc_lock);
+		active_proc = pi.hProcess;
+		active_job = job;
+		cancelled = InterlockedCompareExchange(&cancel_flag, 0, 0) != 0;
+		ReleaseSRWLockExclusive(&proc_lock);
+		/* 登记前已收到取消：立刻杀掉，消除预取消漏杀窗口 */
+		if (cancelled) {
+			if (job)
+				TerminateJobObject(job, 1);
+			else
+				TerminateProcess(pi.hProcess, 1);
+		}
+	}
 
 	while (ReadFile(rpipe, chunk, sizeof(chunk), &nread, NULL) &&
 	       nread > 0) {
@@ -904,6 +961,12 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 		cbuf_append(&all, chunk, nread);
 		if (on_line)
 			feed_lines(&line, chunk, nread, on_line, data);
+		if (cancelable && win_run_is_cancelled()) {
+			if (job)
+				TerminateJobObject(job, 1);
+			else
+				TerminateProcess(pi.hProcess, 1);
+		}
 	}
 	if (on_line && line.len > 0)
 		on_line(line.data, data);
@@ -912,6 +975,19 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	if (GetExitCodeProcess(pi.hProcess, &code) && code == 0)
 		ok = true;
 
+	if (cancelable) {
+		AcquireSRWLockExclusive(&proc_lock);
+		if (active_proc == pi.hProcess)
+			active_proc = NULL;
+		if (active_job == job)
+			active_job = NULL;
+		ReleaseSRWLockExclusive(&proc_lock);
+	}
+	if (job) {
+		/* 进程已退出；关闭 Job 同时确保孙进程不会残留 */
+		CloseHandle(job);
+		job = NULL;
+	}
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
 out_pipes:
@@ -932,14 +1008,19 @@ out_pipes:
 
 bool win_run_command(const wchar_t *const *argv, char **out_buf)
 {
-	return spawn_and_read(argv, NULL, NULL, out_buf);
+	return spawn_and_read(argv, NULL, NULL, out_buf, false);
+}
+
+bool win_run_command_cancelable(const wchar_t *const *argv, char **out_buf)
+{
+	return spawn_and_read(argv, NULL, NULL, out_buf, true);
 }
 
 bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 		      void *data, char **tail)
 {
 	char *all = NULL;
-	bool ok = spawn_and_read(argv, on_line, data, &all);
+	bool ok = spawn_and_read(argv, on_line, data, &all, true);
 
 	if (tail)
 		*tail = win_tail_utf8(all ? all : "", 400);

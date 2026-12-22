@@ -269,8 +269,8 @@ static bool is_up_to_date(const struct opt_table *t, const wchar_t *fname,
 	       t->items[idx].mtime_ft == mt;
 }
 
-bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
-			      char **err_out)
+static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
+			    char **err_out, bool cancelable)
 {
 	const wchar_t *argv[] = {
 		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error", L"-y",
@@ -285,7 +285,8 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 
 	if (!src_path || !*src_path || !dst_path || !*dst_path)
 		return false;
-	ok = win_run_command(argv, &out);
+	ok = cancelable ? win_run_command_cancelable(argv, &out)
+			: win_run_command(argv, &out);
 	if (!ok || !get_file_stat(dst_path, &out_sz, NULL) ||
 	    out_sz < OPT_MIN_VALID_BYTES) {
 		DeleteFileW(dst_path);
@@ -297,6 +298,19 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 	}
 	free(out);
 	return true;
+}
+
+bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
+			      char **err_out)
+{
+	return encode_m4a_impl(src_path, dst_path, err_out, false);
+}
+
+bool win_audio_opt_encode_m4a_cancelable(const wchar_t *src_path,
+					 const wchar_t *dst_path,
+					 char **err_out)
+{
+	return encode_m4a_impl(src_path, dst_path, err_out, true);
 }
 
 void win_audio_opt_mark_current(const wchar_t *audio_path)
@@ -390,26 +404,27 @@ static void post_opt_progress(HWND hwnd, int done, int total,
 		free(ev);
 }
 
-static bool is_lossless_or_heavy_ext(const wchar_t *fname)
-{
-	const wchar_t *dot = wcsrchr(fname, L'.');
-
-	if (!dot)
-		return false;
-	return _wcsicmp(dot, L".flac") == 0 || _wcsicmp(dot, L".wav") == 0 ||
-	       _wcsicmp(dot, L".ogg") == 0 || _wcsicmp(dot, L".opus") == 0;
-}
-
 static bool move_or_copy_replace(const wchar_t *src, const wchar_t *dst)
 {
-	if (MoveFileExW(src, dst,
-			MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+	wchar_t tmp[WIN_PATH_CAP];
+
+	/* 同卷原子替换；跨卷时先拷到目标目录临时文件，再原子替换，失败不碰原目标 */
+	if (MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING))
 		return true;
-	if (CopyFileW(src, dst, FALSE)) {
-		DeleteFileW(src);
-		return true;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp-%08lx", dst,
+		   (unsigned long)GetCurrentProcessId());
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	DeleteFileW(tmp);
+	if (!CopyFileW(src, tmp, FALSE)) {
+		DeleteFileW(tmp);
+		return false;
 	}
-	return false;
+	if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	DeleteFileW(src);
+	return true;
 }
 
 void win_audio_opt_set_playing(const wchar_t *playing_path)
@@ -448,7 +463,6 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	uint64_t old_sz = 0;
 	uint64_t new_sz = 0;
 	uint64_t new_mt = 0;
-	bool heavy;
 	bool same_path;
 
 	*out_saved = 0;
@@ -484,9 +498,8 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 		return false;
 	}
 
-	heavy = is_lossless_or_heavy_ext(fname);
-	/* 防止负优化：若非无损格式且压缩后反而更大/几乎没省空间，保留原文件并标记完成 */
-	if (!heavy && new_sz >= (old_sz * 95ULL) / 100ULL) {
+	/* 防止负优化：压缩后更大或几乎没省空间时保留原文件并标记完成 */
+	if (new_sz >= (old_sz * 95ULL) / 100ULL) {
 		DeleteFileW(tmp_m4a);
 		win_audio_opt_mark_current(src_path);
 		_snwprintf(out_new_fname, out_cap, L"%ls", fname);

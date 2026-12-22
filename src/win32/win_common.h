@@ -139,9 +139,22 @@ typedef void (*win_line_fn)(const char *line, void *data);
 bool win_run_command(const wchar_t *const *argv, char **out_buf);
 
 /*
+ * win_run_command_cancelable - 同 win_run_command，但可被 win_run_cancel 终止
+ * 仅供导入线程的短链解析阶段使用；结束时须保证 win_run_cancel_reset 已复位。
+ */
+bool win_run_command_cancelable(const wchar_t *const *argv, char **out_buf);
+
+/*
  * win_run_streamed - 静默执行子进程并逐行回调合并后的 stdout/stderr
  */
 bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 		      void *data, char **tail);
+
+/*
+ * 取消正在运行的 win_run_streamed 子进程（导入线程取消入口）
+ */
+void win_run_cancel_reset(void);
+void win_run_cancel(void);
+bool win_run_is_cancelled(void);
 
 #endif /* LUMIGTK_WIN_COMMON_H */

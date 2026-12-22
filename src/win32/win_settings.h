@@ -21,6 +21,7 @@ enum win_theme_mode {
  * @autoplay_import: 导入完成后是否自动播放
  * @playback_speed:  播放倍速，范围 [0.5, 2.0]，默认 1.0
  * @keep_screen_on:  是否阻止系统熄屏/休眠，默认 false
+ * @optimize_audio:  是否自动把曲库音频压缩为 128k AAC 并替换原文件，默认 true（可在 settings.ini 写 false 关闭）
  * @colors:          三色主题色板（主色种子、辅色、强调色，RGB 0..255）
  */
 struct win_settings {
@@ -31,6 +32,7 @@ struct win_settings {
 	bool			autoplay_import;
 	double			playback_speed;
 	bool			keep_screen_on;
+	bool			optimize_audio;
 	int			colors[3][3];
 };
 

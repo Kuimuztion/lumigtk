@@ -60,6 +60,14 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 			      char **err_out);
 
 /*
+ * win_audio_opt_encode_m4a_cancelable - 同 win_audio_opt_encode_m4a，但可被
+ * win_run_cancel 终止（供在线导入转换阶段取消使用）
+ */
+bool win_audio_opt_encode_m4a_cancelable(const wchar_t *src_path,
+					 const wchar_t *dst_path,
+					 char **err_out);
+
+/*
  * win_audio_opt_mark_current - 将曲库内指定文件登记为当前优化模块版本
  * @audio_path: 曲库中音频完整路径，非 NULL
  *
