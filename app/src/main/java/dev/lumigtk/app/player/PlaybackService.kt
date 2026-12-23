@@ -24,15 +24,26 @@ import java.io.File
 object PlaybackRuntime {
         val navigator = QueueNavigator()
 
-        fun buildMediaItem(track: TrackItem): MediaItem {
-                val meta = MediaMetadata.Builder()
+        @Volatile
+        var coverResolver: ((String) -> String)? = null
+
+        fun buildMediaItem(
+                track: TrackItem,
+                coverPath: String = "",
+        ): MediaItem {
+                val resolvedCover = coverPath.ifEmpty {
+                        coverResolver?.invoke(File(track.path).name).orEmpty()
+                }
+                val metaBuilder = MediaMetadata.Builder()
                         .setTitle(track.title)
                         .setArtist("LumiGTK")
-                        .build()
+                if (resolvedCover.isNotEmpty() && File(resolvedCover).isFile) {
+                        metaBuilder.setArtworkUri(Uri.fromFile(File(resolvedCover)))
+                }
                 return MediaItem.Builder()
                         .setMediaId(track.path)
                         .setUri(Uri.fromFile(File(track.path)))
-                        .setMediaMetadata(meta)
+                        .setMediaMetadata(metaBuilder.build())
                         .build()
         }
 }

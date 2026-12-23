@@ -19,6 +19,26 @@ enum class PlayMode(val code: Int, val label: String) {
 }
 
 /**
+ * 应用主导航视图（三大封面入口首页 -> 歌单 / 收藏 / 曲库）。
+ */
+enum class AppPage {
+        HOME,
+        PLAYLISTS,
+        PLAYLIST_DETAIL,
+        FAVORITES,
+        LIBRARY,
+}
+
+/**
+ * 首页三大封面入口卡片类型。
+ */
+enum class HomeCardKind(val id: String, val label: String) {
+        PLAYLISTS("playlists", "歌单"),
+        FAVORITES("favorites", "收藏"),
+        LIBRARY("library", "曲库"),
+}
+
+/**
  * RGB 三元组（每通道 0..255）。
  */
 data class RgbColor(
@@ -39,7 +59,15 @@ data class LumiSettings(
         val seedColor: RgbColor = RgbColor(27, 110, 243),
         val playbackSpeed: Float = 1.0f,
         val keepScreenOn: Boolean = false,
-        val autoOptimize: Boolean = true,
+        val optimizeAudio: Boolean = true,
+        val audioBitrateKbps: Int = 128,
+        val nowPlayingBlurBg: Boolean = true,
+        val coverDynamicColor: Boolean = true,
+        val coverVinylSpin: Boolean = true,
+        val wavyRingEnabled: Boolean = true,
+        val rememberPlayback: Boolean = true,
+        val lastTrackName: String = "",
+        val lastPositionMs: Long = 0L,
 )
 
 /**
@@ -49,6 +77,24 @@ data class TrackItem(
         val path: String,
         val title: String,
         val sizeBytes: Long,
+)
+
+/**
+ * 自定义歌单数据模型。
+ */
+data class PlaylistItem(
+        val id: String,
+        val name: String,
+        val coverPath: String = "",
+        val trackNames: List<String> = emptyList(),
+)
+
+/**
+ * 单条同步歌词记录。
+ */
+data class LyricLine(
+        val timeMs: Long,
+        val text: String,
 )
 
 /**

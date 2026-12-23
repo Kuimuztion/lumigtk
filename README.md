@@ -2,7 +2,7 @@
 
 LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
-面向 Android 8.0+（API 26+）的原生本地音乐播放器，采用 Kotlin + Jetpack Compose + Material Design 3 Expressive + Media3（ExoPlayer / MediaSession）、端侧 `yt-dlp` 与 Android 系统原生硬件 `MediaExtractor` / `MediaCodec` / `MediaMuxer` 构建（零内置 FFmpeg，启用 R8 深度代码与资源裁剪）。支持直接粘贴或分享 B 站、抖音、快手视频链接，并在本地离线优化音频体积。
+基于 Kotlin + Jetpack Compose + Material Design 3 Expressive + Media3（ExoPlayer）构建的原生 Android 本地音乐播放器，内置 Android 原生硬件 `MediaCodec` / `MediaMuxer` 音频体积优化（零 FFmpeg 二进制，配合 R8 代码与资源裁剪显著减小 APK 体积）。支持直接粘贴或分享 B 站、抖音、快手视频链接与多格式本地音频。
 
 > 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
 
@@ -14,29 +14,18 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 ## 功能特性
 
-- **轻量体积与零 FFmpeg 原生转码**：
-  - 彻底移除笨重的内置 FFmpeg 二进制，改用 Android 8.0+ 系统原生硬件 `MediaExtractor` + `MediaCodec` + `MediaMuxer` 进行音频提取与 128 kbps AAC-LC（`.m4a`）转码，配合 R8 代码与资源裁剪显著减小安装包体积。
-- **版本化音频体积优化引擎（默认开启）**：
-  - 后台会将曲库中的 `.flac` / `.wav` 增量压缩为 128 kbps AAC-LC（`.m4a`），仅在压缩后确实更小（小于原体积 95%）时才替换原文件，不重编码 `.ogg` / `.opus`；如不希望自动转换，可在设置页“播放体验”中手动关闭“自动压缩曲库音频”。
-  - 通过应用私有目录 `audio_opt_state.tsv` 记录每首曲目的优化模块版本与文件状态：普通软件更新不重复处理已优化曲目，仅当音频优化模块版本升级或存在未优化文件时自动触发，且保持用户自定义曲目顺序。
-- **Material Design 3 Expressive 与 OKLCH Monet 取色**：
-  - 支持浅色 / 深色主题切换、5 套内置精选主题色与第 6 个自定义 HSV / HEX 取色盘色球。
-  - 支持选择本地图片作为边缘到边缘壁纸，并自动从壁纸提取主色调；面板不透明度支持平滑实时拖动调节。
-  - 设置抽屉禁用内容区下滑误关，仅按住顶部纯视觉横条下拉才可关闭。
-- **音频播放与后台媒体控制**：
-  - 基于 Media3 ExoPlayer，支持通知栏、锁屏与耳机线控切歌，搭配动态波浪进度条（拖动时自动静音寻址）。
-  - 支持顺序播放（单曲库时自动连续续播）、列表循环、单曲循环，以及**纯随机遍历**（每轮重新随机洗牌且跨轮不连续重复）。
-  - 支持播放倍速（`0.75x` – `2.0x`）、睡眠定时关闭（15 / 30 / 60 分钟）与保持屏幕常亮。
-- **视频链接与本地音频导入**：
-  - 复制 B 站、抖音、快手链接后点击右上角“导入”，或在对应 App 中直接通过系统“分享”发送到 LumiGTK，端侧直下音轨并自动优化体积。
-  - 支持导入本地音频文件、导入 Netscape 格式 `cookies.txt` 以及在线更新端侧 `yt-dlp` 引擎。
-- **曲库管理与数据保留**：
-  - 长按曲目右侧 `⋮` 按钮即可拖拽调整曲目播放顺序，单击 `⋮` 可重命名、分享或删除曲目。
-  - 同签名覆盖安装更新时完整保留全部配置项、壁纸、Cookie、优化记录与本地音乐库。
+- **三大封面入口首页与歌单 / 收藏体系**：首页以 **歌单 / 收藏 / 曲库** 三大 M3 Expressive 封面卡片展示，支持自定义入口封面、新建/改名/删除歌单、点击歌单头像直接换封面、页内搜索多选加歌、长按 `⋮` 拖拽调序与独立收藏页，列表每首曲目均展示圆形封面头像。
+- **全屏沉浸播放页与无框通透设计**：
+  - 点击底栏封面或歌词行自底向上丝滑展开全屏播放页，中央展示大圆形封面（支持黑胶旋转与点击直接更换）及 **M3 极坐标波浪进度环**（支持沿环拖拽定位与极简圆环切换）。
+  - 播放页以歌曲封面生成柔焦氛围背景，并独立提取封面 Monet 动态配色（与首页/曲库/设置页配色严格隔离）；取消列表、底栏与歌词多余外框模版，歌词居中平滑滚动，倍速调节（`0.75x–2.0x`）整合至播放页底栏胶囊。
+- **轻量体积、原生转码与封面清理**：
+  - 使用 Android 8.0+ 系统原生 `MediaExtractor` + `MediaCodec` + `MediaMuxer` 进行音频裁剪与增量 M4A 压缩（支持 `128k / 192k / 256k` 码率切换与自动开关），已优化曲目不重复转码。
+  - 视频导入自动抓封面与平台字幕，本地音频提取内嵌封面，支持本地 `.lrc` 导入及按需 LRCLIB 在线匹配；更换自定义封面时立即删除旧封面文件，孤立封面纳入设置页“清缓存”实时统计与一键清理。
+- **后台媒体控制与无损升级**：基于 Media3 ExoPlayer 支持通知栏/锁屏封面与线控切歌、纯随机无放回洗牌袋、单曲自动续播、记住上次播放位置、睡眠定时与屏幕常亮；同签名覆盖安装完整保留全部配置、壁纸、封面、歌单、收藏与音乐库。
 
 ## 开发与编译环境
 
-- Android Studio（或独立 Android SDK + JDK 17+，本项目 Gradle Wrapper 为 `9.9.4`，AGP `9.5.3`）
+- Android Studio（或独立 Android SDK + JDK 17+，Gradle Wrapper `9.9.4`，AGP `9.5.3`）
 - Android SDK：Compile SDK 37，Build Tools `36.0.0`，Min SDK 26，Target SDK 36
 
 ## 从源码构建
@@ -60,21 +49,11 @@ sdk.dir=/path/to/Android/Sdk
 ./gradlew assembleRelease
 ```
 
-在项目根目录放置 `keystore.properties`（包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`，已加入 `.gitignore`）时 `assembleRelease` 会优先使用该 release 密钥签名；未提供时回退到 debug 签名，便于本地构建以及兼容旧版本覆盖安装，正式分发建议配置 release 密钥后再签名发布。
-
-Windows PowerShell 下将 `./gradlew` 替换为 `.\gradlew.bat` 即可。
+根目录存在 `keystore.properties` 时优先使用该密钥签名；未提供时回退至 debug 签名，便于本地构建与兼容覆盖安装。
 
 ## 数据目录约定
 
-- 音频曲库（`.m4a` 等）：`Android/data/dev.lumigtk.app/files/audio/`
+- 音频曲库：`Android/data/dev.lumigtk.app/files/audio/`
 - 偏好设置与曲目顺序：应用私有 `SharedPreferences`（`lumigtk_settings`）
-- 音频优化状态表：应用私有内部存储 `audio_opt_state.tsv`
-- 背景壁纸与可选 `cookies.txt`：应用私有内部存储目录
+- 封面 / 歌词 / 歌单 / 收藏 / 优化状态：应用私有内部存储（`covers/`、`lyrics/`、`playlists.json`、`favorites.json`、`home_covers.json`、`audio_opt_state.tsv`）
 - 临时下载缓存：应用缓存目录（可在设置中一键清理，不影响曲库与配置）
-
-## 使用说明
-
-1. 点击右上角“导入”粘贴 B 站 / 抖音 / 快手链接，或在对应 App 中分享到 LumiGTK。
-2. 在曲目列表中单击播放；单击右侧 `⋮` 打开重命名 / 分享 / 删除菜单；长按右侧 `⋮` 上下拖动调整曲目顺序。
-3. 在底部控制栏切换播放模式、切歌或拖动波浪进度条。
-4. 点击左上角 **LumiGTK** 标题栏区域即可打开设置页（按住设置页顶部横条向下拖动可关闭设置页）。

@@ -105,9 +105,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Material Design 3 设置底部抽屉：
- * 包含外观与 6 球自定义色盘、播放体验（倍速/睡眠定时/常亮）、
- * 曲库存储与清理、解析组件与底部 GPL-3.0-only 授权声明。
+ * Material Design 3 设置底部抽屉（与 Windows v1.3.0 五张卡片 1:1 对齐）：
+ * 外观与 6 球自定义色盘（含随封面取色隔离）、全屏播放页与动效、
+ * 播放体验（倍速已整合至播放页，新增记住上次播放位置）、
+ * 曲库存储与清理（含自动优化开关、128k/192k/256k 音质与孤立封面清理）、
+ * 解析组件与底部 GPL-3.0-only 授权声明。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -130,11 +132,16 @@ fun SettingsSheet(
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
+        onCoverDynamicColorChange: (Boolean) -> Unit,
+        onNowPlayingBlurBgChange: (Boolean) -> Unit,
+        onCoverVinylSpinChange: (Boolean) -> Unit,
+        onWavyRingEnabledChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
-        onAutoOptimizeChange: (Boolean) -> Unit,
-        onSpeedChange: (Float) -> Unit,
+        onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
+        onOptimizeAudioChange: (Boolean) -> Unit,
+        onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onRefreshCacheSize: () -> Unit,
@@ -198,11 +205,16 @@ fun SettingsSheet(
                                 onClearWallpaper = onClearWallpaper,
                                 onAlphaPreview = onAlphaPreview,
                                 onAlphaCommit = onAlphaCommit,
+                                onCoverDynamicColorChange = onCoverDynamicColorChange,
+                                onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
+                                onCoverVinylSpinChange = onCoverVinylSpinChange,
+                                onWavyRingEnabledChange = onWavyRingEnabledChange,
                                 onAutoplayChange = onAutoplayChange,
-                                onAutoOptimizeChange = onAutoOptimizeChange,
-                                onSpeedChange = onSpeedChange,
+                                onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
+                                onOptimizeAudioChange = onOptimizeAudioChange,
+                                onAudioBitrateChange = onAudioBitrateChange,
                                 onImportLocalAudio = onImportLocalAudio,
                                 onOpenAudioDir = onOpenAudioDir,
                                 onClearTempCache = onClearTempCache,
@@ -326,11 +338,16 @@ private fun SettingsContentColumn(
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
+        onCoverDynamicColorChange: (Boolean) -> Unit,
+        onNowPlayingBlurBgChange: (Boolean) -> Unit,
+        onCoverVinylSpinChange: (Boolean) -> Unit,
+        onWavyRingEnabledChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
-        onAutoOptimizeChange: (Boolean) -> Unit,
-        onSpeedChange: (Float) -> Unit,
+        onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
+        onOptimizeAudioChange: (Boolean) -> Unit,
+        onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
@@ -363,6 +380,14 @@ private fun SettingsContentColumn(
                         onClearWallpaper = onClearWallpaper,
                         onAlphaPreview = onAlphaPreview,
                         onAlphaCommit = onAlphaCommit,
+                        onCoverDynamicColorChange = onCoverDynamicColorChange,
+                )
+                NowPlayingVisualCard(
+                        settings = settings,
+                        pal = pal,
+                        onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
+                        onCoverVinylSpinChange = onCoverVinylSpinChange,
+                        onWavyRingEnabledChange = onWavyRingEnabledChange,
                 )
                 PlaybackExperienceCard(
                         settings = settings,
@@ -370,18 +395,20 @@ private fun SettingsContentColumn(
                         sleepSelectedMinutes = sleepSelectedMinutes,
                         pal = pal,
                         onAutoplayChange = onAutoplayChange,
-                        onAutoOptimizeChange = onAutoOptimizeChange,
-                        onSpeedChange = onSpeedChange,
+                        onRememberPlaybackChange = onRememberPlaybackChange,
                         onKeepScreenOnChange = onKeepScreenOnChange,
                         onSleepTimerSelect = onSleepTimerSelect,
                 )
                 LibraryStorageCard(
+                        settings = settings,
                         trackCount = trackCount,
                         totalBytes = totalLibraryBytes,
                         audioDirPath = audioDirPath,
                         tempCacheBytes = tempCacheBytes,
                         optState = optState,
                         pal = pal,
+                        onOptimizeAudioChange = onOptimizeAudioChange,
+                        onAudioBitrateChange = onAudioBitrateChange,
                         onImportLocalAudio = onImportLocalAudio,
                         onOpenAudioDir = onOpenAudioDir,
                         onClearTempCache = onClearTempCache,
@@ -437,6 +464,7 @@ private fun AppearanceCard(
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
+        onCoverDynamicColorChange: (Boolean) -> Unit,
 ) {
         SettingsCard(title = "外观与 Monet 动态配色", pal = pal) {
                 ThemeSegmentedPill(
@@ -463,6 +491,65 @@ private fun AppearanceCard(
                         onPreview = onAlphaPreview,
                         onCommit = onAlphaCommit,
                 )
+                SwitchRow(
+                        title = "随封面自动 Monet 取色",
+                        subtitle = "仅在歌曲播放页随封面动态变色，不影响曲库主页配色",
+                        checked = settings.coverDynamicColor,
+                        pal = pal,
+                        onCheckedChange = onCoverDynamicColorChange,
+                )
+        }
+}
+
+@Composable
+private fun NowPlayingVisualCard(
+        settings: LumiSettings,
+        pal: MonetPalette,
+        onNowPlayingBlurBgChange: (Boolean) -> Unit,
+        onCoverVinylSpinChange: (Boolean) -> Unit,
+        onWavyRingEnabledChange: (Boolean) -> Unit,
+) {
+        SettingsCard(title = "全屏播放页与动效", pal = pal) {
+                SwitchRow(
+                        title = "封面氛围模糊背景",
+                        subtitle = "在全屏播放页将当前歌曲封面柔化为沉浸光晕底图",
+                        checked = settings.nowPlayingBlurBg,
+                        pal = pal,
+                        onCheckedChange = onNowPlayingBlurBgChange,
+                )
+                SwitchRow(
+                        title = "圆形封面唱片旋转",
+                        subtitle = "播放时大圆形封面缓慢旋转，暂停时平滑停住",
+                        checked = settings.coverVinylSpin,
+                        pal = pal,
+                        onCheckedChange = onCoverVinylSpinChange,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                                text = "外圈进度环风格",
+                                fontSize = 14.sp,
+                                color = pal.onSurface,
+                        )
+                        Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                                OptionPillChip(
+                                        label = "动态波浪",
+                                        selected = settings.wavyRingEnabled,
+                                        pal = pal,
+                                        onClick = { onWavyRingEnabledChange(true) },
+                                        modifier = Modifier.weight(1f),
+                                )
+                                OptionPillChip(
+                                        label = "极简圆环",
+                                        selected = !settings.wavyRingEnabled,
+                                        pal = pal,
+                                        onClick = { onWavyRingEnabledChange(false) },
+                                        modifier = Modifier.weight(1f),
+                                )
+                        }
+                }
         }
 }
 
@@ -888,8 +975,7 @@ private fun PlaybackExperienceCard(
         sleepSelectedMinutes: Int,
         pal: MonetPalette,
         onAutoplayChange: (Boolean) -> Unit,
-        onAutoOptimizeChange: (Boolean) -> Unit,
-        onSpeedChange: (Float) -> Unit,
+        onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
 ) {
@@ -902,23 +988,18 @@ private fun PlaybackExperienceCard(
                         onCheckedChange = onAutoplayChange,
                 )
                 SwitchRow(
+                        title = "记住上次播放位置",
+                        subtitle = "重启应用时自动定位到上次聆听的曲目与进度",
+                        checked = settings.rememberPlayback,
+                        pal = pal,
+                        onCheckedChange = onRememberPlaybackChange,
+                )
+                SwitchRow(
                         title = "保持屏幕常亮",
                         subtitle = "在播放界面展示壁纸与波浪进度时防止熄屏",
                         checked = settings.keepScreenOn,
                         pal = pal,
                         onCheckedChange = onKeepScreenOnChange,
-                )
-                SwitchRow(
-                        title = "自动压缩曲库音频",
-                        subtitle = "默认开启；将 FLAC / WAV 等压缩为 128 kbps AAC，仅在更小时替换原文件",
-                        checked = settings.autoOptimize,
-                        pal = pal,
-                        onCheckedChange = onAutoOptimizeChange,
-                )
-                PlaybackSpeedSection(
-                        currentSpeed = settings.playbackSpeed,
-                        pal = pal,
-                        onSpeedChange = onSpeedChange,
                 )
                 SleepTimerSection(
                         sleepRemainingSec = sleepRemainingSec,
@@ -926,43 +1007,6 @@ private fun PlaybackExperienceCard(
                         pal = pal,
                         onSleepTimerSelect = onSleepTimerSelect,
                 )
-        }
-}
-
-@Composable
-private fun PlaybackSpeedSection(
-        currentSpeed: Float,
-        pal: MonetPalette,
-        onSpeedChange: (Float) -> Unit,
-) {
-        val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                        Text(text = "播放倍速", fontSize = 14.sp, color = pal.onSurface)
-                        Text(
-                                text = "${currentSpeed}x",
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = pal.onSurfaceVariant,
-                        )
-                }
-                Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                        speeds.forEach { sp ->
-                                OptionPillChip(
-                                        label = "${sp}x",
-                                        selected = abs(currentSpeed - sp) < 0.02f,
-                                        pal = pal,
-                                        onClick = { onSpeedChange(sp) },
-                                        modifier = Modifier.weight(1f),
-                                )
-                        }
-                }
         }
 }
 
@@ -1087,12 +1131,15 @@ private fun OptionPillChip(
 
 @Composable
 private fun LibraryStorageCard(
+        settings: LumiSettings,
         trackCount: Int,
         totalBytes: Long,
         audioDirPath: String,
         tempCacheBytes: Long,
         optState: OptimizationUiState,
         pal: MonetPalette,
+        onOptimizeAudioChange: (Boolean) -> Unit,
+        onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
@@ -1103,9 +1150,42 @@ private fun LibraryStorageCard(
                 totalBytes
         }
         val mb = "%.1f".format(liveBytes / (1024.0 * 1024.0))
+        val bitrates = listOf(
+                128 to "128k 省空间",
+                192 to "192k 均衡",
+                256 to "256k 高音质",
+        )
 
         SettingsCard(title = "本地曲库与存储", pal = pal) {
                 LibraryStatsHeader(trackCount, mb, audioDirPath, pal)
+                SwitchRow(
+                        title = "自动优化曲库体积",
+                        subtitle = "将大体积无损自动转码为高兼容 M4A（已优化曲目不重复处理）",
+                        checked = settings.optimizeAudio,
+                        pal = pal,
+                        onCheckedChange = onOptimizeAudioChange,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                                text = "压缩目标音质",
+                                fontSize = 14.sp,
+                                color = pal.onSurface,
+                        )
+                        Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                                bitrates.forEach { (kbps, label) ->
+                                        OptionPillChip(
+                                                label = label,
+                                                selected = settings.audioBitrateKbps == kbps,
+                                                pal = pal,
+                                                onClick = { onAudioBitrateChange(kbps) },
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                }
+                        }
+                }
                 if (optState.running && optState.totalCount > 0) {
                         OptimizationProgressBlock(optState, pal)
                 }

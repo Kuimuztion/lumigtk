@@ -31,6 +31,9 @@ class SettingsStore(private val context: Context) {
                         .coerceIn(0.3f, 1.0f)
                 val speed = prefs.getFloat(KEY_SPEED, 1.0f)
                         .coerceIn(0.5f, 2.0f)
+                val bitrate = normalizeBitrate(
+                        prefs.getInt(KEY_AUDIO_BITRATE, 128),
+                )
                 return LumiSettings(
                         darkMode = prefs.getBoolean(KEY_DARK, true),
                         wallpaperPath = validWp,
@@ -46,10 +49,37 @@ class SettingsStore(private val context: Context) {
                         ),
                         playbackSpeed = speed,
                         keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN, false),
-                        autoOptimize = prefs.getBoolean(
-                                KEY_AUTO_OPTIMIZE,
+                        optimizeAudio = prefs.getBoolean(
+                                KEY_OPTIMIZE_AUDIO,
                                 true,
                         ),
+                        audioBitrateKbps = bitrate,
+                        nowPlayingBlurBg = prefs.getBoolean(
+                                KEY_NP_BLUR_BG,
+                                true,
+                        ),
+                        coverDynamicColor = prefs.getBoolean(
+                                KEY_COVER_DYNAMIC_COLOR,
+                                true,
+                        ),
+                        coverVinylSpin = prefs.getBoolean(
+                                KEY_COVER_VINYL_SPIN,
+                                true,
+                        ),
+                        wavyRingEnabled = prefs.getBoolean(
+                                KEY_WAVY_RING,
+                                true,
+                        ),
+                        rememberPlayback = prefs.getBoolean(
+                                KEY_REMEMBER_PLAYBACK,
+                                true,
+                        ),
+                        lastTrackName = prefs.getString(
+                                KEY_LAST_TRACK,
+                                "",
+                        ).orEmpty(),
+                        lastPositionMs = prefs.getLong(KEY_LAST_POS_MS, 0L)
+                                .coerceAtLeast(0L),
                 )
         }
 
@@ -74,8 +104,43 @@ class SettingsStore(private val context: Context) {
                                 cfg.playbackSpeed.coerceIn(0.5f, 2.0f),
                         )
                         .putBoolean(KEY_KEEP_SCREEN, cfg.keepScreenOn)
-                        .putBoolean(KEY_AUTO_OPTIMIZE, cfg.autoOptimize)
+                        .putBoolean(KEY_OPTIMIZE_AUDIO, cfg.optimizeAudio)
+                        .putInt(
+                                KEY_AUDIO_BITRATE,
+                                normalizeBitrate(cfg.audioBitrateKbps),
+                        )
+                        .putBoolean(KEY_NP_BLUR_BG, cfg.nowPlayingBlurBg)
+                        .putBoolean(
+                                KEY_COVER_DYNAMIC_COLOR,
+                                cfg.coverDynamicColor,
+                        )
+                        .putBoolean(KEY_COVER_VINYL_SPIN, cfg.coverVinylSpin)
+                        .putBoolean(KEY_WAVY_RING, cfg.wavyRingEnabled)
+                        .putBoolean(KEY_REMEMBER_PLAYBACK, cfg.rememberPlayback)
+                        .putString(KEY_LAST_TRACK, cfg.lastTrackName)
+                        .putLong(
+                                KEY_LAST_POS_MS,
+                                cfg.lastPositionMs.coerceAtLeast(0L),
+                        )
                         .apply()
+        }
+
+        /**
+         * 轻量增量持久化上次播放曲目与进度（避免频繁整表写入）。
+         */
+        fun saveLastPlayback(trackName: String, posMs: Long) {
+                prefs.edit()
+                        .putString(KEY_LAST_TRACK, trackName)
+                        .putLong(KEY_LAST_POS_MS, posMs.coerceAtLeast(0L))
+                        .apply()
+        }
+
+        private fun normalizeBitrate(kbps: Int): Int {
+                return when (kbps) {
+                        192 -> 192
+                        256 -> 256
+                        else -> 128
+                }
         }
 
         /**
@@ -256,7 +321,15 @@ class SettingsStore(private val context: Context) {
                 private const val KEY_SEED_B = "seed_b"
                 private const val KEY_SPEED = "playback_speed"
                 private const val KEY_KEEP_SCREEN = "keep_screen_on"
-                private const val KEY_AUTO_OPTIMIZE = "auto_optimize"
                 private const val KEY_TRACK_ORDER = "track_order_json"
+                private const val KEY_OPTIMIZE_AUDIO = "optimize_audio"
+                private const val KEY_AUDIO_BITRATE = "audio_bitrate_kbps"
+                private const val KEY_NP_BLUR_BG = "now_playing_blur_bg"
+                private const val KEY_COVER_DYNAMIC_COLOR = "cover_dynamic_color"
+                private const val KEY_COVER_VINYL_SPIN = "cover_vinyl_spin"
+                private const val KEY_WAVY_RING = "wavy_ring_enabled"
+                private const val KEY_REMEMBER_PLAYBACK = "remember_playback"
+                private const val KEY_LAST_TRACK = "last_track_name"
+                private const val KEY_LAST_POS_MS = "last_position_ms"
         }
 }

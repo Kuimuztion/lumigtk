@@ -14,6 +14,7 @@ import android.provider.DocumentsContract
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -25,6 +26,8 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lumigtk.app.model.HomeCardKind
+import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.LumiViewModel
 import dev.lumigtk.app.ui.LumiAppScreen
@@ -32,18 +35,47 @@ import java.io.File
 
 /**
  * LumiGTK Android 主活动：
- * 承载 Edge-to-Edge Compose 界面、系统文件/相册选择器与外部链接分享入口。
+ * 承载 Edge-to-Edge Compose 界面、封面/壁纸/音频/歌词/Cookies 选择器、
+ * 分层返回键导航与外部视频链接分享入口。
  */
 class MainActivity : ComponentActivity() {
         private val vm: LumiViewModel by viewModels()
+
+        private var pendingCoverTrack: TrackItem? = null
+        private var pendingCoverPlaylist: PlaylistItem? = null
+        private var pendingCoverHomeCard: HomeCardKind? = null
+        private var pendingLyricsTrack: TrackItem? = null
 
         private val pickWallpaperLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
         ) { uri -> uri?.let(vm::setWallpaperFromUri) }
 
+        private val pickCoverLauncher = registerForActivityResult(
+                ActivityResultContracts.PickVisualMedia(),
+        ) { uri ->
+                if (uri != null) {
+                        pendingCoverTrack?.let { vm.setCustomTrackCover(it, uri) }
+                        pendingCoverPlaylist?.let { vm.setPlaylistCover(it.id, uri) }
+                        pendingCoverHomeCard?.let { vm.setHomeCardCover(it, uri) }
+                }
+                pendingCoverTrack = null
+                pendingCoverPlaylist = null
+                pendingCoverHomeCard = null
+        }
+
         private val pickAudioLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
         ) { uri -> uri?.let(vm::importLocalAudio) }
+
+        private val pickLyricsLauncher = registerForActivityResult(
+                ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+                val trk = pendingLyricsTrack
+                pendingLyricsTrack = null
+                if (uri != null && trk != null) {
+                        vm.importLrcForTrack(trk, uri)
+                }
+        }
 
         private val pickCookiesLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
@@ -56,9 +88,20 @@ class MainActivity : ComponentActivity() {
         override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
                 requestNotificationPermIfNeeded()
-                if (savedInstanceState == null) {
-                        handleShareIntent(intent)
-                }
+                handleShareIntent(intent)
+
+                onBackPressedDispatcher.addCallback(
+                        this,
+                        object : OnBackPressedCallback(true) {
+                                override fun handleOnBackPressed() {
+                                        if (!vm.navigateBack()) {
+                                                isEnabled = false
+                                                onBackPressedDispatcher.onBackPressed()
+                                                isEnabled = true
+                                        }
+                                }
+                        },
+                )
 
                 setContent {
                         val state by vm.uiState.collectAsStateWithLifecycle()
@@ -75,11 +118,32 @@ class MainActivity : ComponentActivity() {
                                 onPickLocalAudio = ::launchAudioPicker,
                                 onPickWallpaper = ::launchWallpaperPicker,
                                 onClearWallpaper = vm::clearWallpaper,
+                                onPickTrackCover = ::launchTrackCoverPicker,
+                                onClearTrackCover = vm::clearCustomTrackCover,
+                                onPickPlaylistCover = ::launchPlaylistCoverPicker,
+                                onPickHomeCardCover = ::launchHomeCardCoverPicker,
+                                onClearHomeCardCover = vm::clearHomeCardCover,
+                                onPickLyricsFile = ::launchLyricsPicker,
+                                onFetchOnlineLyrics = vm::fetchOnlineLyricsForTrack,
+                                onClearLyrics = vm::clearLyricsForTrack,
                                 onImportCookies = ::launchCookiesPicker,
                                 onClearCookies = vm::clearCookies,
                                 onUpdateYtdl = vm::updateYtdlEngine,
-                                onPlayTrackAt = vm::playTrackAt,
-                                onReorderTracks = vm::reorderTracks,
+                                onNavigate = vm::navigateTo,
+                                onNavigateBack = { vm.navigateBack() },
+                                onOpenNowPlaying = vm::openNowPlaying,
+                                onCloseNowPlaying = vm::closeNowPlaying,
+                                onSearchQueryChange = vm::setSearchQuery,
+                                onToggleShowLyrics = vm::toggleShowLyrics,
+                                onPlayInScope = vm::playTrackInScope,
+                                onReorderLibrary = vm::reorderTracks,
+                                onReorderPlaylist = vm::moveTrackInPlaylist,
+                                onCreatePlaylist = vm::createPlaylist,
+                                onRenamePlaylist = vm::renamePlaylist,
+                                onDeletePlaylist = vm::deletePlaylist,
+                                onAddTracksToPlaylist = vm::addTracksToPlaylist,
+                                onRemoveTrackFromPlaylist = vm::removeTrackFromPlaylist,
+                                onToggleFavorite = vm::toggleFavorite,
                                 onTogglePlay = vm::togglePlayPause,
                                 onPrev = vm::playPrev,
                                 onNext = vm::playNext,
@@ -89,11 +153,17 @@ class MainActivity : ComponentActivity() {
                                 onDarkModeChange = vm::setDarkMode,
                                 onSeedSelect = vm::setSeedColor,
                                 onAlphaChange = vm::setPanelAlpha,
+                                onCoverDynamicColorChange = vm::setCoverDynamicColor,
+                                onNowPlayingBlurBgChange = vm::setNowPlayingBlurBg,
+                                onCoverVinylSpinChange = vm::setCoverVinylSpin,
+                                onWavyRingEnabledChange = vm::setWavyRingEnabled,
                                 onAutoplayChange = vm::setAutoplayImport,
-                                onAutoOptimizeChange = vm::setAutoOptimize,
+                                onRememberPlaybackChange = vm::setRememberPlayback,
                                 onSpeedChange = vm::setPlaybackSpeed,
                                 onKeepScreenOnChange = vm::setKeepScreenOn,
                                 onSleepTimerSelect = vm::setSleepTimerMinutes,
+                                onOptimizeAudioChange = vm::setOptimizeAudio,
+                                onAudioBitrateChange = vm::setAudioBitrateKbps,
                                 onOpenAudioDir = ::openAudioDirectory,
                                 onRefreshCacheSize = vm::refreshTempCacheSize,
                                 onClearTempCache = vm::clearTempCache,
@@ -106,7 +176,6 @@ class MainActivity : ComponentActivity() {
 
         override fun onNewIntent(intent: Intent) {
                 super.onNewIntent(intent)
-                setIntent(intent)
                 handleShareIntent(intent)
         }
 
@@ -117,6 +186,35 @@ class MainActivity : ComponentActivity() {
         private fun launchWallpaperPicker() {
                 val media = ActivityResultContracts.PickVisualMedia.ImageOnly
                 pickWallpaperLauncher.launch(PickVisualMediaRequest(media))
+        }
+
+        private fun launchTrackCoverPicker(track: TrackItem) {
+                pendingCoverTrack = track
+                pendingCoverPlaylist = null
+                pendingCoverHomeCard = null
+                val media = ActivityResultContracts.PickVisualMedia.ImageOnly
+                pickCoverLauncher.launch(PickVisualMediaRequest(media))
+        }
+
+        private fun launchPlaylistCoverPicker(playlist: PlaylistItem) {
+                pendingCoverTrack = null
+                pendingCoverPlaylist = playlist
+                pendingCoverHomeCard = null
+                val media = ActivityResultContracts.PickVisualMedia.ImageOnly
+                pickCoverLauncher.launch(PickVisualMediaRequest(media))
+        }
+
+        private fun launchHomeCardCoverPicker(kind: HomeCardKind) {
+                pendingCoverTrack = null
+                pendingCoverPlaylist = null
+                pendingCoverHomeCard = kind
+                val media = ActivityResultContracts.PickVisualMedia.ImageOnly
+                pickCoverLauncher.launch(PickVisualMediaRequest(media))
+        }
+
+        private fun launchLyricsPicker(track: TrackItem) {
+                pendingLyricsTrack = track
+                pickLyricsLauncher.launch(arrayOf("text/*", "*/*"))
         }
 
         private fun launchCookiesPicker() {
@@ -165,8 +263,6 @@ class MainActivity : ComponentActivity() {
                 val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!shared.isNullOrBlank()) {
                         vm.startImportFromText(shared)
-                        intent.removeExtra(Intent.EXTRA_TEXT)
-                        intent.action = Intent.ACTION_MAIN
                 }
         }
 

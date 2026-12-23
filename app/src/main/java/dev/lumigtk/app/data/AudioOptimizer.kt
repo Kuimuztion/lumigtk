@@ -23,6 +23,17 @@ import java.util.UUID
 class AudioOptimizer(private val context: Context) {
         private val stateLock = Any()
 
+        @Volatile
+        private var targetBitrateKbps: Int = 128
+
+        fun setTargetBitrateKbps(kbps: Int) {
+                targetBitrateKbps = when (kbps) {
+                        192 -> 192
+                        256 -> 256
+                        else -> 128
+                }
+        }
+
         data class OptRecord(
                 val fileName: String,
                 val version: Int,
@@ -203,38 +214,49 @@ class AudioOptimizer(private val context: Context) {
         }
 
         /**
-         * 将任意媒体源提取/转码为紧凑 128 kbps AAC-LC (.m4a)。
+         * 将任意媒体源提取/转码为紧凑 AAC-LC (.m4a)，支持可选起止时间裁剪（秒）。
          * 若源文件本身已是低码率 AAC 音轨，走零损极速封装；其余走硬件流水线转码。
          */
         fun optimizeSourceToM4a(
                 srcFile: File,
                 dstM4a: File,
-                isCancelled: () -> Boolean = { false },
+                startSec: Double = -1.0,
+                endSec: Double = -1.0,
                 onTrackProgress: ((Float, Long) -> Unit)? = null,
         ): Boolean {
-                if (!srcFile.isFile || srcFile.length() == 0L || isCancelled()) {
+                if (!srcFile.isFile || srcFile.length() == 0L) {
                         return false
                 }
+                val startUs = if (startSec > 0.0) {
+                        (startSec * 1_000_000.0).toLong()
+                } else {
+                        0L
+                }
+                val endUs = if (endSec > 0.0 && endSec > startSec.coerceAtLeast(0.0)) {
+                        (endSec * 1_000_000.0).toLong()
+                } else {
+                        -1L
+                }
+                val bitrateBps = targetBitrateKbps * 1000
                 dstM4a.delete()
                 val remuxed = tryFastRemux(
-                        srcFile,
-                        dstM4a,
-                        onTrackProgress,
-                        isCancelled,
+                        srcFile = srcFile,
+                        dstM4a = dstM4a,
+                        startUs = startUs,
+                        endUs = endUs,
+                        onTrackProgress = onTrackProgress,
                 )
                 if (remuxed) {
                         onTrackProgress?.invoke(1f, dstM4a.length())
                         return true
                 }
-                if (isCancelled()) {
-                        dstM4a.delete()
-                        return false
-                }
                 val ok = TranscodeSession(
-                        srcFile,
-                        dstM4a,
-                        onTrackProgress,
-                        isCancelled,
+                        srcFile = srcFile,
+                        dstM4a = dstM4a,
+                        bitrateBps = bitrateBps,
+                        startUs = startUs,
+                        endUs = endUs,
+                        onTrackProgress = onTrackProgress,
                 ).run()
                 if (!ok || !isValidOutput(dstM4a)) {
                         dstM4a.delete()
@@ -247,8 +269,9 @@ class AudioOptimizer(private val context: Context) {
         private fun tryFastRemux(
                 srcFile: File,
                 dstM4a: File,
+                startUs: Long,
+                endUs: Long,
                 onTrackProgress: ((Float, Long) -> Unit)?,
-                isCancelled: () -> Boolean,
         ): Boolean {
                 val extractor = MediaExtractor()
                 try {
@@ -266,13 +289,14 @@ class AudioOptimizer(private val context: Context) {
                                 0L,
                         )
                         val ok = remuxAudioTrack(
-                                extractor,
-                                trackIdx,
-                                inFmt,
-                                dstM4a,
-                                durUs,
-                                onTrackProgress,
-                                isCancelled,
+                                extractor = extractor,
+                                trackIdx = trackIdx,
+                                inFmt = inFmt,
+                                dstM4a = dstM4a,
+                                durUs = durUs,
+                                startUs = startUs,
+                                endUs = endUs,
+                                onTrackProgress = onTrackProgress,
                         )
                         if (ok && isValidOutput(dstM4a)) {
                                 return true
@@ -300,8 +324,9 @@ class AudioOptimizer(private val context: Context) {
                 if (durUs <= 500_000L) {
                         return false
                 }
+                val maxBps = (targetBitrateKbps.toLong() * 1000L) + 37_000L
                 val avgBps = (srcFile.length() * 8_000_000L) / durUs
-                return avgBps <= FAST_REMUX_MAX_BPS
+                return avgBps <= maxBps
         }
 
         /**
@@ -312,7 +337,6 @@ class AudioOptimizer(private val context: Context) {
                 audioDir: File,
                 currentPlayingPath: () -> String,
                 onProgress: (OptProgress) -> Unit,
-                isCancelled: () -> Boolean = { false },
         ): OptSummary {
                 val queue = ArrayDeque<File>()
                 val seen = HashSet<String>()
@@ -327,7 +351,7 @@ class AudioOptimizer(private val context: Context) {
                 var failed = 0
                 var savedTotal = 0L
 
-                while (queue.isNotEmpty() && !isCancelled()) {
+                while (queue.isNotEmpty()) {
                         val src = queue.removeFirst()
                         val res = optimizeSingleTrack(
                                 src = src,
@@ -337,11 +361,7 @@ class AudioOptimizer(private val context: Context) {
                                 savedBefore = savedTotal,
                                 currentPlayingPath = currentPlayingPath,
                                 onProgress = onProgress,
-                                isCancelled = isCancelled,
                         )
-                        if (isCancelled() && res.outcome == TrackOutcome.FAILED) {
-                                break
-                        }
                         doneCount++
                         when (res.outcome) {
                                 TrackOutcome.OPTIMIZED -> {
@@ -399,7 +419,6 @@ class AudioOptimizer(private val context: Context) {
                 savedBefore: Long,
                 currentPlayingPath: () -> String,
                 onProgress: (OptProgress) -> Unit,
-                isCancelled: () -> Boolean,
         ): TrackOptResult {
                 if (src.absolutePath == currentPlayingPath()) {
                         return TrackOptResult(TrackOutcome.SKIPPED_BUSY)
@@ -418,11 +437,7 @@ class AudioOptimizer(private val context: Context) {
                         ),
                 )
                 try {
-                        val ok = optimizeSourceToM4a(
-                                src,
-                                tmpM4a,
-                                isCancelled = isCancelled,
-                        ) { frac, written ->
+                        val ok = optimizeSourceToM4a(src, tmpM4a) { frac, written ->
                                 val live = estimateInFlightSavedBytes(
                                         oldSize,
                                         frac,
@@ -440,9 +455,6 @@ class AudioOptimizer(private val context: Context) {
                                 )
                         }
                         if (!ok) {
-                                return TrackOptResult(TrackOutcome.FAILED)
-                        }
-                        if (isCancelled()) {
                                 return TrackOptResult(TrackOutcome.FAILED)
                         }
                         if (src.absolutePath == currentPlayingPath()) {
@@ -475,8 +487,10 @@ class AudioOptimizer(private val context: Context) {
         ): TrackOptResult {
                 val title = src.nameWithoutExtension
                 val newSize = tmpM4a.length()
-                // 防负优化：压缩收益 < 5% 或反而变大时保留原文件并记录完成
-                if (newSize >= (oldSize * 95L) / 100L) {
+                // 防负优化：非高体积格式且压缩收益 < 5% 时保留原文件并记录完成
+                if (!isHeavyExt(src.extension) &&
+                        newSize >= (oldSize * 95L) / 100L
+                ) {
                         markOptimized(src)
                         onProgress(
                                 OptProgress(
@@ -603,8 +617,10 @@ private class PcmChunk(
 private class TranscodeSession(
         private val srcFile: File,
         private val dstM4a: File,
+        private val bitrateBps: Int,
+        private val startUs: Long,
+        private val endUs: Long,
         private val onTrackProgress: ((Float, Long) -> Unit)?,
-        private val isCancelled: () -> Boolean = { false },
 ) {
         private val extractor = MediaExtractor()
         private var decoder: MediaCodec? = null
@@ -637,9 +653,6 @@ private class TranscodeSession(
                                 return false
                         }
                         while (!encoderDone) {
-                                if (isCancelled()) {
-                                        return false
-                                }
                                 val progressed = stepPipeline()
                                 if (!progressed && !encoderDone) {
                                         Thread.sleep(1L)
@@ -666,6 +679,16 @@ private class TranscodeSession(
                 val inFmt = extractor.getTrackFormat(trackIdx)
                 val mime = inFmt.getString(MediaFormat.KEY_MIME) ?: return false
                 durUs = inFmt.getLongOrDefault(MediaFormat.KEY_DURATION, 0L)
+                if (startUs > 0L) {
+                        extractor.seekTo(
+                                startUs,
+                                MediaExtractor.SEEK_TO_CLOSEST_SYNC,
+                        )
+                }
+                val effectiveEnd = if (endUs > startUs) endUs else durUs
+                if (effectiveEnd > startUs) {
+                        durUs = effectiveEnd - startUs
+                }
                 sampleRate = inFmt.getIntegerOrDefault(
                         MediaFormat.KEY_SAMPLE_RATE,
                         44100,
@@ -718,7 +741,7 @@ private class TranscodeSession(
                 )
                 encFmt.setInteger(
                         MediaFormat.KEY_BIT_RATE,
-                        AudioOptimizer.TARGET_BITRATE_BPS,
+                        bitrateBps,
                 )
                 encFmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768)
 
@@ -746,7 +769,8 @@ private class TranscodeSession(
                         }
                         val ibuf = dec.getInputBuffer(inIdx) ?: break
                         val n = extractor.readSampleData(ibuf, 0)
-                        if (n < 0) {
+                        val samplePts = extractor.sampleTime
+                        if (n < 0 || (endUs > 0L && samplePts >= endUs)) {
                                 dec.queueInputBuffer(
                                         inIdx,
                                         0,
@@ -756,7 +780,7 @@ private class TranscodeSession(
                                 )
                                 extractorDone = true
                         } else {
-                                val pts = extractor.sampleTime.coerceAtLeast(0L)
+                                val pts = samplePts.coerceAtLeast(0L)
                                 dec.queueInputBuffer(inIdx, 0, n, pts, 0)
                                 extractor.advance()
                         }
@@ -978,12 +1002,19 @@ private fun remuxAudioTrack(
         inFmt: MediaFormat,
         dstM4a: File,
         durUs: Long,
+        startUs: Long,
+        endUs: Long,
         onTrackProgress: ((Float, Long) -> Unit)?,
-        isCancelled: () -> Boolean,
 ): Boolean {
         var muxer: MediaMuxer? = null
         return try {
                 extractor.selectTrack(trackIdx)
+                if (startUs > 0L) {
+                        extractor.seekTo(
+                                startUs,
+                                MediaExtractor.SEEK_TO_CLOSEST_SYNC,
+                        )
+                }
                 muxer = MediaMuxer(
                         dstM4a.absolutePath,
                         MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
@@ -998,22 +1029,28 @@ private fun remuxAudioTrack(
                 val info = MediaCodec.BufferInfo()
                 var lastReportMs = 0L
                 var muxedBytes = 0L
+                var basePts = -1L
+                val spanUs = if (endUs > startUs) endUs - startUs else durUs
 
                 while (true) {
-                        if (isCancelled()) {
-                                return false
-                        }
                         val size = extractor.readSampleData(buf, 0)
                         if (size < 0) {
                                 break
                         }
-                        val pts = extractor.sampleTime.coerceAtLeast(0L)
-                        info.set(0, size, pts, extractor.sampleFlags)
+                        val rawPts = extractor.sampleTime.coerceAtLeast(0L)
+                        if (endUs > 0L && rawPts >= endUs) {
+                                break
+                        }
+                        if (basePts < 0L) {
+                                basePts = rawPts
+                        }
+                        val relPts = (rawPts - basePts).coerceAtLeast(0L)
+                        info.set(0, size, relPts, extractor.sampleFlags)
                         muxer.writeSampleData(muxTrack, buf, info)
                         muxedBytes += size
                         lastReportMs = maybeReportRemux(
-                                pts,
-                                durUs,
+                                relPts,
+                                spanUs,
                                 muxedBytes,
                                 lastReportMs,
                                 onTrackProgress,
@@ -1021,7 +1058,7 @@ private fun remuxAudioTrack(
                         extractor.advance()
                 }
                 muxer.stop()
-                true
+                muxedBytes > 0L
         } catch (_: Exception) {
                 false
         } finally {
@@ -1060,57 +1097,14 @@ private fun downmixIfNeeded(
         val out = ByteArray(frames * dstCh * 2)
         val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
         val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
-        val gain = 0.7071f
         for (f in 0 until frames) {
                 val base = f * srcCh * 2
-                fun ch(index: Int): Float {
-                        if (index >= srcCh) {
-                                return 0f
-                        }
-                        return inBuf.getShort(base + index * 2).toFloat()
-                }
-                var l = ch(0)
-                var r = ch(1)
-                when (srcCh) {
-                        3 -> {
-                                val mid = ch(2) * gain
-                                l += mid
-                                r += mid
-                        }
-                        4 -> {
-                                l += ch(2) * gain
-                                r += ch(3) * gain
-                        }
-                        5 -> {
-                                val mid = ch(2) * gain
-                                l += mid + ch(3) * gain
-                                r += mid + ch(4) * gain
-                        }
-                        6 -> {
-                                // FL FR FC LFE BL BR：LFE 忽略，中置与环绕按 -3dB 下混
-                                val mid = ch(2) * gain
-                                l += mid + ch(4) * gain
-                                r += mid + ch(5) * gain
-                        }
-                        else -> {
-                                val mid = if (srcCh >= 3) ch(2) * gain else 0f
-                                l += mid
-                                r += mid
-                                var idx = if (srcCh >= 6) 4 else 3
-                                while (idx + 1 < srcCh) {
-                                        l += ch(idx) * gain
-                                        r += ch(idx + 1) * gain
-                                        idx += 2
-                                }
-                        }
-                }
-                val li = l.toInt().coerceIn(-32768, 32767)
-                val ri = r.toInt().coerceIn(-32768, 32767)
-                if (dstCh == 1) {
-                        outBuf.putShort(((li + ri) / 2).toShort())
-                } else {
-                        outBuf.putShort(li.toShort())
-                        outBuf.putShort(ri.toShort())
+                val l = inBuf.getShort(base).toInt().coerceIn(-32768, 32767)
+                outBuf.putShort(l.toShort())
+                if (dstCh == 2) {
+                        val r = inBuf.getShort(base + 2).toInt()
+                                .coerceIn(-32768, 32767)
+                        outBuf.putShort(r.toShort())
                 }
         }
         return out
@@ -1132,60 +1126,23 @@ private fun MediaFormat.getLongOrDefault(key: String, default: Long): Long {
         return if (containsKey(key)) getLong(key) else default
 }
 
+private fun isHeavyExt(ext: String): Boolean {
+        val low = ext.lowercase()
+        return low == "flac" || low == "wav" || low == "ogg" || low == "opus"
+}
+
 private fun moveReplace(src: File, dst: File): Boolean {
-        if (!src.isFile) {
+        if (dst.exists() && !dst.delete()) {
                 return false
         }
-        val dir = dst.parentFile ?: return false
-        if (!dir.exists() && !dir.mkdirs()) {
-                return false
+        if (src.renameTo(dst)) {
+                return true
         }
-        val token = UUID.randomUUID().toString().take(8)
-        val staged = File(dir, ".lumi_stage_$token.m4a")
-        val backup = File(dir, ".lumi_old_$token.m4a")
-        val moved = src.renameTo(staged)
-        if (!moved) {
-                val copied = runCatching {
-                        src.inputStream().use { ins ->
-                                staged.outputStream().use { out ->
-                                        ins.copyTo(out)
-                                }
-                        }
-                        staged.isFile &&
-                                staged.length() >= AudioOptimizer.MIN_VALID_BYTES
-                }.getOrDefault(false)
-                if (!copied) {
-                        staged.delete()
-                        return false
+        return runCatching {
+                src.inputStream().use { ins ->
+                        dst.outputStream().use { out -> ins.copyTo(out) }
                 }
-        }
-        if (!staged.isFile ||
-                staged.length() < AudioOptimizer.MIN_VALID_BYTES
-        ) {
-                staged.delete()
-                return false
-        }
-        val hadDst = dst.exists()
-        if (hadDst && !dst.renameTo(backup)) {
-                // 无法备份时依赖 POSIX rename 原子覆盖
-                if (!staged.renameTo(dst)) {
-                        staged.delete()
-                        return false
-                }
-        } else {
-                if (!staged.renameTo(dst)) {
-                        if (hadDst) {
-                                backup.renameTo(dst)
-                        }
-                        staged.delete()
-                        return false
-                }
-                if (hadDst) {
-                        backup.delete()
-                }
-        }
-        if (!moved) {
                 src.delete()
-        }
-        return dst.isFile && dst.length() >= AudioOptimizer.MIN_VALID_BYTES
+                dst.isFile && dst.length() >= AudioOptimizer.MIN_VALID_BYTES
+        }.getOrDefault(false)
 }

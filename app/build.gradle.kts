@@ -35,8 +35,8 @@ android {
     applicationId = "dev.lumigtk.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 9
-    versionName = "1.2.0"
+    versionCode = 10
+    versionName = "1.3.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -58,8 +58,11 @@ android {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.findByName("release")
-        ?: signingConfigs.getByName("debug")
+      signingConfig = if (keystorePropsFile.exists()) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debug")
+      }
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro",

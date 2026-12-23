@@ -5,6 +5,8 @@ import android.content.Context
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import dev.lumigtk.app.data.AudioOptimizer
+import dev.lumigtk.app.data.CoverStore
+import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.TrackLibrary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +24,8 @@ import java.util.UUID
 class VideoImporter(
         private val context: Context,
         private val optimizer: AudioOptimizer = AudioOptimizer(context),
+        private val coverStore: CoverStore = CoverStore(context),
+        private val lyricsManager: LyricsManager = LyricsManager(context),
 ) {
         @Volatile
         private var engineReady = false
@@ -79,12 +83,14 @@ class VideoImporter(
         }
 
         /**
-         * 执行完整导入流程：解析短链 -> 下载音频 -> 转码紧凑 M4A -> 原子落盘曲库。
+         * 执行完整导入流程：解析短链 -> 下载音频/封面/可选字幕 -> 裁剪并转码紧凑 M4A -> 原子落盘曲库。
          */
         suspend fun importUrl(
                 rawUrl: String,
                 audioDir: File,
                 cookiesFile: File?,
+                startSec: Double = -1.0,
+                endSec: Double = -1.0,
                 onProgress: (Float, String) -> Unit,
         ): ImportResult = withContext(Dispatchers.IO) {
                 val id = UUID.randomUUID().toString().take(8)
@@ -96,6 +102,8 @@ class VideoImporter(
                                 audioDir = audioDir,
                                 workDir = workDir,
                                 cookiesFile = cookiesFile,
+                                startSec = startSec,
+                                endSec = endSec,
                                 onProgress = onProgress,
                         )
                 } catch (e: CancellationException) {
@@ -112,6 +120,8 @@ class VideoImporter(
                 audioDir: File,
                 workDir: File,
                 cookiesFile: File?,
+                startSec: Double,
+                endSec: Double,
                 onProgress: (Float, String) -> Unit,
         ): ImportResult {
                 onProgress(0.02f, "初始化导入组件")
@@ -124,18 +134,50 @@ class VideoImporter(
                 val template = File(workDir, "%(title).60s [%(id)s].%(ext)s")
                         .absolutePath
                 val req = buildDownloadRequest(resolved, template, cookiesFile)
-                YoutubeDL.getInstance().execute(req, "lumi_import") { pct, _, line ->
-                        reportDownloadProgress(pct, line, onProgress)
+                runCatching {
+                        YoutubeDL.getInstance().execute(req, "lumi_import") {
+                                pct, _, line ->
+                                reportDownloadProgress(pct, line, onProgress)
+                        }
+                }.onFailure { err ->
+                        // 若已下载到音频但仅因字幕获取报错，仍继续提交音频
+                        if (findProducedMedia(workDir) == null) {
+                                throw err
+                        }
                 }
 
                 onProgress(0.88f, "优化音频体积")
                 val produced = findProducedMedia(workDir)
                         ?: return ImportResult(false, "下载完成，但未找到生成的媒体文件")
                 val title = extractTrackTitle(produced.name)
-                val saved = commitImportedAudio(produced, audioDir, workDir, title)
-                        ?: return ImportResult(false, "音频封装或写入曲库失败")
+                val saved = commitImportedAudio(
+                        produced = produced,
+                        audioDir = audioDir,
+                        workDir = workDir,
+                        title = title,
+                        startSec = startSec,
+                        endSec = endSec,
+                ) ?: return ImportResult(false, "音频封装或写入曲库失败")
+                attachDownloadedExtras(workDir, saved.name)
                 onProgress(1.0f, "导入完成")
                 return ImportResult(true, "已导入: $title", saved.absolutePath)
+        }
+
+        private fun attachDownloadedExtras(workDir: File, trackFileName: String) {
+                val files = workDir.listFiles()?.filter { it.isFile && it.length() > 0L }
+                        ?: return
+                val thumb = files.firstOrNull { f ->
+                        f.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp")
+                }
+                if (thumb != null) {
+                        coverStore.setAutoCover(trackFileName, thumb)
+                }
+                val sub = files.firstOrNull { f ->
+                        f.extension.lowercase() in setOf("srt", "vtt")
+                }
+                if (sub != null) {
+                        lyricsManager.convertSrtToLrc(sub, trackFileName)
+                }
         }
 
         private fun commitImportedAudio(
@@ -143,12 +185,18 @@ class VideoImporter(
                 audioDir: File,
                 workDir: File,
                 title: String,
+                startSec: Double,
+                endSec: Double,
         ): File? {
                 audioDir.mkdirs()
                 val dstM4a = TrackLibrary.uniqueAudioFile(audioDir, title, "m4a")
                 val tmpM4a = File(workDir, "opt_out.m4a")
-                if (optimizer.optimizeSourceToM4a(produced, tmpM4a) &&
-                        moveFile(tmpM4a, dstM4a)
+                if (optimizer.optimizeSourceToM4a(
+                                srcFile = produced,
+                                dstM4a = tmpM4a,
+                                startSec = startSec,
+                                endSec = endSec,
+                        ) && moveFile(tmpM4a, dstM4a)
                 ) {
                         optimizer.markOptimized(dstM4a)
                         return dstM4a
@@ -189,9 +237,11 @@ class VideoImporter(
 
         private fun findProducedMedia(workDir: File): File? {
                 val files = workDir.listFiles()?.filter {
+                        val ext = it.extension.lowercase()
                         it.isFile && it.length() > 0L &&
                                 !it.name.endsWith(".part") &&
-                                !it.name.endsWith(".ytdl")
+                                !it.name.endsWith(".ytdl") &&
+                                ext !in setOf("jpg", "jpeg", "png", "webp", "srt", "vtt", "lrc", "json")
                 } ?: return null
                 return files.firstOrNull {
                         it.extension.equals("m4a", ignoreCase = true)
@@ -214,10 +264,10 @@ class VideoImporter(
         }
 
         private fun resolveShortLink(url: String): String {
-                var current = upgradeHttpToHttps(url)
-                if (!isShortLink(current)) {
-                        return current
+                if (!isShortLink(url)) {
+                        return url
                 }
+                var current = url
                 repeat(5) {
                         val next = resolveSingleHop(current) ?: return current
                         current = next
@@ -226,19 +276,18 @@ class VideoImporter(
         }
 
         private fun resolveSingleHop(current: String): String? {
-                val requestUrl = upgradeHttpToHttps(current)
-                val conn = openNoRedirectConn(requestUrl) ?: return null
+                val conn = openNoRedirectConn(current) ?: return null
                 try {
                         if (conn.responseCode !in 300..399) {
                                 return null
                         }
                         val loc = conn.getHeaderField("Location") ?: return null
-                        val nextUrl = URL(URL(requestUrl), loc)
+                        val nextUrl = URL(URL(current), loc)
                         val proto = nextUrl.protocol.lowercase()
                         if (proto != "http" && proto != "https") {
                                 return null
                         }
-                        val nextStr = upgradeHttpToHttps(nextUrl.toString())
+                        val nextStr = nextUrl.toString()
                         return if (isSupportedUrl(nextStr)) nextStr else null
                 } catch (_: Exception) {
                         return null
@@ -247,17 +296,9 @@ class VideoImporter(
                 }
         }
 
-        private fun upgradeHttpToHttps(url: String): String {
-                return if (url.startsWith("http://", ignoreCase = true)) {
-                        "https://" + url.substring(7)
-                } else {
-                        url
-                }
-        }
-
         private fun openNoRedirectConn(url: String): HttpURLConnection? {
                 return runCatching {
-                        val c = URL(upgradeHttpToHttps(url)).openConnection() as HttpURLConnection
+                        val c = URL(url).openConnection() as HttpURLConnection
                         c.instanceFollowRedirects = false
                         c.connectTimeout = 10_000
                         c.readTimeout = 10_000
@@ -276,8 +317,13 @@ class VideoImporter(
                         req.addOption("--no-playlist")
                         req.addOption("--newline")
                         req.addOption("--no-colors")
-                        // 优先直接下载纯音频流（M4A/AAC），无需 FFmpeg 合并视频流
+                        // 优先直接下载纯音频流（M4A/AAC），同步抓取视频封面与可选字幕
                         req.addOption("-f", "ba[ext=m4a]/ba[acodec^=mp4a]/ba/b")
+                        req.addOption("--write-thumbnail")
+                        req.addOption("--write-subs")
+                        req.addOption("--write-auto-subs")
+                        req.addOption("--sub-langs", "zh-Hans,zh-CN,zh,ja,en")
+                        req.addOption("--sub-format", "srt/vtt/best")
                         req.addOption("-o", outputTemplate)
                         if (cookiesFile != null && cookiesFile.isFile &&
                                 cookiesFile.length() > 0L

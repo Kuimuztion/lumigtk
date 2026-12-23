@@ -1,6 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -25,22 +33,32 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -48,6 +66,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -61,6 +81,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -78,7 +99,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
+import dev.lumigtk.app.data.LyricsManager
+import dev.lumigtk.app.model.AppPage
+import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlayMode
+import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.LumiUiState
@@ -87,22 +112,46 @@ import dev.lumigtk.app.theme.MonetPalette
 import java.io.File
 
 /**
- * LumiGTK 主界面：全屏壁纸 + 半透明顶栏 + 20dp 曲库卡片 +
- * 24dp M3 Expressive 底部播放卡片（波浪进度条、正圆播放键、M3 模式浮层菜单）。
+ * LumiGTK Android v1.3.0 主界面（与 Windows v1.3.0 功能和无框通透视觉 1:1 对齐）：
+ * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ Shared-Axis 页面过渡；
+ * - 列表区与底栏取消多余厚重外框模版，令壁纸完整通透呈现；
+ * - 全列表圆形封面头像 + 实时搜索 + 长按三点拖动排序；
+ * - 点击底栏封面头像或当前歌词行自底向上丝滑展开全屏沉浸播放页。
  */
 @Composable
 fun LumiAppScreen(
         state: LumiUiState,
         onReadClipboard: () -> String,
-        onImportText: (String) -> Boolean,
+        onImportText: (String, Double, Double) -> Boolean,
         onPickLocalAudio: () -> Unit,
         onPickWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
+        onPickTrackCover: (TrackItem) -> Unit,
+        onClearTrackCover: (TrackItem) -> Unit,
+        onPickPlaylistCover: (PlaylistItem) -> Unit,
+        onPickHomeCardCover: (HomeCardKind) -> Unit,
+        onClearHomeCardCover: (HomeCardKind) -> Unit,
+        onPickLyricsFile: (TrackItem) -> Unit,
+        onFetchOnlineLyrics: (TrackItem) -> Unit,
+        onClearLyrics: (TrackItem) -> Unit,
         onImportCookies: () -> Unit,
         onClearCookies: () -> Unit,
         onUpdateYtdl: () -> Unit,
-        onPlayTrackAt: (Int) -> Unit,
-        onReorderTracks: (Int, Int) -> Unit,
+        onNavigate: (AppPage, String) -> Unit,
+        onNavigateBack: () -> Unit,
+        onOpenNowPlaying: () -> Unit,
+        onCloseNowPlaying: () -> Unit,
+        onSearchQueryChange: (String) -> Unit,
+        onToggleShowLyrics: () -> Unit,
+        onPlayInScope: (List<TrackItem>, Int) -> Unit,
+        onReorderLibrary: (Int, Int) -> Unit,
+        onReorderPlaylist: (String, Int, Int) -> Unit,
+        onCreatePlaylist: (String) -> Unit,
+        onRenamePlaylist: (String, String) -> Unit,
+        onDeletePlaylist: (String) -> Unit,
+        onAddTracksToPlaylist: (String, List<String>) -> Unit,
+        onRemoveTrackFromPlaylist: (String, String) -> Unit,
+        onToggleFavorite: (TrackItem) -> Unit,
         onTogglePlay: () -> Unit,
         onPrev: () -> Unit,
         onNext: () -> Unit,
@@ -112,11 +161,17 @@ fun LumiAppScreen(
         onDarkModeChange: (Boolean) -> Unit,
         onSeedSelect: (RgbColor) -> Unit,
         onAlphaChange: (Float) -> Unit,
+        onCoverDynamicColorChange: (Boolean) -> Unit,
+        onNowPlayingBlurBgChange: (Boolean) -> Unit,
+        onCoverVinylSpinChange: (Boolean) -> Unit,
+        onWavyRingEnabledChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
-        onAutoOptimizeChange: (Boolean) -> Unit,
+        onRememberPlaybackChange: (Boolean) -> Unit,
         onSpeedChange: (Float) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
+        onOptimizeAudioChange: (Boolean) -> Unit,
+        onAudioBitrateChange: (Int) -> Unit,
         onOpenAudioDir: () -> Unit,
         onRefreshCacheSize: () -> Unit,
         onClearTempCache: () -> Unit,
@@ -133,41 +188,89 @@ fun LumiAppScreen(
         val scheme = remember(basePal, state.settings.darkMode) {
                 basePal.toColorScheme(state.settings.darkMode)
         }
-        // 使用 lambda 推迟到绘制阶段读取透明度，拖动滑块时整树零重组
         val previewAlpha = remember(state.settings.panelAlpha) {
                 mutableFloatStateOf(state.settings.panelAlpha)
         }
         val alphaProvider = remember(previewAlpha) {
                 { previewAlpha.floatValue.coerceIn(0.3f, 1.0f) }
         }
+
         var showSettings by remember { mutableStateOf(false) }
         var showImportDialog by remember { mutableStateOf(false) }
+        var showNewPlaylistDialog by remember { mutableStateOf(false) }
         var actionTrack by remember { mutableStateOf<TrackItem?>(null) }
-        var renameTarget by remember { mutableStateOf<TrackItem?>(null) }
-        var deleteTarget by remember { mutableStateOf<TrackItem?>(null) }
+        var pickPlaylistForTrack by remember { mutableStateOf<TrackItem?>(null) }
+        var addTracksTargetPlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
+        var actionPlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
+        var renamePlaylistTarget by remember { mutableStateOf<PlaylistItem?>(null) }
+        var deletePlaylistTarget by remember { mutableStateOf<PlaylistItem?>(null) }
+        var actionHomeCard by remember { mutableStateOf<HomeCardKind?>(null) }
+        var renameTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
+        var deleteTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
+
+        val activePlaylist = remember(state.playlists, state.activePlaylistId) {
+                state.playlists.firstOrNull { it.id == state.activePlaylistId }
+        }
 
         MaterialTheme(colorScheme = scheme) {
-                LumiMainLayout(
-                        state = state,
-                        pal = basePal,
-                        alphaProvider = alphaProvider,
-                        onOpenSettings = { showSettings = true },
-                        onQuickImport = {
-                                if (!onImportText(onReadClipboard())) {
-                                        showImportDialog = true
-                                }
-                        },
-                        onOpenImportDialog = { showImportDialog = true },
-                        onPlayTrackAt = onPlayTrackAt,
-                        onReorderTracks = onReorderTracks,
-                        onOpenTrackMenu = { actionTrack = it },
-                        onTogglePlay = onTogglePlay,
-                        onPrev = onPrev,
-                        onNext = onNext,
-                        onSeekMute = onSeekMute,
-                        onSeekTo = onSeekTo,
-                        onPlayModeChange = onPlayModeChange,
-                )
+                Box(modifier = Modifier.fillMaxSize()) {
+                        LumiMainScaffold(
+                                state = state,
+                                activePlaylist = activePlaylist,
+                                pal = basePal,
+                                alphaProvider = alphaProvider,
+                                onOpenSettings = { showSettings = true },
+                                onNavigateBack = onNavigateBack,
+                                onNavigate = onNavigate,
+                                onQuickImport = {
+                                        if (!onImportText(onReadClipboard(), -1.0, -1.0)) {
+                                                showImportDialog = true
+                                        }
+                                },
+                                onOpenImportDialog = { showImportDialog = true },
+                                onOpenHomeCardMenu = { actionHomeCard = it },
+                                onOpenNewPlaylist = { showNewPlaylistDialog = true },
+                                onOpenPlaylistMenu = { actionPlaylist = it },
+                                onPickPlaylistCover = onPickPlaylistCover,
+                                onOpenAddTracksToPlaylist = {
+                                        addTracksTargetPlaylist = it
+                                },
+                                onSearchQueryChange = onSearchQueryChange,
+                                onPlayInScope = onPlayInScope,
+                                onReorderLibrary = onReorderLibrary,
+                                onReorderPlaylist = onReorderPlaylist,
+                                onOpenTrackMenu = { actionTrack = it },
+                                onOpenNowPlaying = onOpenNowPlaying,
+                                onTogglePlay = onTogglePlay,
+                                onPrev = onPrev,
+                                onNext = onNext,
+                                onSeekMute = onSeekMute,
+                                onSeekTo = onSeekTo,
+                                onPlayModeChange = onPlayModeChange,
+                        )
+
+                        // 全屏沉浸播放页（独立封面 Monet 色板，绝不影响下方主页配色）
+                        NowPlayingOverlay(
+                                visible = state.nowPlayingOpen,
+                                state = state,
+                                basePal = basePal,
+                                onClose = onCloseNowPlaying,
+                                onOpenSettings = { showSettings = true },
+                                onChangeCover = onPickTrackCover,
+                                onToggleFavorite = onToggleFavorite,
+                                onTogglePlay = onTogglePlay,
+                                onPrev = onPrev,
+                                onNext = onNext,
+                                onSeekMute = onSeekMute,
+                                onSeekTo = onSeekTo,
+                                onPlayModeChange = onPlayModeChange,
+                                onSpeedChange = onSpeedChange,
+                                onToggleLyrics = onToggleShowLyrics,
+                                onImportLyrics = onPickLyricsFile,
+                                onFetchOnlineLyrics = onFetchOnlineLyrics,
+                                onClearLyrics = onClearLyrics,
+                        )
+                }
 
                 if (showSettings) {
                         val totalBytes = remember(state.tracks) {
@@ -195,11 +298,16 @@ fun LumiAppScreen(
                                         previewAlpha.floatValue = v
                                         onAlphaChange(v)
                                 },
+                                onCoverDynamicColorChange = onCoverDynamicColorChange,
+                                onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
+                                onCoverVinylSpinChange = onCoverVinylSpinChange,
+                                onWavyRingEnabledChange = onWavyRingEnabledChange,
                                 onAutoplayChange = onAutoplayChange,
-                                onAutoOptimizeChange = onAutoOptimizeChange,
-                                onSpeedChange = onSpeedChange,
+                                onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
+                                onOptimizeAudioChange = onOptimizeAudioChange,
+                                onAudioBitrateChange = onAudioBitrateChange,
                                 onImportLocalAudio = {
                                         showSettings = false
                                         onPickLocalAudio()
@@ -213,45 +321,194 @@ fun LumiAppScreen(
                         )
                 }
 
-                LumiOverlayDialogs(
-                        pal = basePal,
-                        showImportDialog = showImportDialog,
-                        actionTrack = actionTrack,
-                        renameTarget = renameTarget,
-                        deleteTarget = deleteTarget,
-                        onReadClipboard = onReadClipboard,
-                        onImportText = onImportText,
-                        onPickLocalAudio = onPickLocalAudio,
-                        onDismissImport = { showImportDialog = false },
-                        onDismissAction = { actionTrack = null },
-                        onRequestRename = { renameTarget = it },
-                        onShareTrack = onShareTrack,
-                        onRequestDelete = { deleteTarget = it },
-                        onConfirmRename = { trk, name ->
-                                onRenameTrack(trk, name)
-                                renameTarget = null
-                        },
-                        onDismissRename = { renameTarget = null },
-                        onConfirmDelete = { trk ->
-                                onDeleteTrack(trk)
-                                deleteTarget = null
-                        },
-                        onDismissDelete = { deleteTarget = null },
-                )
+                if (showImportDialog) {
+                        ImportLinkDialog(
+                                initialText = "",
+                                pal = basePal,
+                                onReadClipboard = onReadClipboard,
+                                onConfirmUrl = { txt, st, en ->
+                                        if (onImportText(txt, st, en)) {
+                                                showImportDialog = false
+                                        }
+                                },
+                                onPickLocalAudio = onPickLocalAudio,
+                                onDismiss = { showImportDialog = false },
+                        )
+                }
+
+                if (showNewPlaylistDialog) {
+                        NameInputDialog(
+                                title = "新建歌单",
+                                initialValue = "",
+                                placeholder = "输入歌单名称",
+                                confirmLabel = "创建",
+                                pal = basePal,
+                                onConfirm = { name ->
+                                        onCreatePlaylist(name)
+                                        showNewPlaylistDialog = false
+                                },
+                                onDismiss = { showNewPlaylistDialog = false },
+                        )
+                }
+
+                actionTrack?.let { trk ->
+                        val fn = File(trk.path).name
+                        val inPl = if (state.page == AppPage.PLAYLIST_DETAIL) {
+                                activePlaylist
+                        } else {
+                                null
+                        }
+                        TrackActionSheet(
+                                track = trk,
+                                isFavorite = fn in state.favorites,
+                                inPlaylistName = inPl?.name,
+                                pal = basePal,
+                                onAddToPlaylist = { pickPlaylistForTrack = trk },
+                                onToggleFavorite = { onToggleFavorite(trk) },
+                                onChangeCover = { onPickTrackCover(trk) },
+                                onRestoreCover = { onClearTrackCover(trk) },
+                                onImportLyrics = { onPickLyricsFile(trk) },
+                                onFetchOnlineLyrics = { onFetchOnlineLyrics(trk) },
+                                onRemoveFromPlaylist = inPl?.let { pl ->
+                                        { onRemoveTrackFromPlaylist(pl.id, fn) }
+                                },
+                                onRename = { renameTrackTarget = trk },
+                                onShare = { onShareTrack(trk) },
+                                onDelete = { deleteTrackTarget = trk },
+                                onDismiss = { actionTrack = null },
+                        )
+                }
+
+                pickPlaylistForTrack?.let { trk ->
+                        PickPlaylistDialog(
+                                track = trk,
+                                playlists = state.playlists,
+                                pal = basePal,
+                                onSelectPlaylist = { pl ->
+                                        onAddTracksToPlaylist(
+                                                pl.id,
+                                                listOf(File(trk.path).name),
+                                        )
+                                },
+                                onCreateNew = { showNewPlaylistDialog = true },
+                                onDismiss = { pickPlaylistForTrack = null },
+                        )
+                }
+
+                addTracksTargetPlaylist?.let { pl ->
+                        AddTracksToPlaylistDialog(
+                                playlist = pl,
+                                allTracks = state.tracks,
+                                trackCovers = state.trackCovers,
+                                pal = basePal,
+                                onConfirm = { names ->
+                                        onAddTracksToPlaylist(pl.id, names)
+                                },
+                                onDismiss = { addTracksTargetPlaylist = null },
+                        )
+                }
+
+                actionPlaylist?.let { pl ->
+                        PlaylistActionSheet(
+                                playlist = pl,
+                                pal = basePal,
+                                onRename = { renamePlaylistTarget = pl },
+                                onChangeCover = { onPickPlaylistCover(pl) },
+                                onDelete = { deletePlaylistTarget = pl },
+                                onDismiss = { actionPlaylist = null },
+                        )
+                }
+
+                renamePlaylistTarget?.let { pl ->
+                        NameInputDialog(
+                                title = "重命名歌单",
+                                initialValue = pl.name,
+                                placeholder = "输入新歌单名称",
+                                confirmLabel = "确定",
+                                pal = basePal,
+                                onConfirm = { name ->
+                                        onRenamePlaylist(pl.id, name)
+                                        renamePlaylistTarget = null
+                                },
+                                onDismiss = { renamePlaylistTarget = null },
+                        )
+                }
+
+                deletePlaylistTarget?.let { pl ->
+                        ConfirmDeleteDialog(
+                                title = "删除歌单",
+                                message = "确定要删除歌单“${pl.name}”吗？（不会删除曲库原音频）",
+                                pal = basePal,
+                                onConfirm = {
+                                        onDeletePlaylist(pl.id)
+                                        deletePlaylistTarget = null
+                                },
+                                onDismiss = { deletePlaylistTarget = null },
+                        )
+                }
+
+                actionHomeCard?.let { kind ->
+                        HomeCardActionSheet(
+                                kind = kind,
+                                pal = basePal,
+                                onChangeCover = { onPickHomeCardCover(kind) },
+                                onRestoreCover = { onClearHomeCardCover(kind) },
+                                onDismiss = { actionHomeCard = null },
+                        )
+                }
+
+                renameTrackTarget?.let { trk ->
+                        NameInputDialog(
+                                title = "重命名曲目",
+                                initialValue = trk.title,
+                                placeholder = "输入新曲目名称",
+                                confirmLabel = "确定",
+                                pal = basePal,
+                                onConfirm = { name ->
+                                        onRenameTrack(trk, name)
+                                        renameTrackTarget = null
+                                },
+                                onDismiss = { renameTrackTarget = null },
+                        )
+                }
+
+                deleteTrackTarget?.let { trk ->
+                        ConfirmDeleteDialog(
+                                title = "删除曲目",
+                                message = "确定要删除“${trk.title}”吗？此操作无法撤销。",
+                                pal = basePal,
+                                onConfirm = {
+                                        onDeleteTrack(trk)
+                                        deleteTrackTarget = null
+                                },
+                                onDismiss = { deleteTrackTarget = null },
+                        )
+                }
         }
 }
 
 @Composable
-private fun LumiMainLayout(
+private fun LumiMainScaffold(
         state: LumiUiState,
+        activePlaylist: PlaylistItem?,
         pal: MonetPalette,
         alphaProvider: () -> Float,
         onOpenSettings: () -> Unit,
+        onNavigateBack: () -> Unit,
+        onNavigate: (AppPage, String) -> Unit,
         onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
-        onPlayTrackAt: (Int) -> Unit,
-        onReorderTracks: (Int, Int) -> Unit,
+        onOpenHomeCardMenu: (HomeCardKind) -> Unit,
+        onOpenNewPlaylist: () -> Unit,
+        onOpenPlaylistMenu: (PlaylistItem) -> Unit,
+        onPickPlaylistCover: (PlaylistItem) -> Unit,
+        onOpenAddTracksToPlaylist: (PlaylistItem) -> Unit,
+        onSearchQueryChange: (String) -> Unit,
+        onPlayInScope: (List<TrackItem>, Int) -> Unit,
+        onReorderLibrary: (Int, Int) -> Unit,
+        onReorderPlaylist: (String, Int, Int) -> Unit,
         onOpenTrackMenu: (TrackItem) -> Unit,
+        onOpenNowPlaying: () -> Unit,
         onTogglePlay: () -> Unit,
         onPrev: () -> Unit,
         onNext: () -> Unit,
@@ -271,36 +528,129 @@ private fun LumiMainLayout(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                         )
+                        // 轻柔护眼遮罩：保留无框通透壁纸感，同时保障文字对比度
+                        Box(
+                                modifier = Modifier
+                                        .fillMaxSize()
+                                        .drawBehind {
+                                                val a = (1f - alphaProvider())
+                                                        .coerceIn(0f, 0.7f)
+                                                val overlayA = (0.58f - a * 0.45f)
+                                                        .coerceIn(0.18f, 0.62f)
+                                                drawRect(
+                                                        pal.surface.copy(
+                                                                alpha = overlayA,
+                                                        ),
+                                                )
+                                        },
+                        )
                 }
+
                 Column(modifier = Modifier.fillMaxSize()) {
                         TopBrandBar(
+                                page = state.page,
                                 pal = pal,
                                 alphaProvider = alphaProvider,
                                 importing = state.importState.importing,
                                 onOpenSettings = onOpenSettings,
+                                onNavigateBack = onNavigateBack,
                                 onQuickImport = onQuickImport,
                                 onOpenImportDialog = onOpenImportDialog,
                         )
-                        TrackListCard(
-                                tracks = state.tracks,
-                                currentPath = state.currentTrackPath,
-                                pal = pal,
-                                alphaProvider = alphaProvider,
-                                onPlayTrackAt = onPlayTrackAt,
-                                onReorderTracks = onReorderTracks,
-                                onOpenTrackMenu = onOpenTrackMenu,
+
+                        // M3 Shared-Axis 页面平滑切换（首页三大封面入口 / 歌单 / 收藏 / 曲库）
+                        AnimatedContent(
+                                targetState = Pair(state.page, state.activePlaylistId),
+                                transitionSpec = {
+                                        val forward = targetState.first.ordinal >=
+                                                initialState.first.ordinal
+                                        val dir = if (forward) 1 else -1
+                                        (slideInHorizontally(
+                                                tween(240, easing = FastOutSlowInEasing),
+                                        ) { it / 5 * dir } + fadeIn(tween(200)))
+                                                .togetherWith(
+                                                        slideOutHorizontally(
+                                                                tween(
+                                                                        200,
+                                                                        easing = FastOutSlowInEasing,
+                                                                ),
+                                                        ) { -it / 6 * dir } + fadeOut(tween(160)),
+                                                )
+                                },
+                                label = "pageTransition",
                                 modifier = Modifier
                                         .weight(1f)
-                                        .fillMaxWidth()
-                                        .padding(
-                                                horizontal = 14.dp,
-                                                vertical = 10.dp,
-                                        ),
-                        )
-                        BottomPlayerCard(
+                                        .fillMaxWidth(),
+                        ) { (page, _) ->
+                                when (page) {
+                                        AppPage.HOME -> HomeCardsPage(
+                                                state = state,
+                                                pal = pal,
+                                                onNavigate = onNavigate,
+                                                onOpenCardMenu = onOpenHomeCardMenu,
+                                        )
+                                        AppPage.PLAYLISTS -> PlaylistsOverviewPage(
+                                                playlists = state.playlists,
+                                                trackCovers = state.trackCovers,
+                                                pal = pal,
+                                                onOpenPlaylist = { pl ->
+                                                        onNavigate(
+                                                                AppPage.PLAYLIST_DETAIL,
+                                                                pl.id,
+                                                        )
+                                                },
+                                                onCreatePlaylist = onOpenNewPlaylist,
+                                                onPickPlaylistCover = onPickPlaylistCover,
+                                                onOpenPlaylistMenu = onOpenPlaylistMenu,
+                                        )
+                                        AppPage.PLAYLIST_DETAIL -> PlaylistDetailPage(
+                                                playlist = activePlaylist,
+                                                allTracks = state.tracks,
+                                                trackCovers = state.trackCovers,
+                                                currentPath = state.currentTrackPath,
+                                                pal = pal,
+                                                onPickCover = {
+                                                        activePlaylist?.let(onPickPlaylistCover)
+                                                },
+                                                onAddTracks = {
+                                                        activePlaylist?.let(
+                                                                onOpenAddTracksToPlaylist,
+                                                        )
+                                                },
+                                                onOpenPlaylistMenu = {
+                                                        activePlaylist?.let(onOpenPlaylistMenu)
+                                                },
+                                                onPlayInScope = onPlayInScope,
+                                                onReorder = { from, to ->
+                                                        activePlaylist?.let {
+                                                                onReorderPlaylist(it.id, from, to)
+                                                        }
+                                                },
+                                                onOpenTrackMenu = onOpenTrackMenu,
+                                        )
+                                        AppPage.FAVORITES -> FavoritesPage(
+                                                state = state,
+                                                pal = pal,
+                                                onSearchChange = onSearchQueryChange,
+                                                onPlayInScope = onPlayInScope,
+                                                onOpenTrackMenu = onOpenTrackMenu,
+                                        )
+                                        AppPage.LIBRARY -> LibraryPage(
+                                                state = state,
+                                                pal = pal,
+                                                onSearchChange = onSearchQueryChange,
+                                                onPlayInScope = onPlayInScope,
+                                                onReorderLibrary = onReorderLibrary,
+                                                onOpenTrackMenu = onOpenTrackMenu,
+                                        )
+                                }
+                        }
+
+                        // 无框通透底部播放栏：点击封面头像或当前歌词行自底向上展开全屏播放页
+                        FramelessBottomPlayer(
                                 state = state,
                                 pal = pal,
-                                alphaProvider = alphaProvider,
+                                onOpenNowPlaying = onOpenNowPlaying,
                                 onTogglePlay = onTogglePlay,
                                 onPrev = onPrev,
                                 onNext = onNext,
@@ -313,83 +663,29 @@ private fun LumiMainLayout(
 }
 
 @Composable
-private fun LumiOverlayDialogs(
-        pal: MonetPalette,
-        showImportDialog: Boolean,
-        actionTrack: TrackItem?,
-        renameTarget: TrackItem?,
-        deleteTarget: TrackItem?,
-        onReadClipboard: () -> String,
-        onImportText: (String) -> Boolean,
-        onPickLocalAudio: () -> Unit,
-        onDismissImport: () -> Unit,
-        onDismissAction: () -> Unit,
-        onRequestRename: (TrackItem) -> Unit,
-        onShareTrack: (TrackItem) -> Unit,
-        onRequestDelete: (TrackItem) -> Unit,
-        onConfirmRename: (TrackItem, String) -> Unit,
-        onDismissRename: () -> Unit,
-        onConfirmDelete: (TrackItem) -> Unit,
-        onDismissDelete: () -> Unit,
-) {
-        if (showImportDialog) {
-                ImportLinkDialog(
-                        initialText = "",
-                        pal = pal,
-                        onReadClipboard = onReadClipboard,
-                        onConfirmUrl = { txt ->
-                                if (onImportText(txt)) {
-                                        onDismissImport()
-                                }
-                        },
-                        onPickLocalAudio = onPickLocalAudio,
-                        onDismiss = onDismissImport,
-                )
-        }
-        actionTrack?.let { trk ->
-                TrackActionSheet(
-                        track = trk,
-                        pal = pal,
-                        onRename = { onRequestRename(trk) },
-                        onShare = { onShareTrack(trk) },
-                        onDelete = { onRequestDelete(trk) },
-                        onDismiss = onDismissAction,
-                )
-        }
-        renameTarget?.let { trk ->
-                RenameTrackDialog(
-                        track = trk,
-                        pal = pal,
-                        onConfirm = { name -> onConfirmRename(trk, name) },
-                        onDismiss = onDismissRename,
-                )
-        }
-        deleteTarget?.let { trk ->
-                DeleteTrackDialog(
-                        track = trk,
-                        pal = pal,
-                        onConfirm = { onConfirmDelete(trk) },
-                        onDismiss = onDismissDelete,
-                )
-        }
-}
-
-@Composable
 private fun TopBrandBar(
+        page: AppPage,
         pal: MonetPalette,
         alphaProvider: () -> Float,
         importing: Boolean,
         onOpenSettings: () -> Unit,
+        onNavigateBack: () -> Unit,
         onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
 ) {
+        val backLabel = when (page) {
+                AppPage.PLAYLIST_DETAIL -> "返回歌单"
+                AppPage.PLAYLISTS, AppPage.FAVORITES, AppPage.LIBRARY -> "返回首页"
+                AppPage.HOME -> ""
+        }
         Box(
                 modifier = Modifier
                         .fillMaxWidth()
                         .drawBehind {
                                 drawRect(
                                         pal.surfaceContainer.copy(
-                                                alpha = alphaProvider(),
+                                                alpha = (alphaProvider() * 0.72f)
+                                                        .coerceIn(0.20f, 0.85f),
                                         ),
                                 )
                         },
@@ -402,7 +698,34 @@ private fun TopBrandBar(
                                 .statusBarsPadding()
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                 ) {
-                        BrandSettingsTrigger(pal, onOpenSettings)
+                        if (page == AppPage.HOME) {
+                                BrandSettingsTrigger(pal, onOpenSettings)
+                        } else {
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier
+                                                .clip(CircleShape)
+                                                .clickable(onClick = onNavigateBack)
+                                                .padding(
+                                                        horizontal = 8.dp,
+                                                        vertical = 6.dp,
+                                                ),
+                                ) {
+                                        Icon(
+                                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                                contentDescription = backLabel,
+                                                tint = pal.onSurface,
+                                                modifier = Modifier.size(21.dp),
+                                        )
+                                        Text(
+                                                text = backLabel,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = pal.onSurface,
+                                        )
+                                }
+                        }
                         ImportActionPill(
                                 pal = pal,
                                 importing = importing,
@@ -458,7 +781,6 @@ private fun ImportActionPill(
         onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
 ) {
-        // 短按优先读取剪贴板一键导入，长按直接打开导入对话框
         Surface(
                 shape = CircleShape,
                 color = pal.primary,
@@ -493,6 +815,714 @@ private fun ImportActionPill(
         }
 }
 
+/* ---------- 1. 三大封面入口首页（歌单 / 收藏 / 曲库） ---------- */
+
+@Composable
+private fun HomeCardsPage(
+        state: LumiUiState,
+        pal: MonetPalette,
+        onNavigate: (AppPage, String) -> Unit,
+        onOpenCardMenu: (HomeCardKind) -> Unit,
+) {
+        val plFallback = remember(state.playlists, state.trackCovers) {
+                state.playlists.firstNotNullOfOrNull { pl ->
+                        pl.coverPath.ifEmpty {
+                                pl.trackNames.firstNotNullOfOrNull {
+                                        state.trackCovers[it]
+                                }
+                        }
+                }.orEmpty()
+        }
+        val favFallback = remember(state.favorites, state.trackCovers) {
+                state.favorites.firstNotNullOfOrNull { state.trackCovers[it] }
+                        .orEmpty()
+        }
+        val libFallback = remember(state.tracks, state.trackCovers) {
+                state.tracks.firstNotNullOfOrNull {
+                        state.trackCovers[File(it.path).name]
+                }.orEmpty()
+        }
+
+        Column(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+                HomeEntryCoverCard(
+                        kind = HomeCardKind.PLAYLISTS,
+                        title = "歌单",
+                        subtitle = "${state.playlists.size} 个自定义歌单",
+                        coverPath = state.homeCovers[HomeCardKind.PLAYLISTS]
+                                .orEmpty()
+                                .ifEmpty { plFallback },
+                        icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                        tint = pal.primaryContainer,
+                        onTint = pal.onPrimaryContainer,
+                        pal = pal,
+                        onClick = { onNavigate(AppPage.PLAYLISTS, "") },
+                        onOpenMenu = { onOpenCardMenu(HomeCardKind.PLAYLISTS) },
+                )
+                HomeEntryCoverCard(
+                        kind = HomeCardKind.FAVORITES,
+                        title = "收藏",
+                        subtitle = "${state.favorites.size} 首喜爱曲目",
+                        coverPath = state.homeCovers[HomeCardKind.FAVORITES]
+                                .orEmpty()
+                                .ifEmpty { favFallback },
+                        icon = Icons.Rounded.Favorite,
+                        tint = pal.tertiaryContainer,
+                        onTint = pal.onTertiaryContainer,
+                        pal = pal,
+                        onClick = { onNavigate(AppPage.FAVORITES, "") },
+                        onOpenMenu = { onOpenCardMenu(HomeCardKind.FAVORITES) },
+                )
+                HomeEntryCoverCard(
+                        kind = HomeCardKind.LIBRARY,
+                        title = "曲库",
+                        subtitle = "${state.tracks.size} 首本地曲目",
+                        coverPath = state.homeCovers[HomeCardKind.LIBRARY]
+                                .orEmpty()
+                                .ifEmpty { libFallback },
+                        icon = Icons.Rounded.LibraryMusic,
+                        tint = pal.secondaryContainer,
+                        onTint = pal.onSecondaryContainer,
+                        pal = pal,
+                        onClick = { onNavigate(AppPage.LIBRARY, "") },
+                        onOpenMenu = { onOpenCardMenu(HomeCardKind.LIBRARY) },
+                )
+        }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HomeEntryCoverCard(
+        kind: HomeCardKind,
+        title: String,
+        subtitle: String,
+        coverPath: String,
+        icon: ImageVector,
+        tint: Color,
+        onTint: Color,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+        onOpenMenu: () -> Unit,
+) {
+        val shape = RoundedCornerShape(24.dp)
+        val hasCover = coverPath.isNotEmpty() && File(coverPath).isFile
+
+        Box(
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .height(142.dp)
+                        .clip(shape)
+                        .background(tint.copy(alpha = 0.75f))
+                        .border(
+                                1.dp,
+                                pal.outlineVariant.copy(alpha = 0.42f),
+                                shape,
+                        )
+                        .combinedClickable(
+                                onClick = onClick,
+                                onLongClick = onOpenMenu,
+                        ),
+        ) {
+                if (hasCover) {
+                        AsyncImage(
+                                model = File(coverPath),
+                                contentDescription = title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                        )
+                        Box(
+                                modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                                Brush.verticalGradient(
+                                                        listOf(
+                                                                Color.Black.copy(alpha = 0.12f),
+                                                                Color.Black.copy(alpha = 0.68f),
+                                                        ),
+                                                ),
+                                        ),
+                        )
+                } else {
+                        Box(
+                                contentAlignment = Alignment.CenterEnd,
+                                modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(end = 26.dp),
+                        ) {
+                                Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = onTint.copy(alpha = 0.22f),
+                                        modifier = Modifier.size(84.dp),
+                                )
+                        }
+                }
+
+                // 右上角三点自定义入口封面按钮
+                Surface(
+                        onClick = onOpenMenu,
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = if (hasCover) 0.34f else 0.16f),
+                        contentColor = if (hasCover) Color.White else onTint,
+                        modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .size(34.dp),
+                ) {
+                        Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                        Icons.Rounded.MoreVert,
+                                        contentDescription = "${kind.label} 封面菜单",
+                                        modifier = Modifier.size(18.dp),
+                                )
+                        }
+                }
+
+                // 左下角标题与实时统计
+                Column(
+                        modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                ) {
+                        Text(
+                                text = title,
+                                color = if (hasCover) Color.White else onTint,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                                text = subtitle,
+                                color = if (hasCover) {
+                                        Color.White.copy(alpha = 0.84f)
+                                } else {
+                                        onTint.copy(alpha = 0.82f)
+                                },
+                                fontSize = 13.sp,
+                        )
+                }
+        }
+}
+
+/* ---------- 2. 歌单总览页 ---------- */
+
+@Composable
+private fun PlaylistsOverviewPage(
+        playlists: List<PlaylistItem>,
+        trackCovers: Map<String, String>,
+        pal: MonetPalette,
+        onOpenPlaylist: (PlaylistItem) -> Unit,
+        onCreatePlaylist: () -> Unit,
+        onPickPlaylistCover: (PlaylistItem) -> Unit,
+        onOpenPlaylistMenu: (PlaylistItem) -> Unit,
+) {
+        Column(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                ) {
+                        Text(
+                                text = "我的歌单 (${playlists.size})",
+                                color = pal.onSurface,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                        )
+                        Surface(
+                                onClick = onCreatePlaylist,
+                                shape = CircleShape,
+                                color = pal.primary,
+                                contentColor = pal.onPrimary,
+                        ) {
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(
+                                                horizontal = 14.dp,
+                                                vertical = 8.dp,
+                                        ),
+                                ) {
+                                        Icon(
+                                                Icons.Rounded.Add,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                                text = "添加新歌单",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                        )
+                                }
+                        }
+                }
+
+                if (playlists.isEmpty()) {
+                        Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth(),
+                        ) {
+                                Text(
+                                        text = "暂无歌单，点击右上角“添加新歌单”创建",
+                                        color = pal.onSurfaceVariant,
+                                        fontSize = 14.sp,
+                                        textAlign = TextAlign.Center,
+                                )
+                        }
+                        return
+                }
+
+                LazyColumn(
+                        contentPadding = PaddingValues(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                ) {
+                        items(playlists, key = { it.id }) { pl ->
+                                val cov = pl.coverPath.ifEmpty {
+                                        pl.trackNames.firstNotNullOfOrNull {
+                                                trackCovers[it]
+                                        }.orEmpty()
+                                }
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .clickable { onOpenPlaylist(pl) }
+                                                .padding(
+                                                        horizontal = 10.dp,
+                                                        vertical = 8.dp,
+                                                ),
+                                ) {
+                                        CircleCoverAvatar(
+                                                coverPath = cov,
+                                                size = 48.dp,
+                                                pal = pal,
+                                                onClick = { onPickPlaylistCover(pl) },
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                        text = pl.name,
+                                                        color = pal.onSurface,
+                                                        fontSize = 15.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                        text = "${pl.trackNames.size} 首曲目",
+                                                        color = pal.onSurfaceVariant,
+                                                        fontSize = 12.sp,
+                                                )
+                                        }
+                                        // 收口到右侧三点菜单（重命名 / 换封面 / 删除）
+                                        Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                        .size(38.dp)
+                                                        .clip(CircleShape)
+                                                        .clickable {
+                                                                onOpenPlaylistMenu(pl)
+                                                        },
+                                        ) {
+                                                Icon(
+                                                        Icons.Rounded.MoreVert,
+                                                        contentDescription = "歌单菜单",
+                                                        tint = pal.onSurfaceVariant,
+                                                        modifier = Modifier.size(20.dp),
+                                                )
+                                        }
+                                }
+                        }
+                }
+        }
+}
+
+/* ---------- 3. 歌单详情页 ---------- */
+
+@Composable
+private fun PlaylistDetailPage(
+        playlist: PlaylistItem?,
+        allTracks: List<TrackItem>,
+        trackCovers: Map<String, String>,
+        currentPath: String,
+        pal: MonetPalette,
+        onPickCover: () -> Unit,
+        onAddTracks: () -> Unit,
+        onOpenPlaylistMenu: () -> Unit,
+        onPlayInScope: (List<TrackItem>, Int) -> Unit,
+        onReorder: (Int, Int) -> Unit,
+        onOpenTrackMenu: (TrackItem) -> Unit,
+) {
+        if (playlist == null) {
+                Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.fillMaxSize(),
+                ) {
+                        Text("歌单不存在", color = pal.onSurfaceVariant)
+                }
+                return
+        }
+        val byName = remember(allTracks) {
+                allTracks.associateBy { File(it.path).name }
+        }
+        val scopedTracks = remember(playlist, byName) {
+                playlist.trackNames.mapNotNull { byName[it] }
+        }
+        val coverPath = playlist.coverPath.ifEmpty {
+                playlist.trackNames.firstNotNullOfOrNull { trackCovers[it] }.orEmpty()
+        }
+
+        Column(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                ) {
+                        CircleCoverAvatar(
+                                coverPath = coverPath,
+                                size = 54.dp,
+                                pal = pal,
+                                onClick = onPickCover,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                        text = playlist.name,
+                                        color = pal.onSurface,
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                        text = "共 ${scopedTracks.size} 首曲目",
+                                        color = pal.onSurfaceVariant,
+                                        fontSize = 12.sp,
+                                )
+                        }
+                        Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onOpenPlaylistMenu),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.MoreVert,
+                                        contentDescription = "歌单选项",
+                                        tint = pal.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp),
+                                )
+                        }
+                }
+
+                Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                ) {
+                        Surface(
+                                onClick = {
+                                        if (scopedTracks.isNotEmpty()) {
+                                                onPlayInScope(scopedTracks, 0)
+                                        }
+                                },
+                                enabled = scopedTracks.isNotEmpty(),
+                                shape = CircleShape,
+                                color = pal.primary,
+                                contentColor = pal.onPrimary,
+                        ) {
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(
+                                                horizontal = 16.dp,
+                                                vertical = 8.dp,
+                                        ),
+                                ) {
+                                        Icon(
+                                                Icons.Rounded.PlayArrow,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                                text = "播放全部",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                        )
+                                }
+                        }
+                        Surface(
+                                onClick = onAddTracks,
+                                shape = CircleShape,
+                                color = pal.secondaryContainer,
+                                contentColor = pal.onSecondaryContainer,
+                        ) {
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(
+                                                horizontal = 16.dp,
+                                                vertical = 8.dp,
+                                        ),
+                                ) {
+                                        Icon(
+                                                Icons.Rounded.Add,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(17.dp),
+                                        )
+                                        Text(
+                                                text = "添加歌曲",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                        )
+                                }
+                        }
+                }
+
+                FramelessTrackList(
+                        tracks = scopedTracks,
+                        trackCovers = trackCovers,
+                        currentPath = currentPath,
+                        emptyText = "歌单还没有歌曲，点击上方“+ 添加歌曲”从曲库直接挑选",
+                        pal = pal,
+                        allowDragReorder = true,
+                        onPlayTrackAt = { idx -> onPlayInScope(scopedTracks, idx) },
+                        onReorderTracks = onReorder,
+                        onOpenTrackMenu = onOpenTrackMenu,
+                        modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                )
+        }
+}
+
+/* ---------- 4. 我的收藏页 ---------- */
+
+@Composable
+private fun FavoritesPage(
+        state: LumiUiState,
+        pal: MonetPalette,
+        onSearchChange: (String) -> Unit,
+        onPlayInScope: (List<TrackItem>, Int) -> Unit,
+        onOpenTrackMenu: (TrackItem) -> Unit,
+) {
+        val byName = remember(state.tracks) {
+                state.tracks.associateBy { File(it.path).name }
+        }
+        val allFavs = remember(state.favorites, byName) {
+                state.favorites.mapNotNull { byName[it] }
+        }
+        val shown = remember(allFavs, state.searchQuery) {
+                val q = state.searchQuery.trim().lowercase()
+                if (q.isEmpty()) allFavs
+                else allFavs.filter { it.title.lowercase().contains(q) }
+        }
+
+        Column(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                        Text(
+                                text = "我的收藏 (${allFavs.size})",
+                                color = pal.onSurface,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                        )
+                        if (allFavs.isNotEmpty()) {
+                                Surface(
+                                        onClick = { onPlayInScope(allFavs, 0) },
+                                        shape = CircleShape,
+                                        color = pal.primary,
+                                        contentColor = pal.onPrimary,
+                                ) {
+                                        Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier.padding(
+                                                        horizontal = 14.dp,
+                                                        vertical = 7.dp,
+                                                ),
+                                        ) {
+                                                Icon(
+                                                        Icons.Rounded.PlayArrow,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(17.dp),
+                                                )
+                                                Text("播放全部", fontSize = 13.sp)
+                                        }
+                                }
+                        }
+                }
+                CompactSearchBar(
+                        query = state.searchQuery,
+                        placeholder = "搜索收藏歌曲…",
+                        pal = pal,
+                        onQueryChange = onSearchChange,
+                )
+                FramelessTrackList(
+                        tracks = shown,
+                        trackCovers = state.trackCovers,
+                        currentPath = state.currentTrackPath,
+                        emptyText = "暂无收藏曲目：在播放页点亮心形或通过曲目三点菜单加入收藏",
+                        pal = pal,
+                        allowDragReorder = false,
+                        onPlayTrackAt = { idx -> onPlayInScope(shown, idx) },
+                        onReorderTracks = { _, _ -> },
+                        onOpenTrackMenu = onOpenTrackMenu,
+                        modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                )
+        }
+}
+
+/* ---------- 5. 曲库页 ---------- */
+
+@Composable
+private fun LibraryPage(
+        state: LumiUiState,
+        pal: MonetPalette,
+        onSearchChange: (String) -> Unit,
+        onPlayInScope: (List<TrackItem>, Int) -> Unit,
+        onReorderLibrary: (Int, Int) -> Unit,
+        onOpenTrackMenu: (TrackItem) -> Unit,
+) {
+        val searching = state.searchQuery.trim().isNotEmpty()
+        val shown = remember(state.tracks, state.searchQuery) {
+                val q = state.searchQuery.trim().lowercase()
+                if (q.isEmpty()) state.tracks
+                else state.tracks.filter { it.title.lowercase().contains(q) }
+        }
+
+        Column(
+                modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                ) {
+                        Text(
+                                text = "本地曲库 (${state.tracks.size})",
+                                color = pal.onSurface,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                        )
+                }
+                CompactSearchBar(
+                        query = state.searchQuery,
+                        placeholder = "搜索曲库歌曲…",
+                        pal = pal,
+                        onQueryChange = onSearchChange,
+                )
+                FramelessTrackList(
+                        tracks = shown,
+                        trackCovers = state.trackCovers,
+                        currentPath = state.currentTrackPath,
+                        emptyText = "曲库为空：复制 B 站 / 抖音 / 快手链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
+                        pal = pal,
+                        allowDragReorder = !searching,
+                        onPlayTrackAt = { idx -> onPlayInScope(shown, idx) },
+                        onReorderTracks = onReorderLibrary,
+                        onOpenTrackMenu = onOpenTrackMenu,
+                        modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                )
+        }
+}
+
+@Composable
+private fun CompactSearchBar(
+        query: String,
+        placeholder: String,
+        pal: MonetPalette,
+        onQueryChange: (String) -> Unit,
+) {
+        OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = { Text(placeholder, fontSize = 13.sp) },
+                leadingIcon = {
+                        Icon(
+                                Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = pal.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                        )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                        {
+                                Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(CircleShape)
+                                                .clickable { onQueryChange("") },
+                                ) {
+                                        Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "清除搜索",
+                                                tint = pal.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp),
+                                        )
+                                }
+                        }
+                } else {
+                        null
+                },
+                singleLine = true,
+                shape = CircleShape,
+                colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = pal.primary,
+                        unfocusedBorderColor = pal.outlineVariant.copy(alpha = 0.55f),
+                        focusedContainerColor = pal.surfaceContainer.copy(alpha = 0.45f),
+                        unfocusedContainerColor = pal.surfaceContainer.copy(alpha = 0.32f),
+                        focusedTextColor = pal.onSurface,
+                        unfocusedTextColor = pal.onSurface,
+                ),
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+        )
+}
+
+/* ---------- 通用无框通透曲目列表（带圆形封面头像与长按三点拖拽排序） ---------- */
+
 private data class DragSwapTarget(
         val fromIndex: Int,
         val toIndex: Int,
@@ -522,17 +1552,18 @@ private fun findDragSwapTarget(
 }
 
 @Composable
-private fun TrackListCard(
+private fun FramelessTrackList(
         tracks: List<TrackItem>,
+        trackCovers: Map<String, String>,
         currentPath: String,
+        emptyText: String,
         pal: MonetPalette,
-        alphaProvider: () -> Float,
+        allowDragReorder: Boolean,
         onPlayTrackAt: (Int) -> Unit,
         onReorderTracks: (Int, Int) -> Unit,
         onOpenTrackMenu: (TrackItem) -> Unit,
         modifier: Modifier = Modifier,
 ) {
-        val cardShape = RoundedCornerShape(20.dp)
         val listState = rememberLazyListState()
         val haptic = LocalHapticFeedback.current
         var draggedKey by remember { mutableStateOf<String?>(null) }
@@ -552,79 +1583,63 @@ private fun TrackListCard(
                 dragDeltaY -= swap.offsetShift.toFloat()
         }
 
-        Box(
-                modifier = modifier
-                        .clip(cardShape)
-                        .drawBehind {
-                                drawRect(pal.surfaceLow.copy(alpha = alphaProvider()))
-                        }
-                        .border(
-                                1.dp,
-                                pal.outlineVariant.copy(alpha = 0.42f),
-                                cardShape,
-                        ),
-        ) {
-                if (tracks.isEmpty()) {
-                        EmptyTrackPlaceholder(pal)
-                        return@Box
-                }
-                LazyColumn(
-                        state = listState,
-                        contentPadding = PaddingValues(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.fillMaxSize(),
+        if (tracks.isEmpty()) {
+                Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = modifier.padding(24.dp),
                 ) {
-                        itemsIndexed(
-                                items = tracks,
-                                key = { _, item -> item.path },
-                        ) { idx, track ->
-                                val isDragged = draggedKey == track.path
-                                TrackRow(
-                                        track = track,
-                                        active = track.path == currentPath,
-                                        isDragged = isDragged,
-                                        dragOffsetY = if (isDragged) dragDeltaY else 0f,
-                                        pal = pal,
-                                        onClick = { onPlayTrackAt(idx) },
-                                        onMenu = { onOpenTrackMenu(track) },
-                                        onDragStart = {
-                                                haptic.performHapticFeedback(
-                                                        HapticFeedbackType.LongPress,
-                                                )
-                                                draggedKey = track.path
-                                                dragDeltaY = 0f
-                                        },
-                                        onDragBy = ::handleDragBy,
-                                        onDragEnd = {
-                                                draggedKey = null
-                                                dragDeltaY = 0f
-                                        },
-                                        modifier = if (isDragged) {
-                                                Modifier
-                                        } else {
-                                                Modifier.animateItem()
-                                        },
-                                )
-                        }
+                        Text(
+                                text = emptyText,
+                                color = pal.onSurfaceVariant,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 22.sp,
+                        )
                 }
+                return
         }
-}
 
-@Composable
-private fun EmptyTrackPlaceholder(pal: MonetPalette) {
-        Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
+        LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = modifier,
         ) {
-                Text(
-                        text = "曲库为空：复制 B 站 / 抖音 / 快手链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
-                        color = pal.onSurfaceVariant,
-                        fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
-                        lineHeight = 22.sp,
-                )
+                itemsIndexed(
+                        items = tracks,
+                        key = { _, item -> item.path },
+                ) { idx, track ->
+                        val isDragged = draggedKey == track.path
+                        val cov = trackCovers[File(track.path).name].orEmpty()
+                        TrackRow(
+                                track = track,
+                                coverPath = cov,
+                                active = track.path == currentPath,
+                                isDragged = isDragged,
+                                dragOffsetY = if (isDragged) dragDeltaY else 0f,
+                                allowDragReorder = allowDragReorder,
+                                pal = pal,
+                                onClick = { onPlayTrackAt(idx) },
+                                onMenu = { onOpenTrackMenu(track) },
+                                onDragStart = {
+                                        haptic.performHapticFeedback(
+                                                HapticFeedbackType.LongPress,
+                                        )
+                                        draggedKey = track.path
+                                        dragDeltaY = 0f
+                                },
+                                onDragBy = ::handleDragBy,
+                                onDragEnd = {
+                                        draggedKey = null
+                                        dragDeltaY = 0f
+                                },
+                                modifier = if (isDragged) {
+                                        Modifier
+                                } else {
+                                        Modifier.animateItem()
+                                },
+                        )
+                }
         }
 }
 
@@ -632,9 +1647,11 @@ private fun EmptyTrackPlaceholder(pal: MonetPalette) {
 @Composable
 private fun TrackRow(
         track: TrackItem,
+        coverPath: String,
         active: Boolean,
         isDragged: Boolean,
         dragOffsetY: Float,
+        allowDragReorder: Boolean,
         pal: MonetPalette,
         onClick: () -> Unit,
         onMenu: () -> Unit,
@@ -644,8 +1661,8 @@ private fun TrackRow(
         modifier: Modifier = Modifier,
 ) {
         val bg = when {
-                isDragged -> pal.surfaceHigh.copy(alpha = 0.96f)
-                active -> pal.secondaryContainer.copy(alpha = 0.90f)
+                isDragged -> pal.surfaceHigh.copy(alpha = 0.92f)
+                active -> pal.secondaryContainer.copy(alpha = 0.78f)
                 else -> Color.Transparent
         }
         val fg = if (active && !isDragged) pal.onSecondaryContainer else pal.onSurface
@@ -657,6 +1674,7 @@ private fun TrackRow(
 
         Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = modifier
                         .fillMaxWidth()
                         .zIndex(if (isDragged) 2f else 0f)
@@ -670,17 +1688,14 @@ private fun TrackRow(
                         .background(bg)
                         .then(dragBorder)
                         .combinedClickable(onClick = onClick, onLongClick = onMenu)
-                        .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         ) {
-                if (active) {
-                        Icon(
-                                imageVector = Icons.Rounded.MusicNote,
-                                contentDescription = null,
-                                tint = fg,
-                                modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                }
+                CircleCoverAvatar(
+                        coverPath = coverPath,
+                        size = 38.dp,
+                        pal = pal,
+                        onClick = null,
+                )
                 Text(
                         text = track.title,
                         color = fg,
@@ -696,6 +1711,7 @@ private fun TrackRow(
                 )
                 TrackDragMenuHandle(
                         trackKey = track.path,
+                        allowDrag = allowDragReorder,
                         tint = if (isDragged) pal.primary else fg.copy(alpha = 0.72f),
                         onMenu = onMenu,
                         onDragStart = onDragStart,
@@ -706,8 +1722,47 @@ private fun TrackRow(
 }
 
 @Composable
+private fun CircleCoverAvatar(
+        coverPath: String,
+        size: Dp,
+        pal: MonetPalette,
+        onClick: (() -> Unit)?,
+) {
+        val clickableMod = if (onClick != null) {
+                Modifier.clickable(onClick = onClick)
+        } else {
+                Modifier
+        }
+        Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                        .size(size)
+                        .clip(CircleShape)
+                        .background(pal.primaryContainer.copy(alpha = 0.85f))
+                        .then(clickableMod),
+        ) {
+                if (coverPath.isNotEmpty() && File(coverPath).isFile) {
+                        AsyncImage(
+                                model = File(coverPath),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                        )
+                } else {
+                        Icon(
+                                imageVector = Icons.Rounded.MusicNote,
+                                contentDescription = null,
+                                tint = pal.onPrimaryContainer,
+                                modifier = Modifier.size(size * 0.48f),
+                        )
+                }
+        }
+}
+
+@Composable
 private fun TrackDragMenuHandle(
         trackKey: String,
+        allowDrag: Boolean,
         tint: Color,
         onMenu: () -> Unit,
         onDragStart: () -> Unit,
@@ -719,7 +1774,22 @@ private fun TrackDragMenuHandle(
         val latestBy by rememberUpdatedState(onDragBy)
         val latestEnd by rememberUpdatedState(onDragEnd)
 
-        // 短按三点打开曲目菜单，长按三点上下拖动调整曲目顺序
+        val dragMod = if (allowDrag) {
+                Modifier.pointerInput(trackKey) {
+                        detectDragGesturesAfterLongPress(
+                                onDragStart = { latestStart() },
+                                onDrag = { ch, amt ->
+                                        ch.consume()
+                                        latestBy(amt.y)
+                                },
+                                onDragEnd = { latestEnd() },
+                                onDragCancel = { latestEnd() },
+                        )
+                }
+        } else {
+                Modifier
+        }
+
         Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
@@ -728,17 +1798,7 @@ private fun TrackDragMenuHandle(
                         .pointerInput(trackKey) {
                                 detectTapGestures { latestMenu() }
                         }
-                        .pointerInput(trackKey) {
-                                detectDragGesturesAfterLongPress(
-                                        onDragStart = { latestStart() },
-                                        onDrag = { ch, amt ->
-                                                ch.consume()
-                                                latestBy(amt.y)
-                                        },
-                                        onDragEnd = { latestEnd() },
-                                        onDragCancel = { latestEnd() },
-                                )
-                        },
+                        .then(dragMod),
         ) {
                 Icon(
                         imageVector = Icons.Rounded.MoreVert,
@@ -749,11 +1809,13 @@ private fun TrackDragMenuHandle(
         }
 }
 
+/* ---------- 无框通透底部播放栏（点击头像或歌词展开全屏播放页） ---------- */
+
 @Composable
-private fun BottomPlayerCard(
+private fun FramelessBottomPlayer(
         state: LumiUiState,
         pal: MonetPalette,
-        alphaProvider: () -> Float,
+        onOpenNowPlaying: () -> Unit,
         onTogglePlay: () -> Unit,
         onPrev: () -> Unit,
         onNext: () -> Unit,
@@ -761,7 +1823,12 @@ private fun BottomPlayerCard(
         onSeekTo: (Long) -> Unit,
         onPlayModeChange: (PlayMode) -> Unit,
 ) {
-        val curTrack = state.tracks.firstOrNull { it.path == state.currentTrackPath }
+        val curTrack = state.tracks.firstOrNull {
+                it.path == state.currentTrackPath
+        }
+        val coverPath = curTrack?.let {
+                state.trackCovers[File(it.path).name]
+        }.orEmpty()
         var dragPreviewFrac by remember { mutableFloatStateOf(-1f) }
         val dur = state.durationMs
         val pos = if (dragPreviewFrac >= 0f && dur > 0L) {
@@ -774,125 +1841,105 @@ private fun BottomPlayerCard(
         } else {
                 0f
         }
-        val cardShape = RoundedCornerShape(24.dp)
-
-        Box(
-                modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .navigationBarsPadding()
-                        .padding(bottom = 12.dp)
-                        .clip(cardShape)
-                        .drawBehind {
-                                val a = alphaProvider()
-                                val botA = if (a < 0.92f) a + 0.06f else a
-                                drawRect(pal.surfaceHigh.copy(alpha = botA))
-                        }
-                        .border(
-                                1.dp,
-                                pal.outlineVariant.copy(alpha = 0.45f),
-                                cardShape,
-                        ),
-        ) {
-                Column(
-                        modifier = Modifier.padding(
-                                horizontal = 18.dp,
-                                vertical = 16.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                        NowPlayingHeader(
-                                title = curTrack?.title ?: "未播放",
-                                hasTrack = curTrack != null,
-                                posMs = pos,
-                                durMs = dur,
-                                pal = pal,
-                        )
-                        WavyScrubber(
-                                fraction = frac,
-                                isPlaying = state.isPlaying,
-                                enabled = curTrack != null && dur > 0L,
-                                activeColor = pal.primary,
-                                inactiveColor = pal.surfaceHighest,
-                                onDragStart = { onSeekMute(true) },
-                                onDragFraction = { dragPreviewFrac = it },
-                                onSeekCommit = { f ->
-                                        dragPreviewFrac = -1f
-                                        if (dur > 0L) {
-                                                onSeekTo((f * dur).toLong())
-                                        }
-                                        onSeekMute(false)
-                                },
-                        )
-                        ControlRow(
-                                isPlaying = state.isPlaying,
-                                playMode = state.settings.playMode,
-                                pal = pal,
-                                onPrev = onPrev,
-                                onTogglePlay = onTogglePlay,
-                                onNext = onNext,
-                                onPlayModeChange = onPlayModeChange,
-                        )
-                        if (state.importState.importing) {
-                                ImportProgressStrip(
-                                        fraction = state.importState.fraction,
-                                        label = state.importState.text,
-                                        pal = pal,
-                                )
-                        }
-                        Text(
-                                text = state.statusText,
-                                color = pal.onSurfaceVariant,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                        )
+        val activeLyric = remember(state.currentLyrics, pos) {
+                val idx = LyricsManager.activeIndex(state.currentLyrics, pos)
+                if (idx in state.currentLyrics.indices) {
+                        state.currentLyrics[idx].text
+                } else {
+                        ""
                 }
         }
-}
 
-@Composable
-private fun NowPlayingHeader(
-        title: String,
-        hasTrack: Boolean,
-        posMs: Long,
-        durMs: Long,
-        pal: MonetPalette,
-) {
-        Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+        Column(
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+                // 歌曲封面头像 + 标题 + 当前歌词行（点击进入全屏沉浸播放页）
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(onClick = onOpenNowPlaying)
+                                .padding(vertical = 2.dp),
                 ) {
-                        if (hasTrack) {
-                                Box(
-                                        modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(pal.primary),
+                        CircleCoverAvatar(
+                                coverPath = coverPath,
+                                size = 40.dp,
+                                pal = pal,
+                                onClick = onOpenNowPlaying,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                        text = curTrack?.title ?: "未播放",
+                                        color = pal.onSurface,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                        text = if (activeLyric.isNotEmpty()) {
+                                                "♪ $activeLyric"
+                                        } else {
+                                                state.statusText
+                                        },
+                                        color = if (activeLyric.isNotEmpty()) {
+                                                pal.primary
+                                        } else {
+                                                pal.onSurfaceVariant
+                                        },
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                 )
                         }
                         Text(
-                                text = title,
-                                color = pal.onSurface,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = "${formatMmSs(pos)} / ${formatMmSs(dur)}",
+                                color = pal.onSurfaceVariant,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
                         )
                 }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                        text = "${formatMmSs(posMs)} / ${formatMmSs(durMs)}",
-                        color = pal.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
+
+                WavyScrubber(
+                        fraction = frac,
+                        isPlaying = state.isPlaying,
+                        enabled = curTrack != null && dur > 0L,
+                        activeColor = pal.primary,
+                        inactiveColor = pal.onSurface.copy(alpha = 0.22f),
+                        onDragStart = { onSeekMute(true) },
+                        onDragFraction = { dragPreviewFrac = it },
+                        onSeekCommit = { f ->
+                                dragPreviewFrac = -1f
+                                if (dur > 0L) {
+                                        onSeekTo((f * dur).toLong())
+                                }
+                                onSeekMute(false)
+                        },
                 )
+
+                ControlRow(
+                        isPlaying = state.isPlaying,
+                        playMode = state.settings.playMode,
+                        pal = pal,
+                        onPrev = onPrev,
+                        onTogglePlay = onTogglePlay,
+                        onNext = onNext,
+                        onPlayModeChange = onPlayModeChange,
+                )
+
+                if (state.importState.importing) {
+                        ImportProgressStrip(
+                                fraction = state.importState.fraction,
+                                label = state.importState.text,
+                                pal = pal,
+                        )
+                }
         }
 }
 
@@ -923,7 +1970,7 @@ private fun ControlRow(
                                 description = "上一首",
                                 buttonSize = 42.dp,
                                 iconSize = 22.dp,
-                                bg = pal.secondaryContainer,
+                                bg = pal.secondaryContainer.copy(alpha = 0.88f),
                                 fg = pal.onSecondaryContainer,
                                 onClick = onPrev,
                         )
@@ -941,7 +1988,7 @@ private fun ControlRow(
                                 description = "下一首",
                                 buttonSize = 42.dp,
                                 iconSize = 22.dp,
-                                bg = pal.secondaryContainer,
+                                bg = pal.secondaryContainer.copy(alpha = 0.88f),
                                 fg = pal.onSecondaryContainer,
                                 onClick = onNext,
                         )
@@ -991,7 +2038,7 @@ private fun ModeSelectorPill(
         val bg = if (expanded) {
                 pal.secondaryContainer
         } else {
-                pal.surfaceHighest.copy(alpha = 0.85f)
+                pal.surfaceHighest.copy(alpha = 0.68f)
         }
         val fg = if (expanded) pal.onSecondaryContainer else pal.onSurface
         val bdr = if (expanded) pal.primary else pal.outlineVariant
