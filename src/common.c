@@ -1,95 +1,312 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <gio/gio.h>
-#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common.h"
 
-static GMutex proc_lock;
+/* Windows 保留设备名（跨平台安全命名） */
+static const char *const win_reserved_names[] = {
+	"CON", "PRN", "AUX", "NUL",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+	NULL,
+};
+
+static const char *const audio_exts[] = {
+	".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".aac", NULL,
+};
+
+static GMutex active_proc_lock;
 static GSubprocess *active_proc;
-static bool cancel_requested;
 
-void run_cancel_reset(void)
+static char *ensure_subdir(const char *root, const char *sub)
 {
-	g_mutex_lock(&proc_lock);
-	cancel_requested = false;
-	g_mutex_unlock(&proc_lock);
-}
+	char *dir = sub ? g_build_filename(root, APP_NAME, sub, NULL)
+			: g_build_filename(root, APP_NAME, NULL);
 
-bool run_is_cancelled(void)
-{
-	bool v;
-
-	g_mutex_lock(&proc_lock);
-	v = cancel_requested;
-	g_mutex_unlock(&proc_lock);
-	return v;
-}
-
-void run_cancel(void)
-{
-	GSubprocess *proc = NULL;
-
-	g_mutex_lock(&proc_lock);
-	cancel_requested = true;
-	if (active_proc)
-		proc = g_object_ref(active_proc);
-	g_mutex_unlock(&proc_lock);
-	if (proc) {
-		g_subprocess_send_signal(proc, SIGTERM);
-		g_object_unref(proc);
-	}
-}
-
-static void set_active_proc(GSubprocess *proc)
-{
-	bool cancel;
-
-	g_mutex_lock(&proc_lock);
-	active_proc = proc;
-	cancel = cancel_requested;
-	g_mutex_unlock(&proc_lock);
-	if (cancel)
-		g_subprocess_send_signal(proc, SIGTERM);
-}
-
-static void clear_active_proc(GSubprocess *proc)
-{
-	g_mutex_lock(&proc_lock);
-	if (active_proc == proc)
-		active_proc = NULL;
-	g_mutex_unlock(&proc_lock);
+	g_mkdir_with_parents(dir, 0755);
+	return dir;
 }
 
 char *config_dir(void)
 {
-	char *dir = g_build_filename(g_get_user_config_dir(), APP_NAME, NULL);
-
-	g_mkdir_with_parents(dir, 0755);
-	return dir;
+	return ensure_subdir(g_get_user_config_dir(), NULL);
 }
 
 char *audio_dir(void)
 {
-	char *base = config_dir();
-	char *dir = g_build_filename(base, "audio", NULL);
-
-	g_free(base);
-	g_mkdir_with_parents(dir, 0755);
-	return dir;
+	return ensure_subdir(g_get_user_config_dir(), "audio");
 }
 
-char *cookies_path(void)
+char *covers_dir(void)
+{
+	return ensure_subdir(g_get_user_config_dir(), "covers");
+}
+
+char *lyrics_dir(void)
+{
+	return ensure_subdir(g_get_user_config_dir(), "lyrics");
+}
+
+char *playlists_dir(void)
+{
+	return ensure_subdir(g_get_user_config_dir(), "playlists");
+}
+
+char *tmp_root_dir(void)
+{
+	return ensure_subdir(g_get_tmp_dir(), NULL);
+}
+
+char *tmp_video_dir(void)
+{
+	return ensure_subdir(g_get_tmp_dir(), "video");
+}
+
+char *tmp_work_dir(void)
+{
+	return ensure_subdir(g_get_tmp_dir(), "work");
+}
+
+char *cookies_target_path(void)
 {
 	char *dir = config_dir();
 	char *path = g_build_filename(dir, "cookies.txt", NULL);
 
 	g_free(dir);
+	return path;
+}
+
+char *cookies_path(void)
+{
+	char *path = cookies_target_path();
+
 	if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
 		return path;
 	g_free(path);
 	return NULL;
+}
+
+bool is_supported_audio(const char *name)
+{
+	const char *dot;
+	size_t i;
+
+	if (!name || !*name)
+		return false;
+	dot = strrchr(name, '.');
+	if (!dot || dot == name)
+		return false;
+	for (i = 0; audio_exts[i]; ++i) {
+		if (g_ascii_strcasecmp(dot, audio_exts[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool is_win_reserved(const char *name)
+{
+	const char *dot = strchr(name, '.');
+	size_t base_len = dot ? (size_t)(dot - name) : strlen(name);
+	size_t i;
+
+	for (i = 0; win_reserved_names[i]; ++i) {
+		size_t rlen = strlen(win_reserved_names[i]);
+
+		if (base_len == rlen &&
+		    g_ascii_strncasecmp(name, win_reserved_names[i], rlen) == 0)
+			return true;
+	}
+	return false;
+}
+
+char *sanitize_filename(const char *name)
+{
+	char *s;
+	char *p;
+	size_t len;
+
+	if (!name)
+		return g_strdup("");
+	s = g_strdup(name);
+	for (p = s; *p; ++p) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c < 0x20 || strchr("<>:\"/\\|?*", c) != NULL)
+			*p = '_';
+	}
+	g_strstrip(s);
+	len = strlen(s);
+	while (len > 0 && (s[len - 1] == '.' || s[len - 1] == ' '))
+		s[--len] = '\0';
+	if (*s && is_win_reserved(s)) {
+		char *safe = g_strdup_printf("_%s", s);
+
+		g_free(s);
+		return safe;
+	}
+	return s;
+}
+
+double parse_trim_seconds(const char *text)
+{
+	char *s;
+	double a = 0.0;
+	double b = 0.0;
+	double c = 0.0;
+	double res = -1.0;
+
+	if (!text)
+		return -1.0;
+	s = g_strstrip(g_strdup(text));
+	if (!*s) {
+		g_free(s);
+		return -1.0;
+	}
+	if (sscanf(s, "%lf:%lf:%lf", &a, &b, &c) == 3 &&
+	    a >= 0.0 && b >= 0.0 && c >= 0.0) {
+		res = a * 3600.0 + b * 60.0 + c;
+	} else if (sscanf(s, "%lf:%lf", &a, &b) == 2 &&
+		   a >= 0.0 && b >= 0.0) {
+		res = a * 60.0 + b;
+	} else {
+		char *end = NULL;
+		double v = g_ascii_strtod(s, &end);
+
+		if (end && end != s && *end == '\0' && v >= 0.0)
+			res = v;
+	}
+	g_free(s);
+	return res;
+}
+
+bool atomic_write_file(const char *path, const char *data, size_t len)
+{
+	char *tmp;
+	bool ok;
+
+	if (!path || !data)
+		return false;
+	tmp = g_strdup_printf("%s.tmp.%08x", path, g_random_int());
+	ok = g_file_set_contents(tmp, data, (gssize)len, NULL);
+	if (ok && g_rename(tmp, path) != 0) {
+		g_unlink(tmp);
+		ok = false;
+	}
+	g_free(tmp);
+	return ok;
+}
+
+uint64_t dir_total_bytes(const char *dir)
+{
+	GDir *d;
+	const char *name;
+	uint64_t sum = 0;
+
+	if (!dir || !g_file_test(dir, G_FILE_TEST_IS_DIR))
+		return 0;
+	d = g_dir_open(dir, 0, NULL);
+	if (!d)
+		return 0;
+	while ((name = g_dir_read_name(d))) {
+		char *p = g_build_filename(dir, name, NULL);
+		GStatBuf st;
+
+		if (g_lstat(p, &st) == 0) {
+			if (S_ISDIR(st.st_mode))
+				sum += dir_total_bytes(p);
+			else if (S_ISREG(st.st_mode))
+				sum += (uint64_t)st.st_size;
+		}
+		g_free(p);
+	}
+	g_dir_close(d);
+	return sum;
+}
+
+static uint64_t purge_dir_contents(const char *dir)
+{
+	GDir *d;
+	const char *name;
+	uint64_t freed = 0;
+
+	d = g_dir_open(dir, 0, NULL);
+	if (!d)
+		return 0;
+	while ((name = g_dir_read_name(d))) {
+		char *p = g_build_filename(dir, name, NULL);
+		GStatBuf st;
+
+		if (g_lstat(p, &st) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				freed += purge_dir_contents(p);
+				g_rmdir(p);
+			} else if (g_unlink(p) == 0 && S_ISREG(st.st_mode)) {
+				freed += (uint64_t)st.st_size;
+			}
+		}
+		g_free(p);
+	}
+	g_dir_close(d);
+	return freed;
+}
+
+uint64_t temp_cache_bytes(void)
+{
+	char *root = tmp_root_dir();
+	uint64_t total = dir_total_bytes(root);
+
+	g_free(root);
+	return total;
+}
+
+uint64_t clear_temp_cache(void)
+{
+	char *root = tmp_root_dir();
+	uint64_t freed = purge_dir_contents(root);
+
+	g_free(root);
+	return freed;
+}
+
+void format_size_bytes(uint64_t bytes, char *buf, size_t cap)
+{
+	if (bytes == 0)
+		g_snprintf(buf, cap, "0 B");
+	else if (bytes < 1024ULL)
+		g_snprintf(buf, cap, "%llu B", (unsigned long long)bytes);
+	else if (bytes < 1024ULL * 1024ULL)
+		g_snprintf(buf, cap, "%.1f KB", (double)bytes / 1024.0);
+	else if (bytes < 1024ULL * 1024ULL * 1024ULL)
+		g_snprintf(buf, cap, "%.1f MB",
+			   (double)bytes / (1024.0 * 1024.0));
+	else
+		g_snprintf(buf, cap, "%.2f GB",
+			   (double)bytes / (1024.0 * 1024.0 * 1024.0));
+}
+
+bool open_in_file_manager(const char *path)
+{
+	char *target;
+	char *argv[3];
+	bool ok;
+
+	if (!path || !*path)
+		return false;
+	target = g_file_test(path, G_FILE_TEST_IS_DIR)
+		 ? g_strdup(path)
+		 : g_path_get_dirname(path);
+	argv[0] = "xdg-open";
+	argv[1] = target;
+	argv[2] = NULL;
+	ok = g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+			   NULL, NULL, NULL, NULL);
+	g_free(target);
+	return ok;
 }
 
 char *last_line(const char *s)
@@ -117,7 +334,6 @@ char *tail_text(const char *s, size_t max)
 
 	if (len > max) {
 		p = s + len - max;
-		/* 跳过 UTF-8 续字节，避免切断多字节字符 */
 		while ((*p & 0xC0) == 0x80)
 			++p;
 	}
@@ -126,7 +342,7 @@ char *tail_text(const char *s, size_t max)
 
 char *error_message(const char *prefix, const char *err)
 {
-	char *tail = tail_text(err ? err : "", 1200);
+	char *tail = tail_text(err ? err : "", 300);
 	char *msg = g_strdup_printf("%s: %s", prefix,
 				    *tail ? tail : "未知错误");
 
@@ -134,53 +350,69 @@ char *error_message(const char *prefix, const char *err)
 	return msg;
 }
 
+static gchar **build_child_env(void)
+{
+	gchar **envp = g_get_environ();
+
+	envp = g_environ_setenv(envp, "PYTHONUTF8", "1", TRUE);
+	envp = g_environ_setenv(envp, "PYTHONIOENCODING", "utf-8", TRUE);
+	return envp;
+}
+
 bool run_command(const char **argv, char **out, char **err)
 {
+	gchar **envp = build_child_env();
 	GError *error = NULL;
-	GSubprocess *proc;
-	char *stdout_buf = NULL;
-	char *stderr_buf = NULL;
-	bool ok;
+	gint status = 0;
+	bool ok = false;
 
-	proc = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-				 G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-	if (!proc) {
-		*out = g_strdup("");
-		*err = g_strdup(error->message);
+	if (!g_spawn_sync(NULL, (char **)argv, envp, G_SPAWN_SEARCH_PATH,
+			  NULL, NULL, out, err, &status, &error)) {
+		if (out)
+			*out = g_strdup("");
+		if (err)
+			*err = g_strdup(error->message);
 		g_error_free(error);
-		return false;
+		goto out;
 	}
-	set_active_proc(proc);
-	g_subprocess_communicate_utf8(proc, NULL, NULL, &stdout_buf,
-				      &stderr_buf, &error);
-	clear_active_proc(proc);
-	*out = stdout_buf ? stdout_buf : g_strdup("");
-	*err = stderr_buf ? stderr_buf : g_strdup("");
-	ok = g_subprocess_get_successful(proc);
-	if (error)
-		g_error_free(error);
-	g_object_unref(proc);
+	if (!g_spawn_check_wait_status(status, &error)) {
+		if (error)
+			g_error_free(error);
+		goto out;
+	}
+	ok = true;
+out:
+	g_strfreev(envp);
 	return ok;
 }
 
 bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 {
-	GError *error = NULL;
+	GSubprocessLauncher *launcher;
 	GSubprocess *proc;
 	GDataInputStream *din;
+	GError *error = NULL;
 	GString *all = g_string_new(NULL);
 	char *line;
 	bool ok;
 
-	proc = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-				 G_SUBPROCESS_FLAGS_STDERR_MERGE, &error);
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+					     G_SUBPROCESS_FLAGS_STDERR_MERGE);
+	g_subprocess_launcher_setenv(launcher, "PYTHONUTF8", "1", TRUE);
+	g_subprocess_launcher_setenv(launcher, "PYTHONIOENCODING", "utf-8",
+				     TRUE);
+	proc = g_subprocess_launcher_spawnv(launcher, argv, &error);
+	g_object_unref(launcher);
 	if (!proc) {
 		*tail = g_strdup(error->message);
 		g_error_free(error);
 		g_string_free(all, TRUE);
 		return false;
 	}
-	set_active_proc(proc);
+
+	g_mutex_lock(&active_proc_lock);
+	active_proc = g_object_ref(proc);
+	g_mutex_unlock(&active_proc_lock);
 
 	din = g_data_input_stream_new(g_subprocess_get_stdout_pipe(proc));
 	g_data_input_stream_set_newline_type(din,
@@ -195,11 +427,23 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	}
 
 	ok = g_subprocess_wait_check(proc, NULL, NULL);
-	clear_active_proc(proc);
-	*tail = tail_text(all->str, 1200);
+	*tail = tail_text(all->str, 400);
+
+	g_mutex_lock(&active_proc_lock);
+	if (active_proc == proc)
+		g_clear_object(&active_proc);
+	g_mutex_unlock(&active_proc_lock);
 
 	g_string_free(all, TRUE);
 	g_object_unref(din);
 	g_object_unref(proc);
 	return ok;
+}
+
+void run_cancel_active(void)
+{
+	g_mutex_lock(&active_proc_lock);
+	if (active_proc)
+		g_subprocess_force_exit(active_proc);
+	g_mutex_unlock(&active_proc_lock);
 }

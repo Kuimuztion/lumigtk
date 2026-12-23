@@ -6,17 +6,30 @@
 #include <stdint.h>
 
 typedef void (*player_eos_fn)(void *data);
-typedef void (*player_error_fn)(const char *message, void *data);
 
-bool player_init(player_eos_fn on_eos, player_error_fn on_error, void *data);
+void player_preinit(int *argc, char ***argv);
+bool player_init(player_eos_fn on_eos, void *data);
 void player_shutdown(void);
-bool player_open(const char *path);
-void player_toggle(void);
-void player_stop(void);
-bool player_is_playing(void);
-int64_t player_position(void);	/* 纳秒，失败返回 -1 */
-int64_t player_duration(void);	/* 纳秒，失败返回 -1 */
-void player_seek(int64_t ns);
-void player_set_mute(bool mute);
 
-#endif
+bool player_open(const char *path);
+bool player_open_at(const char *path, int64_t start_ns, bool start_paused);
+void player_toggle(void);
+void player_play(void);
+void player_pause(void);
+void player_stop(void);
+
+bool player_is_playing(void);
+int64_t player_position(void);
+int64_t player_duration(void);
+void player_seek(int64_t ns);
+
+void player_set_volume(double vol);
+double player_get_volume(void);
+void player_set_mute(bool mute);
+bool player_is_muted(void);
+void player_set_drag_mute(bool drag_mute);
+
+void player_set_speed(double speed);
+double player_get_speed(void);
+
+#endif /* LUMIGTK_PLAYER_H */

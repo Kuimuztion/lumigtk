@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+/*
+ * GStreamer playbin 音频后端（支持音量、拖拽静音隔离、scaletempo 保音高倍速与断点定位）。
+ */
 #include <gst/gst.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -7,9 +11,38 @@
 
 static GstElement *playbin;
 static player_eos_fn eos_fn;
-static player_error_fn error_fn;
-static void *cb_data;
+static void *eos_data;
 static bool want_play;
+static bool user_muted;
+static bool drag_muted;
+static double cur_volume = 1.0;
+static double cur_speed = 1.0;
+static int64_t pending_start_ns = -1;
+static bool pending_apply_speed;
+
+static void sync_mute(void)
+{
+	if (playbin)
+		g_object_set(playbin, "mute", user_muted || drag_muted, NULL);
+}
+
+static void apply_rate_seek(int64_t pos_ns)
+{
+	gint64 cur = pos_ns;
+
+	if (!playbin)
+		return;
+	if (cur < 0) {
+		if (!gst_element_query_position(playbin, GST_FORMAT_TIME, &cur))
+			cur = 0;
+	}
+	if (cur < 0)
+		cur = 0;
+	gst_element_seek(playbin, cur_speed, GST_FORMAT_TIME,
+			 GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+			 GST_SEEK_TYPE_SET, cur,
+			 GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE);
+}
 
 static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 {
@@ -17,16 +50,24 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 	gchar *dbg = NULL;
 
 	switch (GST_MESSAGE_TYPE(msg)) {
+	case GST_MESSAGE_ASYNC_DONE:
+		if (pending_start_ns > 0 || pending_apply_speed) {
+			int64_t target = pending_start_ns > 0
+					 ? pending_start_ns : -1;
+
+			pending_start_ns = -1;
+			pending_apply_speed = false;
+			if (target > 0 || fabs(cur_speed - 1.0) > 0.01)
+				apply_rate_seek(target);
+		}
+		break;
 	case GST_MESSAGE_EOS:
 		if (eos_fn)
-			eos_fn(cb_data);
+			eos_fn(eos_data);
 		break;
 	case GST_MESSAGE_ERROR:
 		gst_message_parse_error(msg, &err, &dbg);
-		g_warning("播放错误: %s", err ? err->message : "未知错误");
-		if (error_fn)
-			error_fn(err && err->message ? err->message : "未知错误",
-				 cb_data);
+		g_warning("播放错误: %s", err->message);
 		g_clear_error(&err);
 		g_free(dbg);
 		break;
@@ -36,16 +77,30 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 	return G_SOURCE_CONTINUE;
 }
 
-bool player_init(player_eos_fn on_eos, player_error_fn on_error, void *data)
+void player_preinit(int *argc, char ***argv)
+{
+	gst_init(argc, argv);
+}
+
+bool player_init(player_eos_fn on_eos, void *data)
 {
 	GstBus *bus;
+	GstElement *tempo;
 
 	eos_fn = on_eos;
-	error_fn = on_error;
-	cb_data = data;
+	eos_data = data;
 	playbin = gst_element_factory_make("playbin", "player");
 	if (!playbin)
 		return false;
+
+	/* 尝试挂载 scaletempo 以在倍速播放时保持原声调 */
+	tempo = gst_element_factory_make("scaletempo", "tempo");
+	if (tempo)
+		g_object_set(playbin, "audio-filter", tempo, NULL);
+
+	g_object_set(playbin, "volume", cur_volume, NULL);
+	sync_mute();
+
 	bus = gst_element_get_bus(playbin);
 	gst_bus_add_watch(bus, bus_cb, NULL);
 	gst_object_unref(bus);
@@ -62,22 +117,37 @@ void player_shutdown(void)
 	want_play = false;
 }
 
-bool player_open(const char *path)
+bool player_open_at(const char *path, int64_t start_ns, bool start_paused)
 {
 	char *uri;
 	GstStateChangeReturn ret;
 
-	if (!playbin)
+	if (!playbin || !path || !*path)
 		return false;
 	uri = g_filename_to_uri(path, NULL, NULL);
 	if (!uri)
 		return false;
 	gst_element_set_state(playbin, GST_STATE_NULL);
-	g_object_set(playbin, "uri", uri, NULL);
+	g_object_set(playbin, "uri", uri, "volume", cur_volume, NULL);
+	sync_mute();
 	g_free(uri);
-	ret = gst_element_set_state(playbin, GST_STATE_PLAYING);
-	want_play = ret != GST_STATE_CHANGE_FAILURE;
-	return want_play;
+
+	pending_start_ns = start_ns > 0 ? start_ns : -1;
+	pending_apply_speed = fabs(cur_speed - 1.0) > 0.01;
+
+	ret = gst_element_set_state(
+		playbin, start_paused ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+	if (ret == GST_STATE_CHANGE_FAILURE) {
+		want_play = false;
+		return false;
+	}
+	want_play = !start_paused;
+	return true;
+}
+
+bool player_open(const char *path)
+{
+	return player_open_at(path, 0, false);
 }
 
 void player_toggle(void)
@@ -89,9 +159,27 @@ void player_toggle(void)
 			      want_play ? GST_STATE_PLAYING : GST_STATE_PAUSED);
 }
 
+void player_play(void)
+{
+	if (!playbin)
+		return;
+	want_play = true;
+	gst_element_set_state(playbin, GST_STATE_PLAYING);
+}
+
+void player_pause(void)
+{
+	if (!playbin)
+		return;
+	want_play = false;
+	gst_element_set_state(playbin, GST_STATE_PAUSED);
+}
+
 void player_stop(void)
 {
 	want_play = false;
+	pending_start_ns = -1;
+	pending_apply_speed = false;
 	if (playbin)
 		gst_element_set_state(playbin, GST_STATE_NULL);
 }
@@ -123,13 +211,62 @@ int64_t player_duration(void)
 
 void player_seek(int64_t ns)
 {
+	if (!playbin)
+		return;
+	if (ns < 0)
+		ns = 0;
+	apply_rate_seek(ns);
+}
+
+void player_set_volume(double vol)
+{
+	if (vol < 0.0)
+		vol = 0.0;
+	if (vol > 1.0)
+		vol = 1.0;
+	cur_volume = vol;
 	if (playbin)
-		gst_element_seek_simple(playbin, GST_FORMAT_TIME,
-					GST_SEEK_FLAG_FLUSH, ns);
+		g_object_set(playbin, "volume", cur_volume, NULL);
+}
+
+double player_get_volume(void)
+{
+	return cur_volume;
 }
 
 void player_set_mute(bool mute)
 {
-	if (playbin)
-		g_object_set(playbin, "mute", mute, NULL);
+	user_muted = mute;
+	sync_mute();
+}
+
+bool player_is_muted(void)
+{
+	return user_muted;
+}
+
+void player_set_drag_mute(bool drag_mute)
+{
+	drag_muted = drag_mute;
+	sync_mute();
+}
+
+void player_set_speed(double speed)
+{
+	if (speed < 0.5)
+		speed = 0.5;
+	if (speed > 2.0)
+		speed = 2.0;
+	cur_speed = speed;
+	if (!playbin)
+		return;
+	if (player_duration() > 0)
+		apply_rate_seek(-1);
+	else
+		pending_apply_speed = true;
+}
+
+double player_get_speed(void)
+{
+	return cur_speed;
 }

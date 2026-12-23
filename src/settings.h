@@ -2,34 +2,57 @@
 #ifndef LUMIGTK_SETTINGS_H
 #define LUMIGTK_SETTINGS_H
 
+#include <glib.h>
 #include <stdbool.h>
 
+#include "monet.h"
+
 enum theme_mode {
-	THEME_LIGHT,
-	THEME_DARK,
+	THEME_LIGHT = 0,
+	THEME_DARK = 1,
 };
 
+/*
+ * struct app_settings - Linux 客户端持久化配置（向后兼容旧版 settings.ini）
+ */
 struct app_settings {
-	enum theme_mode mode;
-	char *wallpaper;		/* 壁纸绝对路径，无壁纸时为 NULL */
-	double panel_alpha;		/* 面板不透明度，0.3 ~ 1.0 */
-	int play_mode;			/* 0 顺序，1 循环，2 随机 */
-	bool autoplay_import;		/* 导入完成后自动播放 */
-	int colors[3][3];		/* 配色：主色、辅色、强调色（RGB） */
+	enum theme_mode	mode;
+	char		*wallpaper;
+	double		panel_alpha;
+	int		play_mode;
+	bool		autoplay_import;
+	double		playback_speed;
+	bool		optimize_audio;
+	int		audio_bitrate_kbps;
+	double		volume;
+	bool		muted;
+	bool		now_playing_blur_bg;
+	bool		cover_dynamic_color;
+	bool		cover_vinyl_spin;
+	bool		wavy_ring_enabled;
+	bool		remember_playback;
+	char		*last_track;
+	double		last_position_sec;
+	int		colors[3][3];
 };
 
-/* 读取 ~/.config/lumigtk/settings.ini，缺失项使用默认值 */
 void settings_load(struct app_settings *s);
 void settings_save(const struct app_settings *s);
+void settings_free(struct app_settings *s);
 
-/* 设置壁纸并从图片中提取三色配色；图片无彩色时使用默认配色 */
 void settings_set_wallpaper(struct app_settings *s, const char *path);
 void settings_clear_wallpaper(struct app_settings *s);
 
-/* 在 GDK 显示上创建 CSS 提供者，须在 GTK 初始化之后调用一次 */
+/* 曲目自定义排序（~/.config/lumigtk/track_order.txt） */
+GPtrArray *track_order_load(void);
+void track_order_save(GPtrArray *file_names);
+
+/* GTK4 CSS 提供者（主界面与全屏播放页各自隔离，绝不串色） */
 void settings_init_css(void);
+void settings_apply(const struct app_settings *s,
+		    struct monet_palette *out_pal);
+void settings_apply_now_playing(const struct app_settings *s,
+				const int *cover_seed_rgb,
+				struct monet_palette *out_np_pal);
 
-/* 根据当前设置重新生成并加载样式表 */
-void settings_apply(const struct app_settings *s);
-
-#endif
+#endif /* LUMIGTK_SETTINGS_H */

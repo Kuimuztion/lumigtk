@@ -4,28 +4,142 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #define APP_NAME	"lumigtk"
 
-/* 以下返回的字符串由调用者 g_free() */
-char *config_dir(void);		/* ~/.config/lumigtk */
-char *audio_dir(void);		/* ~/.config/lumigtk/audio */
-char *cookies_path(void);	/* ~/.config/lumigtk/cookies.txt，不存在则 NULL */
+/*
+ * config_dir - 获取并确保创建应用配置目录（~/.config/lumigtk）
+ *
+ * 返回值: 新分配的 UTF-8 路径字符串，调用者须 g_free()。
+ */
+char *config_dir(void);
+
+/*
+ * audio_dir - 获取并确保创建本地音频目录（<config_dir>/audio）
+ */
+char *audio_dir(void);
+
+/*
+ * covers_dir - 获取并确保创建封面缓存目录（<config_dir>/covers）
+ */
+char *covers_dir(void);
+
+/*
+ * lyrics_dir - 获取并确保创建同步歌词目录（<config_dir>/lyrics）
+ */
+char *lyrics_dir(void);
+
+/*
+ * playlists_dir - 获取并确保创建歌单与首页封面目录（<config_dir>/playlists）
+ */
+char *playlists_dir(void);
+
+/*
+ * tmp_root_dir - 获取并确保创建应用临时缓存根目录（<tmp>/lumigtk）
+ */
+char *tmp_root_dir(void);
+
+/*
+ * tmp_video_dir - 获取并确保创建临时视频下载目录（<tmp>/lumigtk/video）
+ */
+char *tmp_video_dir(void);
+
+/*
+ * tmp_work_dir - 获取并确保创建临时工作目录（<tmp>/lumigtk/work）
+ */
+char *tmp_work_dir(void);
+
+/*
+ * cookies_path - 查询可选的 Netscape 格式 cookies.txt 路径
+ *
+ * 返回值: 文件存在时返回新分配的 UTF-8 路径（须 g_free()），否则返回 NULL。
+ */
+char *cookies_path(void);
+
+/*
+ * cookies_target_path - 返回 cookies.txt 目标保存路径（不论是否存在）
+ */
+char *cookies_target_path(void);
+
+/*
+ * is_supported_audio - 判断文件名扩展名是否为受支持的音频格式
+ */
+bool is_supported_audio(const char *name);
+
+/*
+ * sanitize_filename - 清理文件名中非法或危险字符
+ */
+char *sanitize_filename(const char *name);
+
+/*
+ * parse_trim_seconds - 解析起止裁剪时间文本（支持 mm:ss、hh:mm:ss 或秒数）
+ *
+ * 返回值: 解析出的非负秒数；空串或无效输入返回 -1.0。
+ */
+double parse_trim_seconds(const char *text);
+
+/*
+ * atomic_write_file - 通过临时文件原子写入目标文件内容
+ */
+bool atomic_write_file(const char *path, const char *data, size_t len);
+
+/*
+ * dir_total_bytes - 递归统计目录下全部普通文件字节总数
+ */
+uint64_t dir_total_bytes(const char *dir);
+
+/*
+ * temp_cache_bytes - 统计应用临时缓存目录占用字节数
+ */
+uint64_t temp_cache_bytes(void);
+
+/*
+ * clear_temp_cache - 清理应用临时缓存目录并返回释放的字节数
+ */
+uint64_t clear_temp_cache(void);
+
+/*
+ * format_size_bytes - 将字节数格式化为人类可读字符串（如 12.4 MB）
+ */
+void format_size_bytes(uint64_t bytes, char *buf, size_t cap);
+
+/*
+ * open_in_file_manager - 在系统文件管理器中打开指定目录或文件所在目录
+ */
+bool open_in_file_manager(const char *path);
+
+/*
+ * tail_text - 截取字符串末尾不超过 max 字节的 UTF-8 安全片段并去首尾空白
+ */
 char *tail_text(const char *s, size_t max);
+
+/*
+ * error_message - 拼接面向用户的错误提示（附带末尾最多 300 字节详情）
+ */
 char *error_message(const char *prefix, const char *err);
+
+/*
+ * last_line - 提取多行文本中最后一行非空内容（去除首尾空白）
+ */
 char *last_line(const char *s);
 
-/* argv 以 NULL 结尾；out/err 返回后由调用者 g_free() */
+/*
+ * run_command - 同步执行外部命令并捕获 stdout 与 stderr
+ */
 bool run_command(const char **argv, char **out, char **err);
 
-/* 逐行读取子进程输出（stdout 与 stderr 合并），每行回调 on_line。
- * on_line 在调用线程中执行。tail 返回末尾约 1200 字节，由调用者 g_free()。 */
+/* 逐行读取子进程输出时的回调函数类型（在调用线程中同步执行） */
 typedef void (*line_fn)(const char *line, void *data);
+
+/*
+ * run_streamed - 执行外部命令并逐行回调合并后的 stdout/stderr（支持取消）
+ */
 bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail);
 
-/* 取消当前正在运行的子进程（SIGTERM），由 UI 线程调用 */
-void run_cancel_reset(void);
-void run_cancel(void);
-bool run_is_cancelled(void);
+/*
+ * run_cancel_active - 强制中止当前正在运行的 run_streamed() 子进程
+ */
+void run_cancel_active(void);
 
-#endif
+#endif /* LUMIGTK_COMMON_H */
