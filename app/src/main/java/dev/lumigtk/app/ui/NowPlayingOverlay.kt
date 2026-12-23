@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -212,7 +213,16 @@ private fun NowPlayingBody(
         Box(
                 modifier = Modifier
                         .fillMaxSize()
-                        .background(pal.surface),
+                        .background(pal.surface)
+                        // 拦截全屏播放页内所有未被子控件处理的点击/长按/拖动，彻底防止穿透到下方曲库/首页的 ⋮ 菜单与列表
+                        .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                        while (true) {
+                                                awaitPointerEvent().changes
+                                                        .forEach { it.consume() }
+                                        }
+                                }
+                        },
         ) {
                 NowPlayingBackdrop(
                         blurBitmap = state.nowPlayingBlurBitmap,

@@ -107,6 +107,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var coverLoadJob: Job? = null
         private var lastSavedPosMs = 0L
         private var restoredLastPlayback = false
+        private var suppressingTransitionPersist = false
         private var retryOptAfterPlay = false
         @Volatile
         private var optRescanRequested = false
@@ -199,16 +200,28 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 if (path.isNotEmpty()) {
                         nav.onTrackSelected(path)
                 }
-                val dur = controller?.duration?.coerceAtLeast(0L) ?: 0L
+                val mc = controller
+                val dur = mc?.duration?.coerceAtLeast(0L) ?: 0L
+                val curPos = mc?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                if (suppressingTransitionPersist) {
+                        _uiState.update {
+                                it.copy(
+                                        currentTrackPath = path,
+                                        durationMs = dur,
+                                )
+                        }
+                        refreshCurrentTrackVisualsAndLyrics(path)
+                        return
+                }
                 _uiState.update {
                         it.copy(
                                 currentTrackPath = path,
-                                positionMs = 0L,
+                                positionMs = curPos,
                                 durationMs = dur,
                         )
                 }
                 refreshCurrentTrackVisualsAndLyrics(path)
-                persistPlaybackCheckpoint()
+                persistPlaybackCheckpoint(curPos)
         }
 
         private fun refreshCurrentTrackVisualsAndLyrics(trackPath: String) {
@@ -567,13 +580,19 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 } ?: return
                 nav.onTrackSelected(track.path)
                 val cover = coverStore.getCoverPath(cfg.lastTrackName)
-                mc.setMediaItem(PlaybackRuntime.buildMediaItem(track, cover))
-                mc.setPlaybackSpeed(cfg.playbackSpeed)
-                mc.prepare()
-                if (cfg.lastPositionMs > 0L) {
-                        mc.seekTo(cfg.lastPositionMs)
+                suppressingTransitionPersist = true
+                try {
+                        mc.setMediaItem(PlaybackRuntime.buildMediaItem(track, cover))
+                        mc.setPlaybackSpeed(cfg.playbackSpeed)
+                        mc.prepare()
+                        if (cfg.lastPositionMs > 0L) {
+                                mc.seekTo(cfg.lastPositionMs)
+                        }
+                        mc.pause()
+                } finally {
+                        suppressingTransitionPersist = false
                 }
-                mc.pause()
+                lastSavedPosMs = cfg.lastPositionMs
                 _uiState.update {
                         it.copy(
                                 currentTrackPath = track.path,
@@ -1266,6 +1285,10 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         setStatus("已有导入任务在进行中")
                         return true
                 }
+                if (startSec >= 0.0 && endSec >= 0.0 && endSec <= startSec) {
+                        setStatus("裁剪结束时间必须大于开始时间")
+                        return false
+                }
                 val url = VideoImporter.extractSupportedUrl(text)
                 if (url == null) {
                         setStatus("未找到受支持的链接（B 站 / 抖音 / 快手）")
@@ -1489,6 +1512,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 controller?.clearMediaItems()
                 _uiState.update {
                         it.copy(
+                                nowPlayingOpen = false,
                                 currentTrackPath = "",
                                 isPlaying = false,
                                 positionMs = 0L,

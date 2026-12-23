@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -250,16 +251,36 @@ private fun DrawScope.drawPolarRing(
         val ampPx = waveAmpDp.dp.toPx()
         val baseR = minOf(cx, cy) - strokePx - 7.dp.toPx()
 
-        // 背景底环
-        drawCircle(
-                color = trackColor,
-                radius = baseR,
-                center = Offset(cx, cy),
-                style = Stroke(width = strokePx),
-        )
-
         if (frac <= 0.002f) {
+                drawCircle(
+                        color = trackColor,
+                        radius = baseR,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = strokePx),
+                )
                 return
+        }
+
+        // 未播放段轨道：仅绘制剩余未走过的弧段，已走过的波浪段不再显示普通圆环底线
+        val sweepDeg = frac * 360f
+        val gapDeg = ((9.5.dp.toPx() / baseR.coerceAtLeast(1f)) *
+                (180f / PI.toFloat())).coerceIn(3f, 12f)
+        val remainSweep = 360f - sweepDeg - gapDeg * 2f
+        if (frac < 0.998f && remainSweep > 0.5f) {
+                val arcSize = Size(baseR * 2f, baseR * 2f)
+                val arcTopLeft = Offset(cx - baseR, cy - baseR)
+                drawArc(
+                        color = trackColor,
+                        startAngle = -90f + sweepDeg + gapDeg,
+                        sweepAngle = remainSweep,
+                        useCenter = false,
+                        topLeft = arcTopLeft,
+                        size = arcSize,
+                        style = Stroke(
+                                width = strokePx,
+                                cap = StrokeCap.Round,
+                        ),
+                )
         }
 
         // 极坐标波浪进度弧（12 点钟方向起顺时针生长）

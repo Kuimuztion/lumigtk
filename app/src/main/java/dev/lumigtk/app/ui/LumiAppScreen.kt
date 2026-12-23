@@ -824,6 +824,12 @@ private fun HomeCardsPage(
         onNavigate: (AppPage, String) -> Unit,
         onOpenCardMenu: (HomeCardKind) -> Unit,
 ) {
+        val trackNamesSet = remember(state.tracks) {
+                state.tracks.mapTo(HashSet()) { File(it.path).name }
+        }
+        val validFavCount = remember(state.favorites, trackNamesSet) {
+                state.favorites.count { it in trackNamesSet }
+        }
         val plFallback = remember(state.playlists, state.trackCovers) {
                 state.playlists.firstNotNullOfOrNull { pl ->
                         pl.coverPath.ifEmpty {
@@ -867,7 +873,7 @@ private fun HomeCardsPage(
                 HomeEntryCoverCard(
                         kind = HomeCardKind.FAVORITES,
                         title = "收藏",
-                        subtitle = "${state.favorites.size} 首喜爱曲目",
+                        subtitle = "$validFavCount 首喜爱曲目",
                         coverPath = state.homeCovers[HomeCardKind.FAVORITES]
                                 .orEmpty()
                                 .ifEmpty { favFallback },
@@ -1309,7 +1315,25 @@ private fun PlaylistDetailPage(
                         pal = pal,
                         allowDragReorder = true,
                         onPlayTrackAt = { idx -> onPlayInScope(scopedTracks, idx) },
-                        onReorderTracks = onReorder,
+                        onReorderTracks = { from, to ->
+                                val fromName = scopedTracks.getOrNull(from)
+                                        ?.let { File(it.path).name }
+                                val toName = scopedTracks.getOrNull(to)
+                                        ?.let { File(it.path).name }
+                                val rawFrom = if (fromName != null) {
+                                        playlist.trackNames.indexOf(fromName)
+                                } else {
+                                        -1
+                                }
+                                val rawTo = if (toName != null) {
+                                        playlist.trackNames.indexOf(toName)
+                                } else {
+                                        -1
+                                }
+                                if (rawFrom >= 0 && rawTo >= 0 && rawFrom != rawTo) {
+                                        onReorder(rawFrom, rawTo)
+                                }
+                        },
                         onOpenTrackMenu = onOpenTrackMenu,
                         modifier = Modifier
                                 .weight(1f)
