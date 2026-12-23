@@ -35,16 +35,30 @@ bool win_player_is_current_gen(uintptr_t gen);
  * win_player_open - 打开并立即播放本地宽字符路径音频（支持 FLAC/MP3/M4A/WAV 等）
  * @path: UTF-16 音频文件路径，非 NULL
  *
- * 自动应用当前已设置的播放倍速与静音状态。
+ * 自动应用当前已设置的播放倍速、音量与静音状态。
  * 返回值: true 已开始播放；false 打开或启动失败。
  * 线程安全: 否，须在主线程调用。
  */
 bool win_player_open(const wchar_t *path);
 
 /*
+ * win_player_open_at - 打开本地音频并在就绪后定位到指定位置（可选以暂停态载入）
+ * @path:         UTF-16 音频文件路径，非 NULL
+ * @start_ns:     初始定位位置（纳秒），<= 0 表示从头开始
+ * @start_paused: true 载入并停留在目标位置；false 立即开始播放
+ */
+bool win_player_open_at(const wchar_t *path, int64_t start_ns,
+			bool start_paused);
+
+/*
  * win_player_toggle - 在播放与暂停之间切换状态
  */
 void win_player_toggle(void);
+
+/*
+ * win_player_play - 若当前已暂停则恢复播放
+ */
+void win_player_play(void);
 
 /*
  * win_player_pause - 若正在播放则立即暂停（用于睡眠定时触发）
@@ -80,10 +94,30 @@ int64_t win_player_duration(void);
 void win_player_seek(int64_t ns);
 
 /*
+ * win_player_set_volume - 设置应用内音量（跨曲目保持，范围 [0.0, 1.0]）
+ */
+void win_player_set_volume(float vol);
+
+/*
+ * win_player_get_volume - 查询当前应用内音量 [0.0, 1.0]
+ */
+float win_player_get_volume(void);
+
+/*
  * win_player_set_mute - 设置静音状态（跨曲目保持）
  * @mute: true 静音；false 恢复发声
  */
 void win_player_set_mute(bool mute);
+
+/*
+ * win_player_is_muted - 查询当前是否处于用户静音状态
+ */
+bool win_player_is_muted(void);
+
+/*
+ * win_player_set_drag_mute - 拖拽进度条期间的临时静音，不影响用户静音状态
+ */
+void win_player_set_drag_mute(bool drag_mute);
 
 /*
  * win_player_set_speed - 设置播放倍速（跨曲目保持，范围 [0.5, 2.0]）

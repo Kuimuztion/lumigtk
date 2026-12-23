@@ -68,6 +68,8 @@ bool win_gfx_init(struct win_gfx *g)
 	}
 
 	/* Segoe UI Variable 提供 M3 拉丁字形并自动回退雅黑 */
+	g->fmt_headline = create_fmt(g->dw, L"Segoe UI Variable", 23.0f,
+				     DWRITE_FONT_WEIGHT_BOLD);
 	g->fmt_title = create_fmt(g->dw, L"Segoe UI Variable", 16.0f,
 				  DWRITE_FONT_WEIGHT_SEMI_BOLD);
 	g->fmt_header = create_fmt(g->dw, L"Segoe UI Variable", 14.5f,
@@ -80,8 +82,13 @@ bool win_gfx_init(struct win_gfx *g)
 				  DWRITE_FONT_WEIGHT_NORMAL);
 	g->fmt_mono = create_fmt(g->dw, L"Cascadia Mono", 12.5f,
 				 DWRITE_FONT_WEIGHT_NORMAL);
-	if (!g->fmt_title || !g->fmt_header || !g->fmt_regular ||
-	    !g->fmt_label || !g->fmt_small || !g->fmt_mono) {
+	g->fmt_lyric_active = create_fmt(g->dw, L"Segoe UI Variable", 18.0f,
+					 DWRITE_FONT_WEIGHT_SEMI_BOLD);
+	g->fmt_lyric_dim = create_fmt(g->dw, L"Segoe UI Variable", 14.5f,
+				      DWRITE_FONT_WEIGHT_NORMAL);
+	if (!g->fmt_headline || !g->fmt_title || !g->fmt_header ||
+	    !g->fmt_regular || !g->fmt_label || !g->fmt_small ||
+	    !g->fmt_mono || !g->fmt_lyric_active || !g->fmt_lyric_dim) {
 		win_gfx_shutdown(g);
 		return false;
 	}
@@ -92,6 +99,10 @@ void win_gfx_shutdown(struct win_gfx *g)
 {
 	if (!g)
 		return;
+	if (g->fmt_lyric_dim)
+		IDWriteTextFormat_Release(g->fmt_lyric_dim);
+	if (g->fmt_lyric_active)
+		IDWriteTextFormat_Release(g->fmt_lyric_active);
 	if (g->fmt_mono)
 		IDWriteTextFormat_Release(g->fmt_mono);
 	if (g->fmt_small)
@@ -104,6 +115,8 @@ void win_gfx_shutdown(struct win_gfx *g)
 		IDWriteTextFormat_Release(g->fmt_header);
 	if (g->fmt_title)
 		IDWriteTextFormat_Release(g->fmt_title);
+	if (g->fmt_headline)
+		IDWriteTextFormat_Release(g->fmt_headline);
 	if (g->stroke_round)
 		ID2D1StrokeStyle_Release(g->stroke_round);
 	if (g->dw)
@@ -270,6 +283,7 @@ void win_draw_clipped_ripple(ID2D1HwndRenderTarget *rt, ID2D1Factory *d2d,
 	D2D1_ELLIPSE wave;
 	float w = rc.right - rc.left;
 	float h = rc.bottom - rc.top;
+	D2D1_SIZE_F lsz = { w > 1.0f ? w : 1.0f, h > 1.0f ? h : 1.0f };
 	float max_r;
 
 	if (progress <= 0.0f || progress >= 1.0f)
@@ -277,7 +291,7 @@ void win_draw_clipped_ripple(ID2D1HwndRenderTarget *rt, ID2D1Factory *d2d,
 	if (FAILED(ID2D1Factory_CreateRoundedRectangleGeometry(d2d, &rr, &geo))
 	    || !geo)
 		return;
-	if (FAILED(ID2D1HwndRenderTarget_CreateLayer(rt, NULL, &layer)) ||
+	if (FAILED(ID2D1HwndRenderTarget_CreateLayer(rt, &lsz, &layer)) ||
 	    !layer) {
 		ID2D1RoundedRectangleGeometry_Release(geo);
 		return;
@@ -958,4 +972,533 @@ void win_draw_icon_more(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
 
 		ID2D1HwndRenderTarget_FillEllipse(rt, &dot, (ID2D1Brush *)br);
 	}
+}
+
+void win_draw_circular_bitmap(ID2D1HwndRenderTarget *rt,
+			      const struct win_gfx *g,
+			      ID2D1SolidColorBrush *br, ID2D1Bitmap *bmp,
+			      uint32_t bw, uint32_t bh, D2D1_RECT_F rc,
+			      float spin_deg, const struct win_palette *pal)
+{
+	float w = rc.right - rc.left;
+	float h = rc.bottom - rc.top;
+	float rad = (w < h ? w : h) * 0.5f;
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_ELLIPSE el = { { cx, cy }, rad, rad };
+	D2D1_COLOR_F rim = pal->outline_variant;
+
+	if (!bmp || bw == 0 || bh == 0) {
+		/* 无封面时绘制柔和的 Monet 圆形占位底 + 居中音符 */
+		D2D1_RECT_F ic = win_d2d_rect(cx - rad * 0.45f,
+					      cy - rad * 0.45f,
+					      rad * 0.90f, rad * 0.90f);
+
+		win_draw_circle_fill(rt, br, rc, pal->primary_container);
+		if (rad > 48.0f) {
+			/* 大尺寸封面时绘制精致的中心装饰光圈与大号音符 */
+			D2D1_ELLIPSE inner = { { cx, cy }, rad * 0.34f,
+					       rad * 0.34f };
+			D2D1_COLOR_F ring = pal->on_primary_container;
+			float sc = rad / 32.0f;
+			D2D1_ELLIPSE head = { { cx - 2.0f * sc, cy + 3.4f * sc },
+					      2.8f * sc, 2.1f * sc };
+			D2D1_POINT_2F s0 = { cx + 0.5f * sc, cy + 3.2f * sc };
+			D2D1_POINT_2F s1 = { cx + 0.5f * sc, cy - 5.4f * sc };
+			D2D1_POINT_2F fl = { cx + 5.0f * sc, cy - 3.6f * sc };
+
+			ring.a = 0.14f;
+			ID2D1SolidColorBrush_SetColor(br, &ring);
+			ID2D1HwndRenderTarget_FillEllipse(rt, &inner,
+							  (ID2D1Brush *)br);
+			ID2D1SolidColorBrush_SetColor(
+				br, &pal->on_primary_container);
+			ID2D1HwndRenderTarget_FillEllipse(rt, &head,
+							  (ID2D1Brush *)br);
+			ID2D1HwndRenderTarget_DrawLine(
+				rt, s0, s1, (ID2D1Brush *)br, 3.2f,
+				g->stroke_round);
+			ID2D1HwndRenderTarget_DrawLine(
+				rt, s1, fl, (ID2D1Brush *)br, 3.6f,
+				g->stroke_round);
+		} else {
+			win_draw_icon_note(rt, g, br, ic,
+					   pal->on_primary_container);
+		}
+		rim.a = 0.55f;
+		win_draw_circle_stroke(rt, br, rc, 1.2f, rim);
+		return;
+	}
+
+	/* 使用零离屏层 ID2D1BitmapBrush 直接单次填充椭圆，消除大分辨率 Layer 切换卡顿 */
+	{
+		ID2D1BitmapBrush *bbr = NULL;
+		D2D1_BITMAP_BRUSH_PROPERTIES bbp;
+		D2D1_BRUSH_PROPERTIES bp;
+		float side = (float)(bw < bh ? bw : bh);
+		float sc = (rad * 2.0f) / (side > 1.0f ? side : 1.0f);
+		float bcx = (float)bw * 0.5f;
+		float bcy = (float)bh * 0.5f;
+		float ang = spin_deg * (PI_F / 180.0f);
+		float ca = fabsf(spin_deg) > 0.01f ? cosf(ang) : 1.0f;
+		float sa = fabsf(spin_deg) > 0.01f ? sinf(ang) : 0.0f;
+		float a = sc * ca;
+		float b = sc * sa;
+
+		bbp.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+		bbp.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+		bbp.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+		bp.opacity = 1.0f;
+		bp.transform._11 = a;
+		bp.transform._12 = b;
+		bp.transform._21 = -b;
+		bp.transform._22 = a;
+		bp.transform._31 = cx - (bcx * a - bcy * b);
+		bp.transform._32 = cy - (bcx * b + bcy * a);
+
+		/* 直接调用 VTable 规避 MinGW d2d1.h 中 2 参数宏定义缺陷 */
+		if (SUCCEEDED(rt->lpVtbl->Base.CreateBitmapBrush(
+				(ID2D1RenderTarget *)rt, bmp, &bbp, &bp,
+				&bbr)) && bbr) {
+			ID2D1HwndRenderTarget_FillEllipse(
+				rt, &el, (ID2D1Brush *)bbr);
+			ID2D1BitmapBrush_Release(bbr);
+		}
+	}
+	rim.a = 0.36f;
+	win_draw_circle_stroke(rt, br, rc, 1.2f, rim);
+}
+
+static void draw_polar_arc_path(ID2D1HwndRenderTarget *rt,
+				const struct win_gfx *g,
+				ID2D1SolidColorBrush *br, float cx, float cy,
+				float radius, float a0, float a1,
+				float wave_cycles, float phase, float amp,
+				float stroke_w, D2D1_COLOR_F col)
+{
+	ID2D1PathGeometry *geo = NULL;
+	ID2D1GeometrySink *sink = NULL;
+	float span = a1 - a0;
+	int steps;
+	int i;
+
+	if (span <= 0.005f)
+		return;
+	if (FAILED(ID2D1Factory_CreatePathGeometry(g->d2d, &geo)) || !geo)
+		return;
+	steps = (int)(span * radius * 0.35f);
+	if (steps < 18)
+		steps = 18;
+	if (steps > 240)
+		steps = 240;
+	if (SUCCEEDED(ID2D1PathGeometry_Open(geo, &sink)) && sink) {
+		for (i = 0; i <= steps; ++i) {
+			float t = (float)i / (float)steps;
+			float ang = a0 + span * t;
+			float r = radius;
+			D2D1_POINT_2F pt;
+
+			if (amp > 0.08f) {
+				/* 起止两端柔和包络，避免与圆形端点突变 */
+				float edge = sinf(t * PI_F);
+				float env = edge < 0.25f ? edge / 0.25f : 1.0f;
+
+				r += sinf((ang + PI_F * 0.5f) * wave_cycles -
+					  phase) * amp * env;
+			}
+			pt.x = cx + cosf(ang) * r;
+			pt.y = cy + sinf(ang) * r;
+			if (i == 0)
+				ID2D1GeometrySink_BeginFigure(
+					sink, pt, D2D1_FIGURE_BEGIN_HOLLOW);
+			else
+				ID2D1GeometrySink_AddLine(sink, pt);
+		}
+		ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_OPEN);
+		ID2D1GeometrySink_Close(sink);
+		ID2D1GeometrySink_Release(sink);
+		ID2D1SolidColorBrush_SetColor(br, &col);
+		ID2D1HwndRenderTarget_DrawGeometry(rt, (ID2D1Geometry *)geo,
+						   (ID2D1Brush *)br, stroke_w,
+						   g->stroke_round);
+	}
+	ID2D1PathGeometry_Release(geo);
+}
+
+void win_draw_polar_wavy_ring(ID2D1HwndRenderTarget *rt,
+			      const struct win_gfx *g,
+			      ID2D1SolidColorBrush *br, float cx, float cy,
+			      float radius, double frac, float phase,
+			      float wave_amp, bool wavy, bool active,
+			      const struct win_palette *pal)
+{
+	float start_ang = -PI_F * 0.5f;
+	float two_pi = PI_F * 2.0f;
+	float sweep;
+	float gap_ang;
+	float sw = active ? 5.2f : 4.2f;
+	float eff_amp = wavy ? (wave_amp * 1.45f) : 0.0f;
+	D2D1_COLOR_F track_col = pal->outline_variant;
+	float head_ang;
+	float hx;
+	float hy;
+
+	if (frac < 0.0)
+		frac = 0.0;
+	if (frac > 1.0)
+		frac = 1.0;
+	sweep = (float)frac * two_pi;
+	gap_ang = radius > 10.0f ? (11.0f / radius) : 0.08f;
+	track_col.a = 0.62f;
+
+	/* 未播轨道弧段：留出 M3 标志性断点间隙 */
+	if (frac <= 0.015) {
+		D2D1_ELLIPSE full = { { cx, cy }, radius, radius };
+
+		ID2D1SolidColorBrush_SetColor(br, &track_col);
+		ID2D1HwndRenderTarget_DrawEllipse(rt, &full, (ID2D1Brush *)br,
+						  4.0f, NULL);
+	} else if (frac < 0.985) {
+		float in_a0 = start_ang + sweep + gap_ang;
+		float in_a1 = start_ang + two_pi - gap_ang;
+
+		if (in_a1 > in_a0 + 0.02f) {
+			draw_polar_arc_path(rt, g, br, cx, cy, radius,
+					    in_a0, in_a1, 0.0f, 0.0f, 0.0f,
+					    4.0f, track_col);
+			/* M3 末端停止点 */
+			if (in_a1 - in_a0 > 0.25f) {
+				D2D1_ELLIPSE stop = {
+					{ cx + cosf(in_a1) * radius,
+					  cy + sinf(in_a1) * radius },
+					2.4f, 2.4f,
+				};
+
+				ID2D1SolidColorBrush_SetColor(br,
+							      &pal->primary);
+				ID2D1HwndRenderTarget_FillEllipse(
+					rt, &stop, (ID2D1Brush *)br);
+			}
+		}
+	}
+
+	/* 已播动态波浪弧段（14 周期极坐标正弦波，暂停时平滑拉直为圆弧） */
+	if (sweep > 0.015f) {
+		float a1 = start_ang + sweep;
+
+		if (frac < 0.995 && sweep > gap_ang * 0.6f)
+			a1 -= gap_ang * 0.35f;
+		draw_polar_arc_path(rt, g, br, cx, cy, radius, start_ang, a1,
+				    14.0f, phase, eff_amp, sw, pal->primary);
+	}
+
+	/* 当前进度球形拖拽手柄（12 点钟起始随进度顺时针游走） */
+	head_ang = start_ang + sweep;
+	hx = cx + cosf(head_ang) * radius;
+	hy = cy + sinf(head_ang) * radius;
+	{
+		float kr = active ? 7.6f : 5.4f;
+		D2D1_ELLIPSE halo = { { hx, hy }, kr + 2.2f, kr + 2.2f };
+		D2D1_ELLIPSE knob = { { hx, hy }, kr, kr };
+
+		ID2D1SolidColorBrush_SetColor(br, &pal->surface);
+		ID2D1HwndRenderTarget_FillEllipse(rt, &halo, (ID2D1Brush *)br);
+		ID2D1SolidColorBrush_SetColor(br, &pal->primary);
+		ID2D1HwndRenderTarget_FillEllipse(rt, &knob, (ID2D1Brush *)br);
+	}
+}
+
+void win_draw_icon_back(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_POINT_2F p0 = { cx + 5.5f, cy };
+	D2D1_POINT_2F p1 = { cx - 5.0f, cy };
+	D2D1_POINT_2F a1 = { cx - 0.5f, cy - 4.8f };
+	D2D1_POINT_2F a2 = { cx - 0.5f, cy + 4.8f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)br, 1.8f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, a1, p1, (ID2D1Brush *)br, 1.8f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, a2, p1, (ID2D1Brush *)br, 1.8f,
+				       g->stroke_round);
+}
+
+void win_draw_icon_pin(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+		       ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+		       bool pinned, D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_POINT_2F h0 = { cx - 4.0f, cy - 5.0f };
+	D2D1_POINT_2F h1 = { cx + 4.0f, cy - 5.0f };
+	D2D1_POINT_2F b0 = { cx - 5.0f, cy + 0.8f };
+	D2D1_POINT_2F b1 = { cx + 5.0f, cy + 0.8f };
+	D2D1_POINT_2F s0 = { cx, cy + 0.8f };
+	D2D1_POINT_2F s1 = { cx, cy + 6.2f };
+	D2D1_RECT_F body = { cx - 3.0f, cy - 5.0f, cx + 3.0f, cy + 0.8f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	if (pinned)
+		win_draw_round_fill(rt, br, body, 1.2f, col);
+	else
+		win_draw_round_stroke(rt, br, body, 1.2f, 1.4f, col);
+	ID2D1HwndRenderTarget_DrawLine(rt, h0, h1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, b0, b1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, s0, s1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+}
+
+void win_draw_icon_volume(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  float volume, bool muted, D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_RECT_F box = { cx - 6.5f, cy - 2.6f, cx - 3.2f, cy + 2.6f };
+	D2D1_POINT_2F c0 = { cx - 3.2f, cy - 2.6f };
+	D2D1_POINT_2F c1 = { cx + 0.6f, cy - 5.5f };
+	D2D1_POINT_2F c2 = { cx + 0.6f, cy + 5.5f };
+	D2D1_POINT_2F c3 = { cx - 3.2f, cy + 2.6f };
+
+	win_draw_round_fill(rt, br, box, 0.8f, col);
+	fill_triangle(rt, g->d2d, br, c0, c1, c2, col);
+	fill_triangle(rt, g->d2d, br, c0, c2, c3, col);
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	if (muted || volume <= 0.01f) {
+		D2D1_POINT_2F x0 = { cx + 3.0f, cy - 2.8f };
+		D2D1_POINT_2F x1 = { cx + 7.2f, cy + 2.8f };
+		D2D1_POINT_2F x2 = { cx + 7.2f, cy - 2.8f };
+		D2D1_POINT_2F x3 = { cx + 3.0f, cy + 2.8f };
+
+		ID2D1HwndRenderTarget_DrawLine(rt, x0, x1, (ID2D1Brush *)br,
+					       1.5f, g->stroke_round);
+		ID2D1HwndRenderTarget_DrawLine(rt, x2, x3, (ID2D1Brush *)br,
+					       1.5f, g->stroke_round);
+		return;
+	}
+	{
+		D2D1_POINT_2F w1a = { cx + 3.4f, cy - 2.6f };
+		D2D1_POINT_2F w1b = { cx + 3.4f, cy + 2.6f };
+
+		ID2D1HwndRenderTarget_DrawLine(rt, w1a, w1b, (ID2D1Brush *)br,
+					       1.6f, g->stroke_round);
+		if (volume > 0.45f) {
+			D2D1_POINT_2F w2a = { cx + 6.2f, cy - 4.4f };
+			D2D1_POINT_2F w2b = { cx + 6.2f, cy + 4.4f };
+
+			ID2D1HwndRenderTarget_DrawLine(rt, w2a, w2b,
+						       (ID2D1Brush *)br, 1.6f,
+						       g->stroke_round);
+		}
+	}
+}
+
+void win_draw_icon_search(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_ELLIPSE lens = { { cx - 1.5f, cy - 1.5f }, 4.6f, 4.6f };
+	D2D1_POINT_2F h0 = { cx + 2.0f, cy + 2.0f };
+	D2D1_POINT_2F h1 = { cx + 5.8f, cy + 5.8f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_DrawEllipse(rt, &lens, (ID2D1Brush *)br, 1.6f,
+					  g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, h0, h1, (ID2D1Brush *)br, 1.8f,
+				       g->stroke_round);
+}
+
+void win_draw_icon_image(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			 ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			 D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_RECT_F frm = { cx - 6.0f, cy - 5.0f, cx + 6.0f, cy + 5.0f };
+	D2D1_ELLIPSE sun = { { cx - 2.4f, cy - 1.8f }, 1.2f, 1.2f };
+	D2D1_POINT_2F m0 = { cx - 4.6f, cy + 3.6f };
+	D2D1_POINT_2F m1 = { cx + 0.5f, cy - 1.0f };
+	D2D1_POINT_2F m2 = { cx + 4.8f, cy + 3.6f };
+
+	win_draw_round_stroke(rt, br, frm, 2.0f, 1.4f, col);
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_FillEllipse(rt, &sun, (ID2D1Brush *)br);
+	ID2D1HwndRenderTarget_DrawLine(rt, m0, m1, (ID2D1Brush *)br, 1.4f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, m1, m2, (ID2D1Brush *)br, 1.4f,
+				       g->stroke_round);
+}
+
+void win_draw_icon_lyrics(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	D2D1_POINT_2F a0 = { cx - 5.5f, cy - 4.0f };
+	D2D1_POINT_2F a1 = { cx + 5.5f, cy - 4.0f };
+	D2D1_POINT_2F b0 = { cx - 5.5f, cy };
+	D2D1_POINT_2F b1 = { cx + 3.8f, cy };
+	D2D1_POINT_2F c0 = { cx - 5.5f, cy + 4.0f };
+	D2D1_POINT_2F c1 = { cx + 1.5f, cy + 4.0f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_DrawLine(rt, a0, a1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, b0, b1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, c0, c1, (ID2D1Brush *)br, 1.6f,
+				       g->stroke_round);
+}
+
+void win_draw_rounded_bitmap(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			     ID2D1Bitmap *bmp, uint32_t bw, uint32_t bh,
+			     D2D1_RECT_F rc, float radius, float opacity)
+{
+	ID2D1BitmapBrush *bbr = NULL;
+	D2D1_ROUNDED_RECT rr = { rc, radius, radius };
+	D2D1_BITMAP_BRUSH_PROPERTIES bbp;
+	D2D1_BRUSH_PROPERTIES bp;
+	float rw = rc.right - rc.left;
+	float rh = rc.bottom - rc.top;
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float sx;
+	float sy;
+	float sc;
+
+	(void)g;
+	if (!bmp || bw == 0 || bh == 0 || rw <= 1.0f || rh <= 1.0f)
+		return;
+	sx = rw / (float)bw;
+	sy = rh / (float)bh;
+	sc = sx > sy ? sx : sy;
+
+	bbp.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+	bbp.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+	bbp.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+	bp.opacity = opacity;
+	bp.transform._11 = sc;
+	bp.transform._12 = 0.0f;
+	bp.transform._21 = 0.0f;
+	bp.transform._22 = sc;
+	bp.transform._31 = cx - (float)bw * 0.5f * sc;
+	bp.transform._32 = cy - (float)bh * 0.5f * sc;
+
+	if (SUCCEEDED(rt->lpVtbl->Base.CreateBitmapBrush(
+			(ID2D1RenderTarget *)rt, bmp, &bbp, &bp, &bbr)) &&
+	    bbr) {
+		ID2D1HwndRenderTarget_FillRoundedRectangle(
+			rt, &rr, (ID2D1Brush *)bbr);
+		ID2D1BitmapBrush_Release(bbr);
+	}
+}
+
+void win_draw_icon_heart(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			 ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			 bool filled, D2D1_COLOR_F col)
+{
+	ID2D1PathGeometry *path = NULL;
+	ID2D1GeometrySink *sink = NULL;
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float sz = (rc.right - rc.left) < (rc.bottom - rc.top)
+		   ? (rc.right - rc.left) : (rc.bottom - rc.top);
+	float u = sz * 0.34f;
+	D2D1_POINT_2F bot = { cx, cy + u * 0.92f };
+	D2D1_BEZIER_SEGMENT b1 = {
+		{ cx - u * 1.15f, cy + u * 0.20f },
+		{ cx - u * 1.15f, cy - u * 0.85f },
+		{ cx, cy - u * 0.32f },
+	};
+	D2D1_BEZIER_SEGMENT b2 = {
+		{ cx + u * 1.15f, cy - u * 0.85f },
+		{ cx + u * 1.15f, cy + u * 0.20f },
+		bot,
+	};
+
+	if (FAILED(ID2D1Factory_CreatePathGeometry(g->d2d, &path)) || !path)
+		return;
+	if (SUCCEEDED(ID2D1PathGeometry_Open(path, &sink)) && sink) {
+		ID2D1GeometrySink_BeginFigure(
+			sink, bot,
+			filled ? D2D1_FIGURE_BEGIN_FILLED
+			       : D2D1_FIGURE_BEGIN_HOLLOW);
+		ID2D1GeometrySink_AddBezier(sink, &b1);
+		ID2D1GeometrySink_AddBezier(sink, &b2);
+		ID2D1GeometrySink_EndFigure(sink, D2D1_FIGURE_END_CLOSED);
+		ID2D1GeometrySink_Close(sink);
+		ID2D1GeometrySink_Release(sink);
+		ID2D1SolidColorBrush_SetColor(br, &col);
+		if (filled)
+			ID2D1HwndRenderTarget_FillGeometry(
+				rt, (ID2D1Geometry *)path, (ID2D1Brush *)br,
+				NULL);
+		else
+			ID2D1HwndRenderTarget_DrawGeometry(
+				rt, (ID2D1Geometry *)path, (ID2D1Brush *)br,
+				sz > 28.0f ? 2.4f : 1.7f, g->stroke_round);
+	}
+	ID2D1PathGeometry_Release(path);
+}
+
+void win_draw_icon_playlist_big(ID2D1HwndRenderTarget *rt,
+				const struct win_gfx *g,
+				ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+				D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float sz = (rc.right - rc.left) * 0.36f;
+	float lw = sz > 18.0f ? 2.6f : 1.8f;
+	D2D1_POINT_2F a0 = { cx - sz, cy - sz * 0.55f };
+	D2D1_POINT_2F a1 = { cx + sz * 0.85f, cy - sz * 0.55f };
+	D2D1_POINT_2F b0 = { cx - sz, cy };
+	D2D1_POINT_2F b1 = { cx + sz * 0.85f, cy };
+	D2D1_POINT_2F c0 = { cx - sz, cy + sz * 0.55f };
+	D2D1_POINT_2F c1 = { cx + sz * 0.15f, cy + sz * 0.55f };
+	D2D1_ELLIPSE note = { { cx + sz * 0.55f, cy + sz * 0.55f },
+			      sz * 0.24f, sz * 0.19f };
+	D2D1_POINT_2F stem0 = { cx + sz * 0.77f, cy + sz * 0.52f };
+	D2D1_POINT_2F stem1 = { cx + sz * 0.77f, cy - sz * 0.12f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_DrawLine(rt, a0, a1, (ID2D1Brush *)br, lw,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, b0, b1, (ID2D1Brush *)br, lw,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_DrawLine(rt, c0, c1, (ID2D1Brush *)br, lw,
+				       g->stroke_round);
+	ID2D1HwndRenderTarget_FillEllipse(rt, &note, (ID2D1Brush *)br);
+	ID2D1HwndRenderTarget_DrawLine(rt, stem0, stem1, (ID2D1Brush *)br, lw,
+				       g->stroke_round);
+}
+
+void win_draw_icon_library_big(ID2D1HwndRenderTarget *rt,
+			       const struct win_gfx *g,
+			       ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			       D2D1_COLOR_F col)
+{
+	float cx = (rc.left + rc.right) * 0.5f;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float r = (rc.right - rc.left) * 0.34f;
+	D2D1_ELLIPSE outer = { { cx, cy }, r, r };
+	D2D1_ELLIPSE inner = { { cx, cy }, r * 0.30f, r * 0.30f };
+	D2D1_ELLIPSE dot = { { cx, cy }, r * 0.10f, r * 0.10f };
+
+	ID2D1SolidColorBrush_SetColor(br, &col);
+	ID2D1HwndRenderTarget_DrawEllipse(rt, &outer, (ID2D1Brush *)br,
+					  2.6f, g->stroke_round);
+	ID2D1HwndRenderTarget_DrawEllipse(rt, &inner, (ID2D1Brush *)br,
+					  2.2f, g->stroke_round);
+	ID2D1HwndRenderTarget_FillEllipse(rt, &dot, (ID2D1Brush *)br);
 }

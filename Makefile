@@ -15,7 +15,9 @@ SRCS := src/win32/win_main.c src/win32/win_common.c \
 	src/win32/win_importer.c src/win32/win_monet.c \
 	src/win32/win_draw.c src/win32/win_dialogs.c \
 	src/win32/win_queue.c src/win32/win_colorpicker.c \
-	src/win32/win_audio_opt.c
+	src/win32/win_audio_opt.c src/win32/win_covers.c \
+	src/win32/win_lyrics.c src/win32/win_smtc.c \
+	src/win32/win_playlists.c
 OBJS := $(patsubst src/win32/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 RES := $(BUILD_DIR)/lumigtk.res
 CFLAGS += -std=c17 -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -Isrc/win32
@@ -30,11 +32,13 @@ endif
 LDFLAGS += -municode -mwindows -static-libgcc
 LDLIBS += -ld2d1 -ldwrite -lwindowscodecs -ldwmapi \
 	-lmfplay -lmfplat -lmfuuid -lole32 -lshell32 -luuid \
-	-ladvapi32 -luser32 -lgdi32 -lm
+	-lwinhttp -ladvapi32 -luser32 -lgdi32 -lm
 else
 CC ?= cc
 TARGET := lumigtk
-SRCS := src/main.c src/common.c src/settings.c src/player.c src/importer.c
+SRCS := src/main.c src/common.c src/settings.c src/player.c src/importer.c \
+	src/monet.c src/queue.c src/audio_opt.c src/covers.c src/lyrics.c \
+	src/playlists.c src/widgets.c src/dialogs_gtk.c
 OBJS := $(SRCS:.c=.o)
 PKGS := gtk4 gstreamer-1.0 gdk-pixbuf-2.0
 CFLAGS += -std=gnu17 $(shell pkg-config --cflags $(PKGS))
@@ -45,7 +49,7 @@ CFLAGS += -g -O0 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 \
 else
 CFLAGS += -O2 -Wall -Wextra -Wno-unused-parameter
 endif
-LDLIBS += $(shell pkg-config --libs $(PKGS))
+LDLIBS += $(shell pkg-config --libs $(PKGS)) -lm
 endif
 
 all: $(TARGET)

@@ -43,6 +43,14 @@ static wchar_t g_playing_path[WIN_PATH_CAP];
 static volatile LONG g_running;
 static volatile LONG g_stop_req;
 static volatile LONG g_rescan_req;
+static volatile LONG g_bitrate_kbps = 128;
+
+void win_audio_opt_set_bitrate(int kbps)
+{
+	if (kbps != 128 && kbps != 192 && kbps != 256)
+		kbps = 128;
+	InterlockedExchange(&g_bitrate_kbps, kbps);
+}
 
 static BOOL CALLBACK init_state_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -270,21 +278,58 @@ static bool is_up_to_date(const struct opt_table *t, const wchar_t *fname,
 }
 
 static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
+			    double start_sec, double end_sec,
 			    char **err_out, bool cancelable)
 {
-	const wchar_t *argv[] = {
-		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error", L"-y",
-		L"-i", src_path, L"-map", L"0:a:0", L"-vn",
-		L"-c:a", L"aac", L"-b:a", L"128k", L"-ar", L"44100",
-		L"-ac", L"2", L"-movflags", L"+faststart",
-		dst_path, NULL,
-	};
+	wchar_t br_arg[16];
+	wchar_t ss_arg[32];
+	wchar_t to_arg[32];
+	const wchar_t *argv[32];
+	LONG br = InterlockedCompareExchange(&g_bitrate_kbps, 0, 0);
 	char *out = NULL;
 	uint64_t out_sz = 0;
 	bool ok;
+	int n = 0;
 
 	if (!src_path || !*src_path || !dst_path || !*dst_path)
 		return false;
+	if (br != 128 && br != 192 && br != 256)
+		br = 128;
+	_snwprintf(br_arg, 16, L"%ldk", (long)br);
+
+	argv[n++] = L"ffmpeg";
+	argv[n++] = L"-hide_banner";
+	argv[n++] = L"-loglevel";
+	argv[n++] = L"error";
+	argv[n++] = L"-y";
+	argv[n++] = L"-i";
+	argv[n++] = src_path;
+	if (start_sec > 0.0) {
+		_snwprintf(ss_arg, 32, L"%.3f", start_sec);
+		argv[n++] = L"-ss";
+		argv[n++] = ss_arg;
+	}
+	if (end_sec > 0.0 && (start_sec < 0.0 || end_sec > start_sec)) {
+		_snwprintf(to_arg, 32, L"%.3f", end_sec);
+		argv[n++] = L"-to";
+		argv[n++] = to_arg;
+	}
+	argv[n++] = L"-map";
+	argv[n++] = L"0:a:0";
+	argv[n++] = L"-vn";
+	argv[n++] = L"-c:a";
+	argv[n++] = L"aac";
+	argv[n++] = L"-b:a";
+	argv[n++] = br_arg;
+	argv[n++] = L"-ar";
+	argv[n++] = L"44100";
+	argv[n++] = L"-ac";
+	argv[n++] = L"2";
+	argv[n++] = L"-movflags";
+	argv[n++] = L"+faststart";
+	argv[n++] = dst_path;
+	argv[n] = NULL;
+
 	ok = cancelable ? win_run_command_cancelable(argv, &out)
 			: win_run_command(argv, &out);
 	if (!ok || !get_file_stat(dst_path, &out_sz, NULL) ||
@@ -303,14 +348,24 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 			      char **err_out)
 {
-	return encode_m4a_impl(src_path, dst_path, err_out, false);
+	return encode_m4a_impl(src_path, dst_path, -1.0, -1.0, err_out, false);
 }
 
 bool win_audio_opt_encode_m4a_cancelable(const wchar_t *src_path,
 					 const wchar_t *dst_path,
 					 char **err_out)
 {
-	return encode_m4a_impl(src_path, dst_path, err_out, true);
+	return encode_m4a_impl(src_path, dst_path, -1.0, -1.0, err_out, true);
+}
+
+bool win_audio_opt_encode_m4a_range_cancelable(const wchar_t *src_path,
+					       const wchar_t *dst_path,
+					       double start_sec,
+					       double end_sec,
+					       char **err_out)
+{
+	return encode_m4a_impl(src_path, dst_path, start_sec, end_sec,
+			       err_out, true);
 }
 
 void win_audio_opt_mark_current(const wchar_t *audio_path)

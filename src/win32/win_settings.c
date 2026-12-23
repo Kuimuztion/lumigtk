@@ -122,6 +122,27 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 				s->panel_alpha = 0.3;
 			if (s->panel_alpha > 1.0)
 				s->panel_alpha = 1.0;
+		} else if (strcmp(k, "now_playing_blur_bg") == 0) {
+			s->now_playing_blur_bg = strcmp(v, "true") == 0 ||
+						 strcmp(v, "1") == 0;
+		} else if (strcmp(k, "cover_dynamic_color") == 0) {
+			s->cover_dynamic_color = strcmp(v, "true") == 0 ||
+						 strcmp(v, "1") == 0;
+		} else if (strcmp(k, "cover_vinyl_spin") == 0) {
+			s->cover_vinyl_spin = strcmp(v, "true") == 0 ||
+					      strcmp(v, "1") == 0;
+		} else if (strcmp(k, "wavy_ring_enabled") == 0) {
+			s->wavy_ring_enabled = strcmp(v, "true") == 0 ||
+					       strcmp(v, "1") == 0;
+		} else if (strcmp(k, "minimize_to_tray") == 0) {
+			s->minimize_to_tray = strcmp(v, "true") == 0 ||
+					      strcmp(v, "1") == 0;
+		} else if (strcmp(k, "global_hotkeys") == 0) {
+			s->global_hotkeys = strcmp(v, "true") == 0 ||
+					    strcmp(v, "1") == 0;
+		} else if (strcmp(k, "always_on_top") == 0) {
+			s->always_on_top = strcmp(v, "true") == 0 ||
+					   strcmp(v, "1") == 0;
 		}
 		return;
 	}
@@ -145,6 +166,39 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		} else if (strcmp(k, "optimize_audio") == 0) {
 			s->optimize_audio = strcmp(v, "true") == 0 ||
 					    strcmp(v, "1") == 0;
+		} else if (strcmp(k, "audio_bitrate_kbps") == 0) {
+			int br = atoi(v);
+
+			if (br == 128 || br == 192 || br == 256)
+				s->audio_bitrate_kbps = br;
+		} else if (strcmp(k, "volume") == 0) {
+			s->volume = strtod(v, NULL);
+			if (s->volume < 0.0)
+				s->volume = 0.0;
+			if (s->volume > 1.0)
+				s->volume = 1.0;
+		} else if (strcmp(k, "muted") == 0) {
+			s->muted = strcmp(v, "true") == 0 ||
+				   strcmp(v, "1") == 0;
+		} else if (strcmp(k, "remember_playback") == 0) {
+			s->remember_playback = strcmp(v, "true") == 0 ||
+					       strcmp(v, "1") == 0;
+		} else if (strcmp(k, "last_track") == 0) {
+			char unesc[WIN_PATH_CAP * 3];
+			wchar_t *wt;
+
+			unescape_keyfile_value(v, unesc, sizeof(unesc));
+			wt = win_utf8_to_wide(unesc);
+			if (wt) {
+				_snwprintf(s->last_track, WIN_PATH_CAP,
+					   L"%ls", wt);
+				s->last_track[WIN_PATH_CAP - 1] = L'\0';
+				free(wt);
+			}
+		} else if (strcmp(k, "last_position_sec") == 0) {
+			s->last_position_sec = strtod(v, NULL);
+			if (s->last_position_sec < 0.0)
+				s->last_position_sec = 0.0;
 		}
 		return;
 	}
@@ -176,6 +230,17 @@ void win_settings_load(struct win_settings *s)
 	s->playback_speed = 1.0;
 	s->keep_screen_on = false;
 	s->optimize_audio = true;
+	s->audio_bitrate_kbps = 128;
+	s->volume = 1.0;
+	s->muted = false;
+	s->now_playing_blur_bg = true;
+	s->cover_dynamic_color = true;
+	s->cover_vinyl_spin = true;
+	s->wavy_ring_enabled = true;
+	s->minimize_to_tray = false;
+	s->global_hotkeys = false;
+	s->remember_playback = true;
+	s->always_on_top = false;
 	set_default_colors(s);
 
 	if (!settings_path(path, WIN_PATH_CAP))
@@ -241,12 +306,46 @@ void win_settings_save(const struct win_settings *s)
 			free(u8);
 		}
 	}
-	fprintf(fp, "panel_alpha=%.6f\n\n", s->panel_alpha);
+	fprintf(fp, "panel_alpha=%.6f\n"
+		"now_playing_blur_bg=%s\n"
+		"cover_dynamic_color=%s\n"
+		"cover_vinyl_spin=%s\n"
+		"wavy_ring_enabled=%s\n"
+		"minimize_to_tray=%s\n"
+		"global_hotkeys=%s\n"
+		"always_on_top=%s\n\n",
+		s->panel_alpha,
+		s->now_playing_blur_bg ? "true" : "false",
+		s->cover_dynamic_color ? "true" : "false",
+		s->cover_vinyl_spin ? "true" : "false",
+		s->wavy_ring_enabled ? "true" : "false",
+		s->minimize_to_tray ? "true" : "false",
+		s->global_hotkeys ? "true" : "false",
+		s->always_on_top ? "true" : "false");
 	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n"
-		"playback_speed=%.2f\nkeep_screen_on=%s\noptimize_audio=%s\n\n",
+		"playback_speed=%.2f\nkeep_screen_on=%s\noptimize_audio=%s\n"
+		"audio_bitrate_kbps=%d\nvolume=%.3f\nmuted=%s\n"
+		"remember_playback=%s\nlast_position_sec=%.2f\n",
 		s->play_mode, s->autoplay_import ? "true" : "false",
 		speed, s->keep_screen_on ? "true" : "false",
-		s->optimize_audio ? "true" : "false");
+		s->optimize_audio ? "true" : "false",
+		(s->audio_bitrate_kbps == 192 || s->audio_bitrate_kbps == 256)
+			? s->audio_bitrate_kbps : 128,
+		s->volume < 0.0 ? 0.0 : (s->volume > 1.0 ? 1.0 : s->volume),
+		s->muted ? "true" : "false",
+		s->remember_playback ? "true" : "false",
+		s->last_position_sec > 0.0 ? s->last_position_sec : 0.0);
+	if (s->last_track[0]) {
+		char *u8 = win_wide_to_utf8(s->last_track);
+
+		if (u8) {
+			fputs("last_track=", fp);
+			write_escaped_keyfile(fp, u8);
+			fputc('\n', fp);
+			free(u8);
+		}
+	}
+	fputc('\n', fp);
 	fputs("[palette]\n", fp);
 	for (i = 0; i < 3; ++i)
 		fprintf(fp, "color%d=#%02x%02x%02x\n", i + 1,
@@ -655,7 +754,7 @@ void win_image_free(struct win_image_buf *img)
 	memset(img, 0, sizeof(*img));
 }
 
-static bool palette_from_image(const wchar_t *path, int out[3][3])
+bool win_palette_from_image(const wchar_t *path, int out[3][3])
 {
 	struct win_image_buf img;
 	double acc[HUE_BINS][4];
@@ -700,7 +799,7 @@ void win_settings_set_wallpaper(struct win_settings *s, const wchar_t *path)
 
 	_snwprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path ? path : L"");
 	s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
-	if (palette_from_image(s->wallpaper, colors))
+	if (win_palette_from_image(s->wallpaper, colors))
 		memcpy(s->colors, colors, sizeof(colors));
 	else
 		set_default_colors(s);

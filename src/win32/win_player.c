@@ -49,7 +49,11 @@ static bool initialized;
 static bool mf_started;
 static bool want_play;
 static bool muted;
+static bool drag_muted;
+static float player_volume = 1.0f;
 static float playback_speed = 1.0f;
+static int64_t pending_seek_ns = -1;
+static bool pending_pause_after_seek;
 
 /*
  * 解析标准 FLAC STREAMINFO（RFC 9639）获取纳秒级精确时长，
@@ -177,6 +181,8 @@ static void close_media(void)
 	++play_gen;
 	want_play = false;
 	duration_ns = -1;
+	pending_seek_ns = -1;
+	pending_pause_after_seek = false;
 	if (mp) {
 		IMFPMediaPlayer_Shutdown(mp);
 		IMFPMediaPlayer_Release(mp);
@@ -217,7 +223,16 @@ bool win_player_is_current_gen(uintptr_t gen)
 	return initialized && gen == play_gen;
 }
 
-bool win_player_open(const wchar_t *path)
+static void apply_audio_output_state(IMFPMediaPlayer *p)
+{
+	if (!p)
+		return;
+	IMFPMediaPlayer_SetVolume(p, player_volume);
+	IMFPMediaPlayer_SetMute(p, (muted || drag_muted) ? TRUE : FALSE);
+}
+
+bool win_player_open_at(const wchar_t *path, int64_t start_ns,
+			bool start_paused)
 {
 	IMFPMediaPlayer *p = NULL;
 	IMFPMediaItem *item = NULL;
@@ -262,19 +277,30 @@ bool win_player_open(const wchar_t *path)
 	IMFPMediaItem_Release(item);
 	item = NULL;
 
-	if (muted)
-		IMFPMediaPlayer_SetMute(p, TRUE);
+	apply_audio_output_state(p);
 
-	hr = IMFPMediaPlayer_Play(p);
-	if (FAILED(hr))
-		goto out_shutdown_mp;
+	if (start_ns > 0)
+		pending_seek_ns = start_ns;
+	pending_pause_after_seek = start_paused;
+
+	if (start_paused) {
+		/*
+		 * MFPlay 处于初始 STOPPED 态时不可直接 Pause（会触发 0xC00D36FC），
+		 * 保持加载就绪态并保留 pending_seek_ns，待用户点播放时无缝续播。
+		 */
+		want_play = false;
+	} else {
+		hr = IMFPMediaPlayer_Play(p);
+		if (FAILED(hr))
+			goto out_shutdown_mp;
+		want_play = true;
+	}
 
 	if (fabsf(playback_speed - 1.0f) > 0.01f)
 		IMFPMediaPlayer_SetRate(p, playback_speed);
 
 	mp = p;
 	mp_cb = cb;
-	want_play = true;
 	return true;
 
 out_release_item:
@@ -288,6 +314,11 @@ out_release_cb:
 	return false;
 }
 
+bool win_player_open(const wchar_t *path)
+{
+	return win_player_open_at(path, 0, false);
+}
+
 void win_player_toggle(void)
 {
 	HRESULT hr;
@@ -297,6 +328,14 @@ void win_player_toggle(void)
 	hr = want_play ? IMFPMediaPlayer_Pause(mp) : IMFPMediaPlayer_Play(mp);
 	if (SUCCEEDED(hr))
 		want_play = !want_play;
+}
+
+void win_player_play(void)
+{
+	if (!mp || want_play)
+		return;
+	if (SUCCEEDED(IMFPMediaPlayer_Play(mp)))
+		want_play = true;
 }
 
 void win_player_pause(void)
@@ -325,6 +364,8 @@ int64_t win_player_position(void)
 
 	if (!mp)
 		return -1;
+	if (!want_play && pending_seek_ns > 0)
+		return pending_seek_ns;
 	PropVariantInit(&pv);
 	hr = IMFPMediaPlayer_GetPosition(mp, &MFP_POSITIONTYPE_100NS, &pv);
 	pos = SUCCEEDED(hr) ? prop_to_ns(&pv) : -1;
@@ -367,11 +408,37 @@ void win_player_seek(int64_t ns)
 	IMFPMediaPlayer_SetPosition(mp, &MFP_POSITIONTYPE_100NS, &pv);
 }
 
+void win_player_set_volume(float vol)
+{
+	if (vol < 0.0f)
+		vol = 0.0f;
+	if (vol > 1.0f)
+		vol = 1.0f;
+	player_volume = vol;
+	if (mp)
+		IMFPMediaPlayer_SetVolume(mp, player_volume);
+}
+
+float win_player_get_volume(void)
+{
+	return player_volume;
+}
+
 void win_player_set_mute(bool mute)
 {
 	muted = mute;
-	if (mp)
-		IMFPMediaPlayer_SetMute(mp, mute ? TRUE : FALSE);
+	apply_audio_output_state(mp);
+}
+
+bool win_player_is_muted(void)
+{
+	return muted;
+}
+
+void win_player_set_drag_mute(bool drag_mute)
+{
+	drag_muted = drag_mute;
+	apply_audio_output_state(mp);
 }
 
 bool win_player_set_speed(float speed)
@@ -390,7 +457,15 @@ void win_player_on_ready(uintptr_t gen)
 {
 	if (!win_player_is_current_gen(gen) || !mp)
 		return;
-	if (fabsf(playback_speed - 1.0f) > 0.01f)
+	apply_audio_output_state(mp);
+	if (pending_seek_ns > 0 && want_play) {
+		int64_t target = pending_seek_ns;
+
+		pending_seek_ns = -1;
+		pending_pause_after_seek = false;
+		win_player_seek(target);
+	}
+	if (want_play && fabsf(playback_speed - 1.0f) > 0.01f)
 		IMFPMediaPlayer_SetRate(mp, playback_speed);
 }
 

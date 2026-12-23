@@ -22,7 +22,9 @@
 
 #include "win_colorpicker.h"
 #include "win_common.h"
+#include "win_covers.h"
 #include "win_dialogs.h"
+#include "win_playlists.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE	20
@@ -92,17 +94,6 @@ static void calc_centered_pos(HWND owner, int pw, int ph, int *ox, int *oy)
 	*oy = py;
 }
 
-static void format_speed_label(wchar_t *buf, size_t cap, double speed)
-{
-	if (fabs(speed - 0.75) < 0.01)
-		_snwprintf(buf, cap, L"0.75x");
-	else if (fabs(speed - 1.25) < 0.01)
-		_snwprintf(buf, cap, L"1.25x");
-	else
-		_snwprintf(buf, cap, L"%.1fx", speed);
-	buf[cap - 1] = L'\0';
-}
-
 /* ---------- 通用系统原生文件打开/保存对话框 ---------- */
 
 static bool pick_file_open(HWND owner, const wchar_t *title,
@@ -156,6 +147,28 @@ bool win_pick_wallpaper(HWND owner, wchar_t *out, size_t cap)
 	};
 
 	return pick_file_open(owner, L"选择壁纸", filters, 2, out, cap);
+}
+
+bool win_pick_cover_image(HWND owner, wchar_t *out, size_t cap)
+{
+	static const COMDLG_FILTERSPEC filters[] = {
+		{ L"图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)",
+		  L"*.png;*.jpg;*.jpeg;*.webp;*.bmp" },
+		{ L"所有文件 (*.*)", L"*.*" },
+	};
+
+	return pick_file_open(owner, L"选择歌曲封面", filters, 2, out, cap);
+}
+
+bool win_pick_lrc_file(HWND owner, wchar_t *out, size_t cap)
+{
+	static const COMDLG_FILTERSPEC filters[] = {
+		{ L"LRC 歌词 (*.lrc)", L"*.lrc" },
+		{ L"所有文件 (*.*)", L"*.*" },
+	};
+
+	return pick_file_open(owner, L"导入歌词文件 (.lrc)", filters, 2,
+			      out, cap);
 }
 
 bool win_pick_local_audio(HWND owner, wchar_t *out, size_t cap)
@@ -296,6 +309,7 @@ struct rename_state {
 	COLORREF		edit_col;
 	wchar_t			*out;
 	size_t			cap;
+	wchar_t			heading[96];
 	enum rename_hit		hover;
 	bool			tracking_leave;
 	bool			accepted;
@@ -329,7 +343,8 @@ static void rename_paint(struct rename_state *st)
 	ID2D1HwndRenderTarget_BeginDraw(st->rt);
 	ID2D1HwndRenderTarget_Clear(st->rt, &st->pal.surface_high);
 
-	win_draw_text(st->rt, st->br, st->gfx->fmt_title, L"重命名曲目",
+	win_draw_text(st->rt, st->br, st->gfx->fmt_title,
+		      st->heading[0] ? st->heading : L"重命名曲目",
 		      win_d2d_rect(22.0f, 16.0f, w - 44.0f, 26.0f),
 		      st->pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
 
@@ -470,10 +485,11 @@ static LRESULT CALLBACK rename_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 	return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
-			    const struct win_settings *cfg,
-			    const wchar_t *old_title, wchar_t *out_title,
-			    size_t cap)
+bool win_open_name_dialog(HWND owner, struct win_gfx *gfx,
+			  const struct win_settings *cfg,
+			  const wchar_t *dlg_title,
+			  const wchar_t *init_text,
+			  wchar_t *out_text, size_t cap)
 {
 	static bool registered;
 	HINSTANCE inst = GetModuleHandleW(NULL);
@@ -482,6 +498,7 @@ bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 	float sc = get_dpi_scale(owner);
 	DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
 	RECT wr = { 0, 0, (LONG)(420 * sc), (LONG)(166 * sc) };
+	const wchar_t *title = (dlg_title && *dlg_title) ? dlg_title : L"输入名称";
 	int px, py;
 	MSG msg;
 	BOOL gm;
@@ -499,8 +516,10 @@ bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 	}
 
 	st.gfx = gfx;
-	st.out = out_title;
+	st.out = out_text;
 	st.cap = cap;
+	_snwprintf(st.heading, 96, L"%ls", title);
+	st.heading[95] = L'\0';
 	win_palette_compute(cfg, &st.pal);
 	st.edit_col = d2d_to_colorref(st.pal.surface_lowest);
 	st.fg_col = d2d_to_colorref(st.pal.on_surface);
@@ -515,7 +534,7 @@ bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 	calc_centered_pos(owner, wr.right - wr.left, wr.bottom - wr.top,
 			  &px, &py);
 	st.hwnd = CreateWindowExW(
-		WS_EX_DLGMODALFRAME, L"LumigtkRenameDlg", L"重命名", style,
+		WS_EX_DLGMODALFRAME, L"LumigtkRenameDlg", title, style,
 		px, py, wr.right - wr.left, wr.bottom - wr.top,
 		owner, NULL, inst, NULL);
 	if (!st.hwnd)
@@ -525,7 +544,8 @@ bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
 	apply_dwm_chrome(st.hwnd, dark);
 
 	st.edit = CreateWindowExW(
-		0, L"EDIT", old_title, WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+		0, L"EDIT", init_text ? init_text : L"",
+		WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
 		(int)(34 * sc), (int)(62 * sc), (int)(352 * sc),
 		(int)(24 * sc), st.hwnd, (HMENU)ID_RENAME_EDIT, inst, NULL);
 	SendMessageW(st.edit, WM_SETFONT, (WPARAM)st.font, TRUE);
@@ -554,6 +574,15 @@ out_res:
 	DeleteObject(st.font);
 	DeleteObject(st.edit_brush);
 	return st.accepted;
+}
+
+bool win_open_rename_dialog(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const wchar_t *old_title, wchar_t *out_title,
+			    size_t cap)
+{
+	return win_open_name_dialog(owner, gfx, cfg, L"重命名曲目",
+				    old_title, out_title, cap);
 }
 
 /* ---------- Material Design 3 删除确认模态对话框 ---------- */
@@ -780,6 +809,8 @@ bool win_open_delete_dialog(HWND owner, struct win_gfx *gfx,
 /* ---------- Material Design 3 手动导入音乐对话框 ---------- */
 
 #define ID_IMPORT_EDIT		102
+#define ID_IMPORT_START_EDIT	103
+#define ID_IMPORT_END_EDIT	104
 
 enum import_hit {
 	IHIT_NONE = 0,
@@ -792,6 +823,8 @@ enum import_hit {
 struct import_dlg_state {
 	HWND			hwnd;
 	HWND			edit;
+	HWND			edit_start;
+	HWND			edit_end;
 	struct win_gfx		*gfx;
 	struct win_palette	pal;
 	ID2D1HwndRenderTarget	*rt;
@@ -803,11 +836,15 @@ struct import_dlg_state {
 	wchar_t			*out;
 	size_t			cap;
 	bool			*out_pick_local;
+	double			*out_start_sec;
+	double			*out_end_sec;
 	enum import_hit		hover;
 	bool			tracking_leave;
 	bool			accepted;
 	bool			done;
 	D2D1_RECT_F		rc_field;
+	D2D1_RECT_F		rc_start_field;
+	D2D1_RECT_F		rc_end_field;
 	D2D1_RECT_F		rc_paste;
 	D2D1_RECT_F		rc_local;
 	D2D1_RECT_F		rc_cancel;
@@ -815,6 +852,27 @@ struct import_dlg_state {
 };
 
 static WNDPROC orig_import_edit_proc;
+
+static double parse_time_text(const wchar_t *s)
+{
+	int a = 0;
+	int b = 0;
+	double c = 0.0;
+
+	if (!s)
+		return -1.0;
+	while (*s == L' ' || *s == L'\t')
+		++s;
+	if (!*s)
+		return -1.0;
+	if (swscanf(s, L"%d:%d:%lf", &a, &b, &c) == 3)
+		return (double)a * 3600.0 + (double)b * 60.0 + c;
+	if (swscanf(s, L"%d:%lf", &a, &c) == 2)
+		return (double)a * 60.0 + c;
+	if (swscanf(s, L"%lf", &c) == 1 && c >= 0.0)
+		return c;
+	return -1.0;
+}
 
 static void paste_clipboard_into_edit(HWND hwnd, HWND edit)
 {
@@ -840,6 +898,7 @@ static void import_dlg_paint(struct import_dlg_state *st)
 	float sc = get_dpi_scale(st->hwnd);
 	float w, h;
 	float half_w;
+	float trim_w;
 	HRESULT hr;
 
 	if (!ensure_d2d_pair(st->hwnd, st->gfx->d2d, &st->rt, &st->br))
@@ -848,10 +907,14 @@ static void import_dlg_paint(struct import_dlg_state *st)
 	w = (float)cr.right / sc;
 	h = (float)cr.bottom / sc;
 	half_w = (w - 44.0f - 10.0f) * 0.5f;
+	trim_w = (w - 44.0f - 28.0f) * 0.5f;
 
-	st->rc_field = win_d2d_rect(22.0f, 74.0f, w - 44.0f, 42.0f);
-	st->rc_paste = win_d2d_rect(22.0f, 128.0f, half_w, 34.0f);
-	st->rc_local = win_d2d_rect(22.0f + half_w + 10.0f, 128.0f,
+	st->rc_field = win_d2d_rect(22.0f, 72.0f, w - 44.0f, 40.0f);
+	st->rc_start_field = win_d2d_rect(22.0f, 142.0f, trim_w, 34.0f);
+	st->rc_end_field = win_d2d_rect(22.0f + trim_w + 28.0f, 142.0f,
+					trim_w, 34.0f);
+	st->rc_paste = win_d2d_rect(22.0f, 188.0f, half_w, 34.0f);
+	st->rc_local = win_d2d_rect(22.0f + half_w + 10.0f, 188.0f,
 				    half_w, 34.0f);
 	st->rc_ok = win_d2d_rect(w - 22.0f - 98.0f, h - 18.0f - 36.0f,
 				 98.0f, 36.0f);
@@ -865,8 +928,8 @@ static void import_dlg_paint(struct import_dlg_state *st)
 		      win_d2d_rect(22.0f, 14.0f, w - 44.0f, 26.0f),
 		      st->pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
 	win_draw_text(st->rt, st->br, st->gfx->fmt_small,
-		      L"支持 B 站、抖音、快手视频链接（含分享口令），自动优化音频体积",
-		      win_d2d_rect(22.0f, 44.0f, w - 44.0f, 22.0f),
+		      L"支持 B 站、抖音、快手视频链接（自动抓取封面与可选字幕）",
+		      win_d2d_rect(22.0f, 44.0f, w - 44.0f, 20.0f),
 		      st->pal.on_surface_variant,
 		      DWRITE_TEXT_ALIGNMENT_LEADING);
 
@@ -874,6 +937,25 @@ static void import_dlg_paint(struct import_dlg_state *st)
 			    st->pal.surface_lowest);
 	win_draw_round_stroke(st->rt, st->br, st->rc_field, 12.0f, 1.8f,
 			      st->pal.primary);
+
+	win_draw_text(st->rt, st->br, st->gfx->fmt_small,
+		      L"裁剪区间（选填，留空导入完整音频，如 00:00 至 02:00）",
+		      win_d2d_rect(22.0f, 118.0f, w - 44.0f, 20.0f),
+		      st->pal.on_surface_variant,
+		      DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_round_fill(st->rt, st->br, st->rc_start_field, 10.0f,
+			    st->pal.surface_lowest);
+	win_draw_round_stroke(st->rt, st->br, st->rc_start_field, 10.0f, 1.2f,
+			      st->pal.outline);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_regular, L"~",
+		      win_d2d_rect(st->rc_start_field.right, 142.0f,
+				   28.0f, 34.0f),
+		      st->pal.on_surface_variant,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+	win_draw_round_fill(st->rt, st->br, st->rc_end_field, 10.0f,
+			    st->pal.surface_lowest);
+	win_draw_round_stroke(st->rt, st->br, st->rc_end_field, 10.0f, 1.2f,
+			      st->pal.outline);
 
 	/* 粘贴按钮 (Tonal) */
 	win_draw_pill_fill(st->rt, st->br, st->rc_paste,
@@ -1022,7 +1104,18 @@ static LRESULT CALLBACK import_dlg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 	}
 	case WM_USER + 3:
 		if (wp == 1) {
+			wchar_t tbuf[64] = { 0 };
+
 			GetWindowTextW(st->edit, st->out, (int)st->cap);
+			if (st->out_start_sec) {
+				GetWindowTextW(st->edit_start, tbuf, 64);
+				*st->out_start_sec = parse_time_text(tbuf);
+			}
+			if (st->out_end_sec) {
+				tbuf[0] = L'\0';
+				GetWindowTextW(st->edit_end, tbuf, 64);
+				*st->out_end_sec = parse_time_text(tbuf);
+			}
 			st->accepted = true;
 		}
 		st->done = true;
@@ -1044,7 +1137,8 @@ static LRESULT CALLBACK import_dlg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
 			    const struct win_settings *cfg,
 			    wchar_t *out_text, size_t cap,
-			    bool *out_pick_local)
+			    bool *out_pick_local,
+			    double *out_start_sec, double *out_end_sec)
 {
 	static bool registered;
 	HINSTANCE inst = GetModuleHandleW(NULL);
@@ -1052,13 +1146,18 @@ bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
 	bool dark = cfg->mode == WIN_THEME_DARK;
 	float sc = get_dpi_scale(owner);
 	DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-	RECT wr = { 0, 0, (LONG)(460 * sc), (LONG)(232 * sc) };
+	RECT wr = { 0, 0, (LONG)(470 * sc), (LONG)(292 * sc) };
 	int px, py;
+	float trim_w;
 	MSG msg;
 	BOOL gm;
 
 	if (out_pick_local)
 		*out_pick_local = false;
+	if (out_start_sec)
+		*out_start_sec = -1.0;
+	if (out_end_sec)
+		*out_end_sec = -1.0;
 	if (!registered) {
 		WNDCLASSW wc = { 0 };
 
@@ -1075,6 +1174,8 @@ bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
 	st.out = out_text;
 	st.cap = cap;
 	st.out_pick_local = out_pick_local;
+	st.out_start_sec = out_start_sec;
+	st.out_end_sec = out_end_sec;
 	win_palette_compute(cfg, &st.pal);
 	st.edit_col = d2d_to_colorref(st.pal.surface_lowest);
 	st.fg_col = d2d_to_colorref(st.pal.on_surface);
@@ -1100,11 +1201,29 @@ bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
 
 	st.edit = CreateWindowExW(
 		0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-		(int)(34 * sc), (int)(84 * sc), (int)(392 * sc),
+		(int)(34 * sc), (int)(81 * sc), (int)(402 * sc),
 		(int)(24 * sc), st.hwnd, (HMENU)ID_IMPORT_EDIT, inst, NULL);
 	SendMessageW(st.edit, WM_SETFONT, (WPARAM)st.font, TRUE);
 	orig_import_edit_proc = (WNDPROC)SetWindowLongPtrW(
 		st.edit, GWLP_WNDPROC, (LONG_PTR)import_edit_proc);
+
+	trim_w = (470.0f - 44.0f - 28.0f) * 0.5f;
+	st.edit_start = CreateWindowExW(
+		0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+		(int)(32 * sc), (int)(149 * sc), (int)((trim_w - 20.0f) * sc),
+		(int)(22 * sc), st.hwnd, (HMENU)ID_IMPORT_START_EDIT,
+		inst, NULL);
+	st.edit_end = CreateWindowExW(
+		0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+		(int)((22.0f + trim_w + 38.0f) * sc), (int)(149 * sc),
+		(int)((trim_w - 20.0f) * sc), (int)(22 * sc), st.hwnd,
+		(HMENU)ID_IMPORT_END_EDIT, inst, NULL);
+	SendMessageW(st.edit_start, WM_SETFONT, (WPARAM)st.font, TRUE);
+	SendMessageW(st.edit_end, WM_SETFONT, (WPARAM)st.font, TRUE);
+	SetWindowLongPtrW(st.edit_start, GWLP_WNDPROC,
+			  (LONG_PTR)import_edit_proc);
+	SetWindowLongPtrW(st.edit_end, GWLP_WNDPROC,
+			  (LONG_PTR)import_edit_proc);
 
 	EnableWindow(owner, FALSE);
 	ShowWindow(st.hwnd, SW_SHOW);
@@ -1131,18 +1250,16 @@ out_res:
 
 /* ---------- Material Design 3 可滚动 Direct2D 设置窗口 ---------- */
 
-#define SPEED_CHIP_COUNT	5
 #define SLEEP_CHIP_COUNT	4
+#define BITRATE_CHIP_COUNT	3
 
-static const double speed_values[SPEED_CHIP_COUNT] = {
-	0.75, 1.0, 1.25, 1.5, 2.0,
-};
-static const wchar_t *const speed_labels[SPEED_CHIP_COUNT] = {
-	L"0.75x", L"1.0x", L"1.25x", L"1.5x", L"2.0x",
-};
 static const int sleep_values[SLEEP_CHIP_COUNT] = { 0, 15, 30, 60 };
 static const wchar_t *const sleep_labels[SLEEP_CHIP_COUNT] = {
 	L"关闭", L"15分", L"30分", L"60分",
+};
+static const int bitrate_values[BITRATE_CHIP_COUNT] = { 128, 192, 256 };
+static const wchar_t *const bitrate_labels[BITRATE_CHIP_COUNT] = {
+	L"128k 省空间", L"192k 均衡", L"256k 高音质",
 };
 
 enum settings_hit {
@@ -1154,10 +1271,19 @@ enum settings_hit {
 	SHIT_PICK_WP,
 	SHIT_CLEAR_WP,
 	SHIT_ALPHA,
+	SHIT_COVER_COLOR,
+	SHIT_NP_BLUR,
+	SHIT_VINYL_SPIN,
+	SHIT_RING_WAVY,
+	SHIT_RING_CLEAN,
 	SHIT_AUTOPLAY,
+	SHIT_REMEMBER,
 	SHIT_KEEP_SCREEN,
-	SHIT_SPEED,
+	SHIT_TRAY,
+	SHIT_HOTKEYS,
 	SHIT_SLEEP,
+	SHIT_OPT_AUDIO,
+	SHIT_BITRATE,
 	SHIT_IMPORT_LOCAL,
 	SHIT_OPEN_DIR,
 	SHIT_CLEAR_CACHE,
@@ -1194,14 +1320,24 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_pick_wp;
 	D2D1_RECT_F	rc_clear_wp;
 	D2D1_RECT_F	rc_alpha;
+	D2D1_RECT_F	rc_cover_color;
+
+	D2D1_RECT_F	rc_card_nowplay;
+	D2D1_RECT_F	rc_np_blur;
+	D2D1_RECT_F	rc_vinyl_spin;
+	D2D1_RECT_F	rc_ring_seg;
 
 	D2D1_RECT_F	rc_card_play;
 	D2D1_RECT_F	rc_autoplay;
+	D2D1_RECT_F	rc_remember;
 	D2D1_RECT_F	rc_keep_screen;
-	D2D1_RECT_F	rc_speeds[SPEED_CHIP_COUNT];
+	D2D1_RECT_F	rc_tray;
+	D2D1_RECT_F	rc_hotkeys;
 	D2D1_RECT_F	rc_sleeps[SLEEP_CHIP_COUNT];
 
 	D2D1_RECT_F	rc_card_lib;
+	D2D1_RECT_F	rc_opt_audio;
+	D2D1_RECT_F	rc_bitrates[BITRATE_CHIP_COUNT];
 	D2D1_RECT_F	rc_import_local;
 	D2D1_RECT_F	rc_open_dir;
 	D2D1_RECT_F	rc_clear_cache;
@@ -1269,7 +1405,7 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	int i;
 
 	/* 卡片 1：外观与 Monet 动态配色 */
-	s->rc_card_appear = win_d2d_rect(pad, y, cw, 232.0f);
+	s->rc_card_appear = win_d2d_rect(pad, y, cw, 282.0f);
 	s->rc_seg_mode = win_d2d_rect(rx - 156.0f, y + 36.0f, 156.0f, 36.0f);
 	for (i = 0; i < WIN_MONET_PRESET_COUNT; ++i) {
 		float sx = rx - (float)(WIN_MONET_PRESET_COUNT + 1 - i) * 34.0f
@@ -1282,34 +1418,49 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	s->rc_pick_wp = win_d2d_rect(s->rc_clear_wp.left - 8.0f - 96.0f,
 				     y + 134.0f, 96.0f, 34.0f);
 	s->rc_alpha = win_d2d_rect(rx - 196.0f, y + 186.0f, 196.0f, 28.0f);
-	y += 232.0f + 12.0f;
+	s->rc_cover_color = win_d2d_rect(rx - 52.0f, y + 232.0f, 52.0f, 32.0f);
+	y += 282.0f + 12.0f;
 
-	/* 卡片 2：播放体验 */
-	s->rc_card_play = win_d2d_rect(pad, y, cw, 256.0f);
+	/* 卡片 2：全屏播放页与动效 */
+	s->rc_card_nowplay = win_d2d_rect(pad, y, cw, 184.0f);
+	s->rc_np_blur = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
+	s->rc_vinyl_spin = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
+	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 132.0f, 204.0f, 34.0f);
+	y += 184.0f + 12.0f;
+
+	/* 卡片 3：播放体验与系统集成（倍速切换已移至全屏播放页） */
+	s->rc_card_play = win_d2d_rect(pad, y, cw, 342.0f);
 	s->rc_autoplay = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
-	s->rc_keep_screen = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
-	chip_w = (inner_w - 6.0f * (SPEED_CHIP_COUNT - 1)) / SPEED_CHIP_COUNT;
-	for (i = 0; i < SPEED_CHIP_COUNT; ++i) {
-		s->rc_speeds[i] = win_d2d_rect(tx + (float)i * (chip_w + 6.0f),
-					       y + 154.0f, chip_w, 32.0f);
-	}
+	s->rc_remember = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
+	s->rc_keep_screen = win_d2d_rect(rx - 52.0f, y + 132.0f, 52.0f, 32.0f);
+	s->rc_tray = win_d2d_rect(rx - 52.0f, y + 180.0f, 52.0f, 32.0f);
+	s->rc_hotkeys = win_d2d_rect(rx - 52.0f, y + 228.0f, 52.0f, 32.0f);
 	chip_w = (inner_w - 8.0f * (SLEEP_CHIP_COUNT - 1)) / SLEEP_CHIP_COUNT;
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
 		s->rc_sleeps[i] = win_d2d_rect(tx + (float)i * (chip_w + 8.0f),
-					       y + 212.0f, chip_w, 32.0f);
+					       y + 298.0f, chip_w, 32.0f);
 	}
-	y += 256.0f + 12.0f;
+	y += 342.0f + 12.0f;
 
-	/* 卡片 3：本地曲库与存储 */
-	s->rc_card_lib = win_d2d_rect(pad, y, cw, 136.0f);
-	s->rc_clear_cache = win_d2d_rect(rx - 138.0f, y + 86.0f, 138.0f, 34.0f);
+	/* 卡片 4：本地曲库与存储 */
+	s->rc_card_lib = win_d2d_rect(pad, y, cw, 244.0f);
+	s->rc_opt_audio = win_d2d_rect(rx - 52.0f, y + 86.0f, 52.0f, 32.0f);
+	chip_w = (inner_w - 8.0f * (BITRATE_CHIP_COUNT - 1)) /
+		 BITRATE_CHIP_COUNT;
+	for (i = 0; i < BITRATE_CHIP_COUNT; ++i) {
+		s->rc_bitrates[i] = win_d2d_rect(
+			tx + (float)i * (chip_w + 8.0f), y + 152.0f,
+			chip_w, 32.0f);
+	}
+	s->rc_clear_cache = win_d2d_rect(rx - 138.0f, y + 196.0f,
+					 138.0f, 34.0f);
 	s->rc_open_dir = win_d2d_rect(s->rc_clear_cache.left - 8.0f - 88.0f,
-				      y + 86.0f, 88.0f, 34.0f);
+				      y + 196.0f, 88.0f, 34.0f);
 	s->rc_import_local = win_d2d_rect(
-		tx, y + 86.0f, s->rc_open_dir.left - 8.0f - tx, 34.0f);
-	y += 136.0f + 12.0f;
+		tx, y + 196.0f, s->rc_open_dir.left - 8.0f - tx, 34.0f);
+	y += 244.0f + 12.0f;
 
-	/* 卡片 4：解析组件与 Cookies */
+	/* 卡片 5：解析组件与 Cookies */
 	s->rc_card_engine = win_d2d_rect(pad, y, cw, 134.0f);
 	if (s->info.has_cookies) {
 		s->rc_clear_cookies = win_d2d_rect(rx - 72.0f, y + 38.0f,
@@ -1480,8 +1631,63 @@ static void swin_paint(struct settings_win_state *s)
 		s->rt, s->gfx, s->br, shift_rect(s->rc_alpha, -sy), t,
 		0.0f, 0.0f, s->hover == SHIT_ALPHA || s->dragging_alpha, &pal);
 
-	/* 卡片 2：播放体验 */
-	swin_draw_card(s, &pal, s->rc_card_play, L"播放体验", sy);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"随封面自动 Monet 取色",
+		      win_d2d_rect(tx, s->rc_cover_color.top - sy - 2.0f,
+				   280.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"仅在歌曲播放页随封面动态变色，不影响曲库主页配色",
+		      win_d2d_rect(tx, s->rc_cover_color.top - sy + 18.0f,
+				   320.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_cover_color, -sy),
+			   s->cfg->cover_dynamic_color,
+			   s->hover == SHIT_COVER_COLOR, &pal);
+
+	/* 卡片 2：全屏播放页与动效 */
+	swin_draw_card(s, &pal, s->rc_card_nowplay, L"全屏播放页与动效", sy);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"封面氛围模糊背景",
+		      win_d2d_rect(tx, s->rc_np_blur.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"在全屏播放页将当前歌曲封面柔化为沉浸光晕底图",
+		      win_d2d_rect(tx, s->rc_np_blur.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_np_blur, -sy),
+			   s->cfg->now_playing_blur_bg,
+			   s->hover == SHIT_NP_BLUR, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"圆形封面唱片旋转",
+		      win_d2d_rect(tx, s->rc_vinyl_spin.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"播放时大圆形封面缓慢旋转，暂停时平滑停住",
+		      win_d2d_rect(tx, s->rc_vinyl_spin.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_vinyl_spin, -sy),
+			   s->cfg->cover_vinyl_spin,
+			   s->hover == SHIT_VINYL_SPIN, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"外圈进度环风格",
+		      win_d2d_rect(tx, s->rc_ring_seg.top - sy, 140.0f, 34.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	hover_seg = s->hover == SHIT_RING_WAVY ? 0
+		    : (s->hover == SHIT_RING_CLEAN ? 1 : -1);
+	win_draw_segmented_2(s->rt, s->gfx, s->br,
+			     shift_rect(s->rc_ring_seg, -sy),
+			     L"动态波浪", L"极简圆环",
+			     s->cfg->wavy_ring_enabled ? 0 : 1, hover_seg,
+			     &pal);
+
+	/* 卡片 3：播放体验与系统集成 */
+	swin_draw_card(s, &pal, s->rc_card_play, L"播放体验与系统集成", sy);
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"导入后自动播放",
 		      win_d2d_rect(tx, s->rc_autoplay.top - sy - 2.0f,
 				   240.0f, 20.0f),
@@ -1495,6 +1701,20 @@ static void swin_paint(struct settings_win_state *s)
 			   shift_rect(s->rc_autoplay, -sy),
 			   s->cfg->autoplay_import,
 			   s->hover == SHIT_AUTOPLAY, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"记住上次播放位置",
+		      win_d2d_rect(tx, s->rc_remember.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"重启软件时自动定位到上次聆听的曲目与进度",
+		      win_d2d_rect(tx, s->rc_remember.top - sy + 18.0f,
+				   290.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_remember, -sy),
+			   s->cfg->remember_playback,
+			   s->hover == SHIT_REMEMBER, &pal);
 
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"保持屏幕常亮",
 		      win_d2d_rect(tx, s->rc_keep_screen.top - sy - 2.0f,
@@ -1510,25 +1730,33 @@ static void swin_paint(struct settings_win_state *s)
 			   s->cfg->keep_screen_on,
 			   s->hover == SHIT_KEEP_SCREEN, &pal);
 
-	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"播放倍速",
-		      win_d2d_rect(tx, s->rc_speeds[0].top - sy - 24.0f,
-				   140.0f, 20.0f),
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"关闭时最小化到托盘",
+		      win_d2d_rect(tx, s->rc_tray.top - sy - 2.0f,
+				   240.0f, 20.0f),
 		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
-	format_speed_label(buf, 128, s->cfg->playback_speed);
-	win_draw_text(s->rt, s->br, s->gfx->fmt_mono, buf,
-		      win_d2d_rect(rx - 90.0f, s->rc_speeds[0].top - sy - 24.0f,
-				   90.0f, 20.0f),
-		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_TRAILING);
-	for (i = 0; i < SPEED_CHIP_COUNT; ++i) {
-		bool sel = fabs(s->cfg->playback_speed - speed_values[i])
-			   < 0.02;
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"点关闭按钮收起到右下角托盘继续后台听歌",
+		      win_d2d_rect(tx, s->rc_tray.top - sy + 18.0f,
+				   290.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_tray, -sy),
+			   s->cfg->minimize_to_tray,
+			   s->hover == SHIT_TRAY, &pal);
 
-		win_draw_pill_chip(s->rt, s->gfx, s->br,
-				   shift_rect(s->rc_speeds[i], -sy),
-				   speed_labels[i], sel,
-				   s->hover == SHIT_SPEED && s->hover_idx == i,
-				   &pal);
-	}
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"全局媒体快捷键",
+		      win_d2d_rect(tx, s->rc_hotkeys.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"后台支持 Ctrl+Alt+Space / ← / → 切歌与暂停",
+		      win_d2d_rect(tx, s->rc_hotkeys.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_hotkeys, -sy),
+			   s->cfg->global_hotkeys,
+			   s->hover == SHIT_HOTKEYS, &pal);
 
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"睡眠定时关闭",
 		      win_d2d_rect(tx, s->rc_sleeps[0].top - sy - 24.0f,
@@ -1558,7 +1786,7 @@ static void swin_paint(struct settings_win_state *s)
 				   &pal);
 	}
 
-	/* 卡片 3：本地曲库与存储 */
+	/* 卡片 4：本地曲库与存储 */
 	swin_draw_card(s, &pal, s->rc_card_lib, L"本地曲库与存储", sy);
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"当前曲库统计",
 		      win_d2d_rect(tx, s->rc_card_lib.top - sy + 36.0f,
@@ -1574,6 +1802,34 @@ static void swin_paint(struct settings_win_state *s)
 		      win_d2d_rect(tx, s->rc_card_lib.top - sy + 60.0f,
 				   rx - tx, 18.0f),
 		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"自动优化曲库体积",
+		      win_d2d_rect(tx, s->rc_opt_audio.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"将大体积无损自动转码为高兼容 M4A（已优化曲目不重复处理）",
+		      win_d2d_rect(tx, s->rc_opt_audio.top - sy + 18.0f,
+				   320.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_opt_audio, -sy),
+			   s->cfg->optimize_audio,
+			   s->hover == SHIT_OPT_AUDIO, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"压缩目标音质",
+		      win_d2d_rect(tx, s->rc_bitrates[0].top - sy - 22.0f,
+				   160.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	for (i = 0; i < BITRATE_CHIP_COUNT; ++i) {
+		bool sel = s->cfg->audio_bitrate_kbps == bitrate_values[i];
+
+		win_draw_pill_chip(s->rt, s->gfx, s->br,
+				   shift_rect(s->rc_bitrates[i], -sy),
+				   bitrate_labels[i], sel,
+				   s->hover == SHIT_BITRATE &&
+				   s->hover_idx == i, &pal);
+	}
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_import_local, -sy),
 			   L"导入本地音频", true,
 			   s->hover == SHIT_IMPORT_LOCAL, true);
@@ -1676,22 +1932,41 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_CLEAR_WP;
 	if (win_pt_in_rect(x, cy, s->rc_alpha))
 		return SHIT_ALPHA;
+	if (win_pt_in_rect(x, cy, s->rc_cover_color))
+		return SHIT_COVER_COLOR;
+	if (win_pt_in_rect(x, cy, s->rc_np_blur))
+		return SHIT_NP_BLUR;
+	if (win_pt_in_rect(x, cy, s->rc_vinyl_spin))
+		return SHIT_VINYL_SPIN;
+	if (win_pt_in_rect(x, cy, s->rc_ring_seg)) {
+		float mx = (s->rc_ring_seg.left + s->rc_ring_seg.right) * 0.5f;
+
+		return x < mx ? SHIT_RING_WAVY : SHIT_RING_CLEAN;
+	}
 	if (win_pt_in_rect(x, cy, s->rc_autoplay))
 		return SHIT_AUTOPLAY;
+	if (win_pt_in_rect(x, cy, s->rc_remember))
+		return SHIT_REMEMBER;
 	if (win_pt_in_rect(x, cy, s->rc_keep_screen))
 		return SHIT_KEEP_SCREEN;
-	for (i = 0; i < SPEED_CHIP_COUNT; ++i) {
-		if (win_pt_in_rect(x, cy, s->rc_speeds[i])) {
-			if (out_idx)
-				*out_idx = i;
-			return SHIT_SPEED;
-		}
-	}
+	if (win_pt_in_rect(x, cy, s->rc_tray))
+		return SHIT_TRAY;
+	if (win_pt_in_rect(x, cy, s->rc_hotkeys))
+		return SHIT_HOTKEYS;
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
 		if (win_pt_in_rect(x, cy, s->rc_sleeps[i])) {
 			if (out_idx)
 				*out_idx = i;
 			return SHIT_SLEEP;
+		}
+	}
+	if (win_pt_in_rect(x, cy, s->rc_opt_audio))
+		return SHIT_OPT_AUDIO;
+	for (i = 0; i < BITRATE_CHIP_COUNT; ++i) {
+		if (win_pt_in_rect(x, cy, s->rc_bitrates[i])) {
+			if (out_idx)
+				*out_idx = i;
+			return SHIT_BITRATE;
 		}
 	}
 	if (win_pt_in_rect(x, cy, s->rc_import_local))
@@ -1794,8 +2069,38 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 		SetCapture(s->hwnd);
 		swin_update_alpha(s, x);
 		break;
+	case SHIT_COVER_COLOR:
+		s->cfg->cover_dynamic_color = !s->cfg->cover_dynamic_color;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
+	case SHIT_NP_BLUR:
+		s->cfg->now_playing_blur_bg = !s->cfg->now_playing_blur_bg;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
+	case SHIT_VINYL_SPIN:
+		s->cfg->cover_vinyl_spin = !s->cfg->cover_vinyl_spin;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
+	case SHIT_RING_WAVY:
+		s->cfg->wavy_ring_enabled = true;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
+	case SHIT_RING_CLEAN:
+		s->cfg->wavy_ring_enabled = false;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
 	case SHIT_AUTOPLAY:
 		s->cfg->autoplay_import = !s->cfg->autoplay_import;
+		if (s->cbs.on_changed)
+			s->cbs.on_changed(false, true, s->cbs.ctx);
+		break;
+	case SHIT_REMEMBER:
+		s->cfg->remember_playback = !s->cfg->remember_playback;
 		if (s->cbs.on_changed)
 			s->cbs.on_changed(false, true, s->cbs.ctx);
 		break;
@@ -1805,19 +2110,37 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 			s->cbs.on_keep_screen_changed(s->cfg->keep_screen_on,
 						      s->cbs.ctx);
 		break;
-	case SHIT_SPEED:
-		if (idx >= 0 && idx < SPEED_CHIP_COUNT) {
-			s->cfg->playback_speed = speed_values[idx];
-			if (s->cbs.on_speed_changed)
-				s->cbs.on_speed_changed(speed_values[idx],
-							s->cbs.ctx);
-		}
+	case SHIT_TRAY:
+		s->cfg->minimize_to_tray = !s->cfg->minimize_to_tray;
+		if (s->cbs.on_tray_changed)
+			s->cbs.on_tray_changed(s->cfg->minimize_to_tray,
+					       s->cbs.ctx);
+		break;
+	case SHIT_HOTKEYS:
+		s->cfg->global_hotkeys = !s->cfg->global_hotkeys;
+		if (s->cbs.on_hotkeys_changed)
+			s->cbs.on_hotkeys_changed(s->cfg->global_hotkeys,
+						  s->cbs.ctx);
 		break;
 	case SHIT_SLEEP:
 		if (idx >= 0 && idx < SLEEP_CHIP_COUNT &&
 		    s->cbs.on_sleep_timer_select)
 			s->cbs.on_sleep_timer_select(sleep_values[idx],
 						     s->cbs.ctx);
+		break;
+	case SHIT_OPT_AUDIO:
+		s->cfg->optimize_audio = !s->cfg->optimize_audio;
+		if (s->cbs.on_optimize_changed)
+			s->cbs.on_optimize_changed(s->cfg->optimize_audio,
+						   s->cbs.ctx);
+		break;
+	case SHIT_BITRATE:
+		if (idx >= 0 && idx < BITRATE_CHIP_COUNT) {
+			s->cfg->audio_bitrate_kbps = bitrate_values[idx];
+			if (s->cbs.on_bitrate_changed)
+				s->cbs.on_bitrate_changed(bitrate_values[idx],
+							  s->cbs.ctx);
+		}
 		break;
 	case SHIT_IMPORT_LOCAL:
 		if (s->cbs.on_import_local_audio) {
@@ -1970,7 +2293,9 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	case WM_TIMER:
 		if (wp == 1) {
-			uint64_t cur = win_temp_cache_bytes();
+			uint64_t cur = win_temp_cache_bytes() +
+				       win_covers_orphan_bytes() +
+				       win_playlists_orphan_bytes();
 
 			if (cur != s->info.temp_cache_bytes) {
 				s->info.temp_cache_bytes = cur;

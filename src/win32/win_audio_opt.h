@@ -49,6 +49,11 @@ struct win_opt_done {
 };
 
 /*
+ * win_audio_opt_set_bitrate - 设置 AAC 压缩目标码率（128 / 192 / 256 kbps）
+ */
+void win_audio_opt_set_bitrate(int kbps);
+
+/*
  * win_audio_opt_encode_m4a - 使用 ffmpeg 将任意音视频源转码为高压缩比 M4A
  * @src_path: 源文件路径（音频或视频），非 NULL
  * @dst_path: 目标 .m4a 路径，非 NULL
@@ -66,6 +71,17 @@ bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 bool win_audio_opt_encode_m4a_cancelable(const wchar_t *src_path,
 					 const wchar_t *dst_path,
 					 char **err_out);
+
+/*
+ * win_audio_opt_encode_m4a_range_cancelable - 支持可选起止时间裁剪的可取消转码
+ * @start_sec: 起始秒数（< 0 表示从头开始）
+ * @end_sec:   结束秒数（<= 0 或 <= start_sec 表示到结尾）
+ */
+bool win_audio_opt_encode_m4a_range_cancelable(const wchar_t *src_path,
+					       const wchar_t *dst_path,
+					       double start_sec,
+					       double end_sec,
+					       char **err_out);
 
 /*
  * win_audio_opt_mark_current - 将曲库内指定文件登记为当前优化模块版本

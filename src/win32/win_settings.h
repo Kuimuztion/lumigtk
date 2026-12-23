@@ -14,15 +14,28 @@ enum win_theme_mode {
 
 /*
  * struct win_settings - 应用持久化配置与运行时配色
- * @mode:            浅色或深色主题
- * @wallpaper:       壁纸绝对路径（无壁纸时为空串）
- * @panel_alpha:     面板与标题栏不透明度，范围 [0.3, 1.0]
- * @play_mode:       播放模式：0 顺序，1 列表循环，2 单曲循环，3 随机
- * @autoplay_import: 导入完成后是否自动播放
- * @playback_speed:  播放倍速，范围 [0.5, 2.0]，默认 1.0
- * @keep_screen_on:  是否阻止系统熄屏/休眠，默认 false
- * @optimize_audio:  是否自动把曲库音频压缩为 128k AAC 并替换原文件，默认 true（可在 settings.ini 写 false 关闭）
- * @colors:          三色主题色板（主色种子、辅色、强调色，RGB 0..255）
+ * @mode:                浅色或深色主题
+ * @wallpaper:           壁纸绝对路径（无壁纸时为空串）
+ * @panel_alpha:         面板与标题栏不透明度，范围 [0.3, 1.0]
+ * @play_mode:           播放模式：0 顺序，1 列表循环，2 单曲循环，3 随机
+ * @autoplay_import:     导入完成后是否自动播放
+ * @playback_speed:      播放倍速，范围 [0.5, 2.0]，默认 1.0
+ * @keep_screen_on:      是否阻止系统熄屏/休眠，默认 false
+ * @optimize_audio:      是否自动压缩曲库音频并替换原文件，默认 true
+ * @audio_bitrate_kbps:  音频压缩目标码率（128 / 192 / 256），默认 128
+ * @volume:              应用内音量，范围 [0.0, 1.0]，默认 1.0
+ * @muted:               应用内静音状态，默认 false
+ * @now_playing_blur_bg: 全屏播放页使用封面高斯模糊氛围背景，默认 true
+ * @cover_dynamic_color: 切歌时随封面自动提取 Monet 配色，默认 false
+ * @cover_vinyl_spin:    全屏播放页圆形封面缓慢旋转，默认 true
+ * @wavy_ring_enabled:   圆形进度环使用 M3 动态波浪风格，默认 true
+ * @minimize_to_tray:    关闭窗口时最小化到系统托盘，默认 false
+ * @global_hotkeys:      是否注册系统全局媒体快捷键，默认 false
+ * @remember_playback:   是否记住上次播放曲目与进度，默认 true
+ * @always_on_top:       窗口是否置顶，默认 false
+ * @last_track:          上次播放曲目文件名（不含目录）
+ * @last_position_sec:   上次播放进度秒数
+ * @colors:              三色主题色板（主色种子、辅色、强调色，RGB 0..255）
  */
 struct win_settings {
 	enum win_theme_mode	mode;
@@ -33,6 +46,19 @@ struct win_settings {
 	double			playback_speed;
 	bool			keep_screen_on;
 	bool			optimize_audio;
+	int			audio_bitrate_kbps;
+	double			volume;
+	bool			muted;
+	bool			now_playing_blur_bg;
+	bool			cover_dynamic_color;
+	bool			cover_vinyl_spin;
+	bool			wavy_ring_enabled;
+	bool			minimize_to_tray;
+	bool			global_hotkeys;
+	bool			remember_playback;
+	bool			always_on_top;
+	wchar_t			last_track[WIN_PATH_CAP];
+	double			last_position_sec;
 	int			colors[3][3];
 };
 
@@ -95,5 +121,10 @@ bool win_decode_wallpaper(const wchar_t *path, uint32_t max_dim,
  * win_image_free - 释放 win_decode_wallpaper() 分配的像素缓冲
  */
 void win_image_free(struct win_image_buf *img);
+
+/*
+ * win_palette_from_image - 利用 WIC 从任意图片提取三色 HSV/Monet 种子色板
+ */
+bool win_palette_from_image(const wchar_t *path, int out[3][3]);
 
 #endif /* LUMIGTK_WIN_SETTINGS_H */

@@ -33,9 +33,17 @@ struct win_import_res {
 wchar_t *win_importer_extract_url(const wchar_t *text);
 
 /*
- * win_importer_start - 在后台线程下载视频并转换为 M4A (AAC-LC 128 kbps)
+ * win_importer_start - 在后台线程下载视频、抓取封面/字幕并转换为 M4A
  */
 bool win_importer_start(HWND hwnd, const wchar_t *url);
+
+/*
+ * win_importer_start_ex - 支持可选起止时间裁剪的后台视频导入
+ * @start_sec: 裁剪起始秒数（< 0 表示从头开始）
+ * @end_sec:   裁剪结束秒数（<= 0 或 <= start_sec 表示到结尾）
+ */
+bool win_importer_start_ex(HWND hwnd, const wchar_t *url, double start_sec,
+			   double end_sec);
 
 /*
  * win_importer_cancel - 取消当前导入（终止正在运行的 yt-dlp 子进程）

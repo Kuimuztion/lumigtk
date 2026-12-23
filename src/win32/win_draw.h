@@ -75,26 +75,32 @@ struct win_palette {
 
 /*
  * struct win_gfx - 全局共享 Direct2D / DirectWrite 工厂、画笔样式与字体集合
- * @d2d:         Direct2D 单线程工厂
- * @dw:          DirectWrite 共享工厂
- * @stroke_round:圆端/圆角折线描边样式（用于波浪进度条与 M3 矢量图标）
- * @fmt_title:   曲目与卡片主标题 16 DIP 半粗体
- * @fmt_header:  顶栏与分段标题 14.5 DIP 半粗体
- * @fmt_regular: 正文列表 14 DIP 常规体
- * @fmt_label:   按钮与标签 13 DIP 半粗体
- * @fmt_small:   状态与辅助说明 12 DIP 常规体
- * @fmt_mono:    等宽时间显示 12.5 DIP 常规体
+ * @d2d:              Direct2D 单线程工厂
+ * @dw:               DirectWrite 共享工厂
+ * @stroke_round:     圆端/圆角折线描边样式（用于波浪进度条与 M3 矢量图标）
+ * @fmt_headline:     全屏播放页主标题 23 DIP 粗体
+ * @fmt_title:        曲目与卡片主标题 16 DIP 半粗体
+ * @fmt_header:       顶栏与分段标题 14.5 DIP 半粗体
+ * @fmt_regular:      正文列表 14 DIP 常规体
+ * @fmt_label:        按钮与标签 13 DIP 半粗体
+ * @fmt_small:        状态与辅助说明 12 DIP 常规体
+ * @fmt_mono:         等宽时间显示 12.5 DIP 常规体
+ * @fmt_lyric_active: 全屏播放页当前高亮歌词 18 DIP 半粗体
+ * @fmt_lyric_dim:    全屏播放页上下文歌词 14.5 DIP 常规体
  */
 struct win_gfx {
 	ID2D1Factory		*d2d;
 	IDWriteFactory		*dw;
 	ID2D1StrokeStyle	*stroke_round;
+	IDWriteTextFormat	*fmt_headline;
 	IDWriteTextFormat	*fmt_title;
 	IDWriteTextFormat	*fmt_header;
 	IDWriteTextFormat	*fmt_regular;
 	IDWriteTextFormat	*fmt_label;
 	IDWriteTextFormat	*fmt_small;
 	IDWriteTextFormat	*fmt_mono;
+	IDWriteTextFormat	*fmt_lyric_active;
+	IDWriteTextFormat	*fmt_lyric_dim;
 };
 
 /* 窗口控制按钮图标类型（传入 win_draw_icon_win_btn 的 kind） */
@@ -301,5 +307,77 @@ void win_draw_pill_chip(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
  */
 void win_draw_icon_more(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
 			D2D1_RECT_F rc, D2D1_COLOR_F col);
+
+/*
+ * win_draw_circular_bitmap - 圆形裁切绘制封面位图（支持唱片旋转与无封面占位）
+ * @bmp:      封面 Direct2D 位图，可为 NULL（自动绘制 Monet 音符占位圆）
+ * @bw, @bh:  位图原始像素宽高
+ * @rc:       目标正方形绘制区域（DIP）
+ * @spin_deg: 顺时针旋转角度（度）
+ * @pal:      当前 M3 渲染色表
+ */
+void win_draw_circular_bitmap(ID2D1HwndRenderTarget *rt,
+			      const struct win_gfx *g,
+			      ID2D1SolidColorBrush *br, ID2D1Bitmap *bmp,
+			      uint32_t bw, uint32_t bh, D2D1_RECT_F rc,
+			      float spin_deg, const struct win_palette *pal);
+
+/*
+ * win_draw_polar_wavy_ring - 绘制 M3 Expressive 圆形动态波浪进度环
+ * @cx, @cy:  圆心坐标（DIP）
+ * @radius:   基础圆环半径（DIP）
+ * @frac:     播放进度比例 [0.0, 1.0]
+ * @phase:    极坐标正弦波流动相位（弧度）
+ * @wave_amp: 当前波幅（暂停时平滑趋近 0）
+ * @wavy:     true 启用 M3 波浪风格；false 极简平滑圆环
+ * @active:   悬停或拖拽圆环时为 true（突出手柄与线宽）
+ * @pal:      当前 M3 渲染色表
+ */
+void win_draw_polar_wavy_ring(ID2D1HwndRenderTarget *rt,
+			      const struct win_gfx *g,
+			      ID2D1SolidColorBrush *br, float cx, float cy,
+			      float radius, double frac, float phase,
+			      float wave_amp, bool wavy, bool active,
+			      const struct win_palette *pal);
+
+/* 扩展矢量图标：返回、置顶、音量、搜索、图片、歌词、关闭小叉 */
+void win_draw_icon_back(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			D2D1_COLOR_F col);
+void win_draw_icon_pin(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+		       ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+		       bool pinned, D2D1_COLOR_F col);
+void win_draw_icon_volume(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  float volume, bool muted, D2D1_COLOR_F col);
+void win_draw_icon_search(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  D2D1_COLOR_F col);
+void win_draw_icon_image(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			 ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			 D2D1_COLOR_F col);
+void win_draw_icon_lyrics(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			  ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			  D2D1_COLOR_F col);
+
+/*
+ * win_draw_rounded_bitmap - 圆角裁切绘制 Cover 裁切位图（用于首页大封面卡片）
+ */
+void win_draw_rounded_bitmap(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			     ID2D1Bitmap *bmp, uint32_t bw, uint32_t bh,
+			     D2D1_RECT_F rc, float radius, float opacity);
+
+/* 心形收藏图标、歌单大图标、曲库唱片大图标 */
+void win_draw_icon_heart(ID2D1HwndRenderTarget *rt, const struct win_gfx *g,
+			 ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			 bool filled, D2D1_COLOR_F col);
+void win_draw_icon_playlist_big(ID2D1HwndRenderTarget *rt,
+				const struct win_gfx *g,
+				ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+				D2D1_COLOR_F col);
+void win_draw_icon_library_big(ID2D1HwndRenderTarget *rt,
+			       const struct win_gfx *g,
+			       ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			       D2D1_COLOR_F col);
 
 #endif /* LUMIGTK_WIN_DRAW_H */

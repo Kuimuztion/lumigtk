@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+#include <objbase.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,7 +8,9 @@
 
 #include "win_audio_opt.h"
 #include "win_common.h"
+#include "win_covers.h"
 #include "win_importer.h"
+#include "win_lyrics.h"
 #include "win_messages.h"
 
 static const wchar_t *const supported_hosts[] = {
@@ -18,6 +21,8 @@ static const wchar_t *const supported_hosts[] = {
 struct import_job {
 	HWND	hwnd;
 	wchar_t	*url;
+	double	start_sec;
+	double	end_sec;
 	wchar_t	audio_path[WIN_PATH_CAP];
 	wchar_t	message[512];
 	int	streams;	/* yt-dlp 已开始的流数（视频、音频各一） */
@@ -244,7 +249,7 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	wchar_t tmpl[WIN_PATH_CAP];
 	wchar_t pathfile[WIN_PATH_CAP];
 	wchar_t cookies[WIN_PATH_CAP];
-	const wchar_t *argv[24];
+	const wchar_t *argv[32];
 	char *tail = NULL;
 	char *content = NULL;
 	char *vutf8 = NULL;
@@ -271,6 +276,14 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	argv[n++] = L"--no-playlist";
 	argv[n++] = L"--newline";
 	argv[n++] = L"--no-colors";
+	argv[n++] = L"--write-thumbnail";
+	argv[n++] = L"--convert-thumbnails";
+	argv[n++] = L"jpg";
+	argv[n++] = L"--write-subs";
+	argv[n++] = L"--sub-langs";
+	argv[n++] = L"zh-Hans,zh-CN,zh,ja,en";
+	argv[n++] = L"--convert-subs";
+	argv[n++] = L"srt";
 	argv[n++] = L"-f";
 	argv[n++] = L"ba/bv*+ba/b";
 	argv[n++] = L"--print-to-file";
@@ -345,11 +358,95 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 		_snwprintf(out, cap, L"未命名音频");
 }
 
+static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
+					 const wchar_t *audio_path)
+{
+	wchar_t base[WIN_PATH_CAP];
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t pat[WIN_PATH_CAP];
+	wchar_t stem[WIN_PATH_CAP];
+	const wchar_t *audio_fname = audio_path;
+	const wchar_t *slash1;
+	const wchar_t *slash2;
+	wchar_t *dot;
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	bool got_cover = false;
+	bool got_lyrics = false;
+	size_t slen;
+
+	if (!video_path || !*video_path || !audio_path || !*audio_path)
+		return;
+	slash1 = wcsrchr(audio_path, L'\\');
+	slash2 = wcsrchr(audio_path, L'/');
+	if (slash1 && slash1 + 1 > audio_fname)
+		audio_fname = slash1 + 1;
+	if (slash2 && slash2 + 1 > audio_fname)
+		audio_fname = slash2 + 1;
+
+	_snwprintf(base, WIN_PATH_CAP, L"%ls", video_path);
+	base[WIN_PATH_CAP - 1] = L'\0';
+	slash1 = wcsrchr(base, L'\\');
+	if (!slash1)
+		return;
+	_snwprintf(dir, WIN_PATH_CAP, L"%.*ls", (int)(slash1 - base), base);
+	dir[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(stem, WIN_PATH_CAP, L"%ls", slash1 + 1);
+	stem[WIN_PATH_CAP - 1] = L'\0';
+	dot = wcsrchr(stem, L'.');
+	if (dot)
+		*dot = L'\0';
+	slen = wcslen(stem);
+	if (slen == 0)
+		return;
+
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	pat[WIN_PATH_CAP - 1] = L'\0';
+	h = FindFirstFileW(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		wchar_t full[WIN_PATH_CAP];
+		const wchar_t *ext;
+
+		if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+			continue;
+		if (_wcsnicmp(fd.cFileName, stem, slen) != 0 ||
+		    fd.cFileName[slen] != L'.')
+			continue;
+		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
+		full[WIN_PATH_CAP - 1] = L'\0';
+		if (_wcsicmp(full, video_path) == 0)
+			continue;
+
+		ext = wcsrchr(fd.cFileName, L'.');
+		if (ext) {
+			if (!got_cover &&
+			    (_wcsicmp(ext, L".jpg") == 0 ||
+			     _wcsicmp(ext, L".jpeg") == 0 ||
+			     _wcsicmp(ext, L".png") == 0 ||
+			     _wcsicmp(ext, L".webp") == 0)) {
+				got_cover = win_covers_set_auto(audio_fname,
+								full);
+			} else if (!got_lyrics &&
+				   (_wcsicmp(ext, L".srt") == 0 ||
+				    _wcsicmp(ext, L".vtt") == 0)) {
+				/* 仅当未做起止裁剪时自动转存字幕，避免时间轴错位 */
+				got_lyrics = win_lyrics_convert_srt_to_lrc(
+					full, audio_fname);
+			}
+		}
+		DeleteFileW(full);
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
+}
+
 static bool convert_audio(struct import_job *job, const wchar_t *video,
 			  const wchar_t *audio)
 {
 	char *out = NULL;
-	bool ok = win_audio_opt_encode_m4a_cancelable(video, audio, &out);
+	bool ok = win_audio_opt_encode_m4a_range_cancelable(
+		video, audio, job->start_sec, job->end_sec, &out);
 
 	if (!ok) {
 		if (win_run_is_cancelled())
@@ -408,7 +505,34 @@ static bool run_import(struct import_job *job)
 		_snwprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
-	/* 清理临时下载文件并登记当前音频优化版本，避免后续重复转码 */
+	/* 回收视频封面与可选字幕（纯音乐自动静默跳过），并清理临时文件 */
+	if (job->start_sec <= 0.0) {
+		harvest_sidecars_and_cleanup(video, job->audio_path);
+	} else {
+		/* 裁剪了开头时仅保留封面、跳过可能错位的原始字幕 */
+		wchar_t dir_tmp[WIN_PATH_CAP];
+		wchar_t base_tmp[WIN_PATH_CAP];
+		wchar_t *dot_tmp;
+		const wchar_t *s1 = wcsrchr(video, L'\\');
+
+		if (s1) {
+			wchar_t jpg[WIN_PATH_CAP];
+			const wchar_t *af = wcsrchr(job->audio_path, L'\\');
+
+			_snwprintf(dir_tmp, WIN_PATH_CAP, L"%.*ls",
+				   (int)(s1 - video), video);
+			_snwprintf(base_tmp, WIN_PATH_CAP, L"%ls", s1 + 1);
+			dot_tmp = wcsrchr(base_tmp, L'.');
+			if (dot_tmp)
+				*dot_tmp = L'\0';
+			_snwprintf(jpg, WIN_PATH_CAP, L"%ls\\%ls.jpg",
+				   dir_tmp, base_tmp);
+			if (win_is_regular_file(jpg) && af) {
+				win_covers_set_auto(af + 1, jpg);
+				DeleteFileW(jpg);
+			}
+		}
+	}
 	DeleteFileW(video);
 	win_audio_opt_mark_current(job->audio_path);
 	_snwprintf(job->message, 512, L"已导入: %ls", name);
@@ -419,8 +543,11 @@ static DWORD WINAPI import_worker(LPVOID p)
 {
 	struct import_job *job = p;
 	struct win_import_res *res = calloc(1, sizeof(*res));
+	HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
 	bool ok = run_import(job);
 
+	if (SUCCEEDED(hr))
+		CoUninitialize();
 	if (ok)
 		post_progress(job, 1.0, L"导入完成");
 	if (res && job->hwnd) {
@@ -440,7 +567,8 @@ static DWORD WINAPI import_worker(LPVOID p)
 	return 0;
 }
 
-bool win_importer_start(HWND hwnd, const wchar_t *url)
+bool win_importer_start_ex(HWND hwnd, const wchar_t *url, double start_sec,
+			   double end_sec)
 {
 	struct import_job *job;
 	size_t len;
@@ -460,6 +588,8 @@ bool win_importer_start(HWND hwnd, const wchar_t *url)
 	}
 	wmemcpy(job->url, url, len + 1);
 	job->hwnd = hwnd;
+	job->start_sec = start_sec;
+	job->end_sec = end_sec;
 	th = CreateThread(NULL, 0, import_worker, job, 0, NULL);
 	if (!th) {
 		free(job->url);
@@ -468,6 +598,11 @@ bool win_importer_start(HWND hwnd, const wchar_t *url)
 	}
 	CloseHandle(th);
 	return true;
+}
+
+bool win_importer_start(HWND hwnd, const wchar_t *url)
+{
+	return win_importer_start_ex(hwnd, url, -1.0, -1.0);
 }
 
 void win_importer_cancel(void)
