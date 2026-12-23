@@ -1424,22 +1424,34 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 return@launch
                         }
                         val newName = File(updated.path).name
-                        val (refreshed, snap) = withContext(Dispatchers.IO) {
-                                optimizer.renameRecord(oldName, newName)
-                                coverStore.onTrackRename(oldName, newName)
-                                lyricsManager.onTrackRename(oldName, newName)
-                                val saved = syncOrderAfterOptimize(
-                                        oldName,
-                                        newName,
-                                )
-                                library.scanTracks(saved) to coverStore.snapshotMap()
-                        }
-                        val (nextPl, nextFav) = playlistStore.onTrackRename(
-                                _uiState.value.playlists,
-                                _uiState.value.favorites,
-                                oldName,
-                                newName,
-                        )
+                        val curPl = _uiState.value.playlists
+                        val curFav = _uiState.value.favorites
+                        val (refreshed, snap, nextPl, nextFav) =
+                                withContext(Dispatchers.IO) {
+                                        optimizer.renameRecord(oldName, newName)
+                                        coverStore.onTrackRename(oldName, newName)
+                                        lyricsManager.onTrackRename(
+                                                oldName,
+                                                newName,
+                                        )
+                                        val saved = syncOrderAfterOptimize(
+                                                oldName,
+                                                newName,
+                                        )
+                                        val (pl, fav) = playlistStore
+                                                .onTrackRename(
+                                                        curPl,
+                                                        curFav,
+                                                        oldName,
+                                                        newName,
+                                                )
+                                        Quad(
+                                                library.scanTracks(saved),
+                                                coverStore.snapshotMap(),
+                                                pl,
+                                                fav,
+                                        )
+                                }
                         nav.updateTracks(refreshed)
                         _uiState.update {
                                 it.copy(
@@ -1459,23 +1471,34 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 viewModelScope.launch {
                         val removedName = File(track.path).name
-                        val (ok, refreshed, snap) = withContext(Dispatchers.IO) {
-                                val (del, list) = deleteTrackOnDisk(track)
-                                if (del) {
-                                        coverStore.onTrackDelete(removedName)
-                                        lyricsManager.onTrackDelete(removedName)
+                        val curPl = _uiState.value.playlists
+                        val curFav = _uiState.value.favorites
+                        val (ok, refreshed, snap, refs) =
+                                withContext(Dispatchers.IO) {
+                                        val (del, list) = deleteTrackOnDisk(track)
+                                        val nextRefs = if (del) {
+                                                coverStore.onTrackDelete(
+                                                        removedName,
+                                                )
+                                                lyricsManager.onTrackDelete(
+                                                        removedName,
+                                                )
+                                                playlistStore.onTrackDelete(
+                                                        curPl,
+                                                        curFav,
+                                                        removedName,
+                                                )
+                                        } else {
+                                                curPl to curFav
+                                        }
+                                        Quad(
+                                                del,
+                                                list,
+                                                coverStore.snapshotMap(),
+                                                nextRefs,
+                                        )
                                 }
-                                Triple(del, list, coverStore.snapshotMap())
-                        }
-                        val (nextPl, nextFav) = if (ok) {
-                                playlistStore.onTrackDelete(
-                                        _uiState.value.playlists,
-                                        _uiState.value.favorites,
-                                        removedName,
-                                )
-                        } else {
-                                _uiState.value.playlists to _uiState.value.favorites
-                        }
+                        val (nextPl, nextFav) = refs
                         nav.updateTracks(refreshed)
                         val msg = if (ok) "已删除: ${track.title}" else "删除失败"
                         _uiState.update {

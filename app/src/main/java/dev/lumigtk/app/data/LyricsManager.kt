@@ -27,11 +27,12 @@ class LyricsManager(private val context: Context) {
         }
 
         private fun managedLrcFile(trackFileName: String): File? {
-                val stem = stemOf(trackFileName).trim()
+                val baseName = File(trackFileName).name
+                val stem = TrackLibrary.sanitizeFilename(stemOf(baseName))
                 if (stem.isEmpty()) {
                         return null
                 }
-                return File(lyricsDir(), "$stem.lrc")
+                return SafeFileOps.safeChildFile(lyricsDir(), "$stem.lrc")
         }
 
         /**
@@ -67,7 +68,10 @@ class LyricsManager(private val context: Context) {
                 val dst = managedLrcFile(trackFileName) ?: return false
                 val text = runCatching {
                         context.contentResolver.openInputStream(uri)?.use {
-                                it.readBytes().toString(Charsets.UTF_8)
+                                SafeFileOps.readTextBounded(
+                                        it,
+                                        SafeFileOps.MAX_TEXT_BYTES,
+                                )
                         }
                 }.getOrNull() ?: return false
                 val parsed = parseLrcText(text)
@@ -193,21 +197,29 @@ class LyricsManager(private val context: Context) {
         }
 
         private fun httpGet(urlStr: String): String? {
+                if (!urlStr.startsWith("https://")) {
+                        return null
+                }
                 val conn = runCatching {
                         URL(urlStr).openConnection() as HttpURLConnection
                 }.getOrNull() ?: return null
                 return try {
+                        conn.instanceFollowRedirects = false
                         conn.connectTimeout = 10_000
                         conn.readTimeout = 12_000
                         conn.setRequestProperty(
                                 "User-Agent",
-                                "LumiGTK/1.3.0 (https://github.com/Kuimuztion/lumigtk)",
+                                "LumiGTK/1.3.1 (https://github.com/Kuimuztion/lumigtk)",
                         )
                         if (conn.responseCode !in 200..299) {
                                 return null
                         }
-                        conn.inputStream.bufferedReader(Charsets.UTF_8)
-                                .use { it.readText() }
+                        conn.inputStream.use { ins ->
+                                SafeFileOps.readTextBounded(
+                                        ins,
+                                        SafeFileOps.MAX_TEXT_BYTES,
+                                )
+                        }
                 } catch (_: Throwable) {
                         null
                 } finally {

@@ -13,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URI
 import java.net.URL
 import java.util.UUID
 
@@ -128,7 +130,14 @@ class VideoImporter(
                 ensureEngineInit()
 
                 onProgress(0.05f, "解析链接")
-                val resolved = resolveShortLink(rawUrl)
+                if (!isSupportedUrl(rawUrl)) {
+                        return ImportResult(false, "不受支持或不安全的视频链接")
+                }
+                val safeRaw = normalizeToHttps(rawUrl)
+                val resolved = resolveShortLink(safeRaw)
+                if (!isSupportedUrl(resolved)) {
+                        return ImportResult(false, "短链重定向目标不受支持")
+                }
 
                 onProgress(0.08f, "获取媒体信息")
                 val template = File(workDir, "%(title).60s [%(id)s].%(ext)s")
@@ -283,12 +292,13 @@ class VideoImporter(
                         }
                         val loc = conn.getHeaderField("Location") ?: return null
                         val nextUrl = URL(URL(current), loc)
-                        val proto = nextUrl.protocol.lowercase()
-                        if (proto != "http" && proto != "https") {
+                        val nextRaw = normalizeToHttps(nextUrl.toString())
+                        if (!isSupportedUrl(nextRaw)) {
                                 return null
                         }
-                        val nextStr = nextUrl.toString()
-                        return if (isSupportedUrl(nextStr)) nextStr else null
+                        val host = runCatching { URI(nextRaw).host }
+                                .getOrNull().orEmpty()
+                        return if (isPublicHost(host)) nextRaw else null
                 } catch (_: Exception) {
                         return null
                 } finally {
@@ -298,13 +308,36 @@ class VideoImporter(
 
         private fun openNoRedirectConn(url: String): HttpURLConnection? {
                 return runCatching {
-                        val c = URL(url).openConnection() as HttpURLConnection
+                        val safeUrl = normalizeToHttps(url)
+                        val host = URI(safeUrl).host.orEmpty()
+                        if (!isSupportedUrl(safeUrl) || !isPublicHost(host)) {
+                                return null
+                        }
+                        val c = URL(safeUrl).openConnection() as HttpURLConnection
                         c.instanceFollowRedirects = false
                         c.connectTimeout = 10_000
                         c.readTimeout = 10_000
                         c.setRequestProperty("User-Agent", MOBILE_UA)
                         c
                 }.getOrNull()
+        }
+
+        private fun isPublicHost(host: String): Boolean {
+                if (host.isBlank()) {
+                        return false
+                }
+                val addrs = runCatching { InetAddress.getAllByName(host) }
+                        .getOrNull() ?: return false
+                if (addrs.isEmpty()) {
+                        return false
+                }
+                return addrs.none { addr ->
+                        addr.isAnyLocalAddress ||
+                                addr.isLoopbackAddress ||
+                                addr.isLinkLocalAddress ||
+                                addr.isSiteLocalAddress ||
+                                addr.isMulticastAddress
+                }
         }
 
         companion object {
@@ -363,21 +396,40 @@ class VideoImporter(
                 }
 
                 /**
-                 * 判断 URL 主机名是否属于受支持平台。
+                 * 将受支持平台的 http 链接自动升级为 https，防止明文传输泄露会话凭据。
+                 */
+                internal fun normalizeToHttps(url: String): String {
+                        return if (url.startsWith("http://", ignoreCase = true)) {
+                                "https://" + url.substring(7)
+                        } else {
+                                url
+                        }
+                }
+
+                /**
+                 * 严格解析 URI 并校验协议、无 userInfo 与合法受支持主机名，防 SSRF / 权威欺骗。
                  */
                 fun isSupportedUrl(url: String): Boolean {
-                        val idx = url.indexOf("://")
-                        if (idx < 0) {
+                        if (url.isBlank() || url.length > 2048) {
                                 return false
                         }
-                        val rest = url.substring(idx + 3)
-                        val end = rest.indexOfFirst { it in "/?#:" }
-                        val host = if (end < 0) rest else rest.substring(0, end)
+                        if (url.any { it.code < 0x20 || it == '\\' || it.isWhitespace() }) {
+                                return false
+                        }
+                        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+                        val scheme = uri.scheme?.lowercase() ?: return false
+                        if (scheme != "http" && scheme != "https") {
+                                return false
+                        }
+                        if (uri.rawUserInfo != null) {
+                                return false
+                        }
+                        val host = uri.host?.lowercase() ?: return false
                         return SUPPORTED_HOSTS.any { hostMatches(host, it) }
                 }
 
                 /**
-                 * 从剪贴板或分享文本中提取首个受支持平台的视频链接。
+                 * 从剪贴板或分享文本中提取首个受支持平台的视频链接（自动升级为 https）。
                  */
                 fun extractSupportedUrl(text: String?): String? {
                         if (text.isNullOrBlank()) {
@@ -395,7 +447,7 @@ class VideoImporter(
                                 }
                                 val candidate = text.substring(start, end)
                                 if (isSupportedUrl(candidate)) {
-                                        return candidate
+                                        return normalizeToHttps(candidate)
                                 }
                                 pos = end.coerceAtLeast(start + 1)
                         }
@@ -414,9 +466,11 @@ class VideoImporter(
                 }
 
                 private fun isShortLink(url: String): Boolean {
-                        return url.contains("://b23.tv/") ||
-                                url.contains("://v.douyin.com/") ||
-                                url.contains("://v.kuaishou.com/")
+                        val host = runCatching { URI(url).host?.lowercase() }
+                                .getOrNull() ?: return false
+                        return host == "b23.tv" ||
+                                host == "v.douyin.com" ||
+                                host == "v.kuaishou.com"
                 }
 
                 /**

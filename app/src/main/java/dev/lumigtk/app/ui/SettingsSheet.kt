@@ -12,8 +12,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -687,33 +687,43 @@ private fun Modifier.alphaSliderPointer(
         onFinish: () -> Unit,
 ): Modifier {
         return pointerInput(Unit) {
-                detectTapGestures { pt ->
-                        onTap(alphaFromX(pt.x, size.width.toFloat(), 8.dp.toPx()))
-                }
-        }.pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                        onDragStart = { pt ->
-                                onStart(
-                                        alphaFromX(
-                                                pt.x,
-                                                size.width.toFloat(),
-                                                8.dp.toPx(),
-                                        ),
-                                )
-                        },
-                        onHorizontalDrag = { ch, _ ->
-                                ch.consume()
-                                onDrag(
-                                        alphaFromX(
+                val pad = 8.dp.toPx()
+                awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val w = size.width.toFloat()
+                        var cur = alphaFromX(down.position.x, w, pad)
+                        var moved = false
+                        onStart(cur)
+                        try {
+                                while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull {
+                                                it.id == down.id
+                                        } ?: break
+                                        if (!ch.pressed) {
+                                                ch.consume()
+                                                break
+                                        }
+                                        val next = alphaFromX(
                                                 ch.position.x,
-                                                size.width.toFloat(),
-                                                8.dp.toPx(),
-                                        ),
-                                )
-                        },
-                        onDragEnd = onFinish,
-                        onDragCancel = onFinish,
-                )
+                                                w,
+                                                pad,
+                                        )
+                                        if (abs(next - cur) > 0.001f) {
+                                                moved = true
+                                                cur = next
+                                                onDrag(cur)
+                                        }
+                                        ch.consume()
+                                }
+                        } finally {
+                                if (!moved) {
+                                        onTap(cur)
+                                }
+                                onFinish()
+                        }
+                }
         }
 }
 

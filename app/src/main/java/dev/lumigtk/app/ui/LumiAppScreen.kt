@@ -71,6 +71,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -1855,6 +1857,13 @@ private fun FramelessBottomPlayer(
         }.orEmpty()
         var dragPreviewFrac by remember { mutableFloatStateOf(-1f) }
         val dur = state.durationMs
+        LaunchedEffect(state.currentTrackPath) {
+                dragPreviewFrac = -1f
+                onSeekMute(false)
+        }
+        DisposableEffect(Unit) {
+                onDispose { onSeekMute(false) }
+        }
         val pos = if (dragPreviewFrac >= 0f && dur > 0L) {
                 (dragPreviewFrac * dur).toLong()
         } else {
@@ -1943,6 +1952,10 @@ private fun FramelessBottomPlayer(
                                 if (dur > 0L) {
                                         onSeekTo((f * dur).toLong())
                                 }
+                                onSeekMute(false)
+                        },
+                        onSeekCancel = {
+                                dragPreviewFrac = -1f
                                 onSeekMute(false)
                         },
                 )

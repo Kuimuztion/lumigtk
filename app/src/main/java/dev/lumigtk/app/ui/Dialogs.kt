@@ -122,6 +122,7 @@ fun ImportLinkDialog(
         var input by remember { mutableStateOf(initialText) }
         var startStr by remember { mutableStateOf("") }
         var endStr by remember { mutableStateOf("") }
+        var trimError by remember { mutableStateOf("") }
 
         AlertDialog(
                 onDismissRequest = onDismiss,
@@ -159,7 +160,10 @@ fun ImportLinkDialog(
                                 ) {
                                         OutlinedTextField(
                                                 value = startStr,
-                                                onValueChange = { startStr = it },
+                                                onValueChange = {
+                                                        startStr = it
+                                                        trimError = ""
+                                                },
                                                 placeholder = { Text("开始 00:00") },
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(12.dp),
@@ -168,12 +172,22 @@ fun ImportLinkDialog(
                                         )
                                         OutlinedTextField(
                                                 value = endStr,
-                                                onValueChange = { endStr = it },
+                                                onValueChange = {
+                                                        endStr = it
+                                                        trimError = ""
+                                                },
                                                 placeholder = { Text("结束 02:00") },
                                                 singleLine = true,
                                                 shape = RoundedCornerShape(12.dp),
                                                 colors = dialogFieldColors(pal),
                                                 modifier = Modifier.weight(1f),
+                                        )
+                                }
+                                if (trimError.isNotEmpty()) {
+                                        Text(
+                                                text = trimError,
+                                                fontSize = 12.sp,
+                                                color = pal.error,
                                         )
                                 }
                                 ImportActionRow(
@@ -198,11 +212,25 @@ fun ImportLinkDialog(
                                 bg = pal.primary,
                                 fg = pal.onPrimary,
                                 onClick = {
-                                        onConfirmUrl(
-                                                input,
-                                                parseTrimSeconds(startStr),
-                                                parseTrimSeconds(endStr),
-                                        )
+                                        val sTrim = startStr.trim()
+                                        val eTrim = endStr.trim()
+                                        val st = parseTrimSeconds(sTrim)
+                                        val en = parseTrimSeconds(eTrim)
+                                        if (sTrim.isNotEmpty() && st < 0.0) {
+                                                trimError = "开始时间格式无效（示例 00:30 或 30）"
+                                                return@DialogPrimaryButton
+                                        }
+                                        if (eTrim.isNotEmpty() && en < 0.0) {
+                                                trimError = "结束时间格式无效（示例 02:00 或 120）"
+                                                return@DialogPrimaryButton
+                                        }
+                                        if (en >= 0.0 &&
+                                                en <= st.coerceAtLeast(0.0)
+                                        ) {
+                                                trimError = "结束时间必须大于开始时间"
+                                                return@DialogPrimaryButton
+                                        }
+                                        onConfirmUrl(input, st, en)
                                 },
                         )
                 },

@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app
 
+import androidx.compose.ui.geometry.Offset
 import dev.lumigtk.app.data.AudioOptimizer
+import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.LumiSettings
@@ -10,17 +12,21 @@ import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.QueueNavigator
 import dev.lumigtk.app.theme.MonetEngine
+import dev.lumigtk.app.ui.clampPolarWrap
 import dev.lumigtk.app.ui.formatCacheSize
 import dev.lumigtk.app.ui.hsvToRgb
 import dev.lumigtk.app.ui.parseHexColor
+import dev.lumigtk.app.ui.rawAngleFraction
 import dev.lumigtk.app.ui.rgbToHex
 import dev.lumigtk.app.ui.rgbToHsv
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.File
 import kotlin.random.Random
 
@@ -268,5 +274,110 @@ class LumiCoreTest {
                 assertEquals("512 B", formatCacheSize(512L))
                 assertEquals("2.5 KB", formatCacheSize(2560L))
                 assertEquals("12.5 MB", formatCacheSize(13_107_200L))
+        }
+
+        @Test
+        fun urlValidationRejectsSpoofedAuthorityAndSchemes() {
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "file://bilibili.com/etc/passwd",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "javascript://bilibili.com/%0aalert(1)",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://bilibili.com@evil.com/steal",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://evil.com@bilibili.com/video/BV1",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://evil.com\\@bilibili.com/x",
+                        ),
+                )
+                assertEquals(
+                        "https://b23.tv/abc123",
+                        VideoImporter.extractSupportedUrl(
+                                "看这个 http://b23.tv/abc123",
+                        ),
+                )
+        }
+
+        @Test
+        fun safeFileOpsBlocksPathTraversalAndEnforcesBounds() {
+                val base = File(
+                        System.getProperty("java.io.tmpdir"),
+                        "lumi-safe-${System.nanoTime()}",
+                ).apply { mkdirs() }
+                try {
+                        assertNull(SafeFileOps.safeChildFile(base, "../cookies.txt"))
+                        assertNull(SafeFileOps.safeChildFile(base, "sub/a.jpg"))
+                        assertNull(SafeFileOps.safeChildFile(base, ".."))
+                        assertNull(SafeFileOps.safeChildFile(base, "a\\b.jpg"))
+                        val okChild = SafeFileOps.safeChildFile(base, "cus_1.jpg")
+                        assertNotNull(okChild)
+                        assertTrue(SafeFileOps.isWithinDir(base, okChild!!))
+
+                        val dst = File(base, "bounded.bin")
+                        assertTrue(
+                                SafeFileOps.copyStreamBounded(
+                                        ByteArrayInputStream(ByteArray(128)),
+                                        dst,
+                                        256L,
+                                ),
+                        )
+                        assertTrue(dst.isFile)
+                        assertFalse(
+                                SafeFileOps.copyStreamBounded(
+                                        ByteArrayInputStream(ByteArray(512)),
+                                        dst,
+                                        256L,
+                                ),
+                        )
+                        assertFalse(dst.exists())
+                        assertNull(
+                                SafeFileOps.readTextBounded(
+                                        ByteArrayInputStream(ByteArray(512)),
+                                        128L,
+                                ),
+                        )
+                } finally {
+                        base.deleteRecursively()
+                }
+        }
+
+        @Test
+        fun polarRingAngleAndWrapClampWorkAccurately() {
+                assertEquals(
+                        0f,
+                        rawAngleFraction(Offset(100f, 10f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.25f,
+                        rawAngleFraction(Offset(190f, 100f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.5f,
+                        rawAngleFraction(Offset(100f, 190f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.75f,
+                        rawAngleFraction(Offset(10f, 100f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(1f, clampPolarWrap(0.95f, 0.02f), 0.001f)
+                assertEquals(0f, clampPolarWrap(0.05f, 0.98f), 0.001f)
+                assertEquals(0.42f, clampPolarWrap(0.35f, 0.42f), 0.001f)
         }
 }

@@ -9,8 +9,8 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
@@ -33,12 +33,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.sin
 
 /**
  * Material Design 3 Expressive 波浪媒体进度条：
  * 播放时左侧已播轨道呈流动正弦波，暂停时平滑展平为直线，
- * 带 4dp 竖向胶囊手柄与末端圆点；支持点按与拖动跳转。
+ * 带 4dp 竖向胶囊手柄与末端圆点；支持零延迟点按与顺滑拖拽跳转。
  */
 @Composable
 fun WavyScrubber(
@@ -50,6 +51,7 @@ fun WavyScrubber(
         onDragStart: () -> Unit,
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
+        onSeekCancel: () -> Unit = {},
         modifier: Modifier = Modifier,
 ) {
         var dragging by remember { mutableStateOf(false) }
@@ -57,6 +59,7 @@ fun WavyScrubber(
         val latestDragStart by rememberUpdatedState(onDragStart)
         val latestDragFrac by rememberUpdatedState(onDragFraction)
         val latestCommit by rememberUpdatedState(onSeekCommit)
+        val latestCancel by rememberUpdatedState(onSeekCancel)
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
 
         val waveAmp by animateFloatAsState(
@@ -69,24 +72,26 @@ fun WavyScrubber(
         Canvas(
                 modifier = modifier
                         .fillMaxWidth()
-                        .height(34.dp)
+                        .height(42.dp)
                         .scrubberPointer(
                                 enabled = enabled,
-                                onTap = { latestCommit(it) },
-                                onStart = { f ->
+                                onPressStart = { f ->
                                         dragging = true
                                         dragFrac = f
-                                        latestDragStart()
                                         latestDragFrac(f)
                                 },
+                                onMoveStart = { latestDragStart() },
                                 onDrag = { f ->
                                         dragFrac = f
                                         latestDragFrac(f)
                                 },
-                                onFinish = {
-                                        val target = dragFrac
+                                onCommit = { target ->
                                         dragging = false
                                         latestCommit(target)
+                                },
+                                onCancel = {
+                                        dragging = false
+                                        latestCancel()
                                 },
                         ),
         ) {
@@ -121,39 +126,58 @@ private fun rememberWavePhase(active: Boolean): Float {
 
 private fun Modifier.scrubberPointer(
         enabled: Boolean,
-        onTap: (Float) -> Unit,
-        onStart: (Float) -> Unit,
+        onPressStart: (Float) -> Unit,
+        onMoveStart: () -> Unit,
         onDrag: (Float) -> Unit,
-        onFinish: () -> Unit,
+        onCommit: (Float) -> Unit,
+        onCancel: () -> Unit,
 ): Modifier {
         return pointerInput(enabled) {
                 if (!enabled) {
                         return@pointerInput
                 }
-                detectTapGestures { pt ->
-                        onTap(scrubberFrac(pt.x, size.width, 8.dp.toPx()))
-                }
-        }.pointerInput(enabled) {
-                if (!enabled) {
-                        return@pointerInput
-                }
-                detectHorizontalDragGestures(
-                        onDragStart = { pt ->
-                                onStart(scrubberFrac(pt.x, size.width, 8.dp.toPx()))
-                        },
-                        onHorizontalDrag = { ch, _ ->
-                                ch.consume()
-                                onDrag(
-                                        scrubberFrac(
+                val pad = 8.dp.toPx()
+                awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val startX = down.position.x
+                        var curF = scrubberFrac(startX, size.width, pad)
+                        var moved = false
+                        var completed = false
+                        onPressStart(curF)
+                        try {
+                                while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull {
+                                                it.id == down.id
+                                        } ?: break
+                                        if (!ch.pressed) {
+                                                ch.consume()
+                                                completed = true
+                                                break
+                                        }
+                                        if (!moved &&
+                                                abs(ch.position.x - startX) > 4f
+                                        ) {
+                                                moved = true
+                                                onMoveStart()
+                                        }
+                                        curF = scrubberFrac(
                                                 ch.position.x,
                                                 size.width,
-                                                8.dp.toPx(),
-                                        ),
-                                )
-                        },
-                        onDragEnd = onFinish,
-                        onDragCancel = onFinish,
-                )
+                                                pad,
+                                        )
+                                        onDrag(curF)
+                                        ch.consume()
+                                }
+                        } finally {
+                                if (completed) {
+                                        onCommit(curF)
+                                } else {
+                                        onCancel()
+                                }
+                        }
+                }
         }
 }
 

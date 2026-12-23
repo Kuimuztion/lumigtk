@@ -135,7 +135,8 @@ class CoverStore(private val context: Context) {
                 synchronized(lock) {
                         ensureLoadedLocked()
                         val cf = entries[trackFileName]?.customFile.orEmpty()
-                        return cf.isNotEmpty() && File(dir, cf).isFile
+                        val safe = SafeFileOps.safeChildFile(dir, cf)
+                        return safe != null && safe.isFile
                 }
         }
 
@@ -166,11 +167,13 @@ class CoverStore(private val context: Context) {
                 synchronized(lock) {
                         ensureLoadedLocked()
                         val cur = entries[trackFileName]
-                        if (cur != null && cur.customFile.isNotEmpty() &&
-                                File(coversDir(), cur.customFile).isFile
-                        ) {
-                                return File(coversDir(), cur.customFile)
-                                        .absolutePath
+                        val curCustom = cur?.customFile.orEmpty()
+                        val safeCur = SafeFileOps.safeChildFile(
+                                coversDir(),
+                                curCustom,
+                        )
+                        if (safeCur != null && safeCur.isFile) {
+                                return safeCur.absolutePath
                         }
                 }
                 val dstName = newCoverFileName("auto")
@@ -390,22 +393,19 @@ class CoverStore(private val context: Context) {
                         return
                 }
                 if (fileName !in referencedFileNames()) {
-                        File(coversDir(), fileName).delete()
+                        SafeFileOps.safeChildFile(coversDir(), fileName)
+                                ?.delete()
                 }
         }
 
         private fun pickValidFile(dir: File, e: CoverEntry): File? {
-                if (e.customFile.isNotEmpty()) {
-                        val f = File(dir, e.customFile)
-                        if (f.isFile) {
-                                return f
-                        }
+                val cf = SafeFileOps.safeChildFile(dir, e.customFile)
+                if (cf != null && cf.isFile) {
+                        return cf
                 }
-                if (e.autoFile.isNotEmpty()) {
-                        val f = File(dir, e.autoFile)
-                        if (f.isFile) {
-                                return f
-                        }
+                val af = SafeFileOps.safeChildFile(dir, e.autoFile)
+                if (af != null && af.isFile) {
+                        return af
                 }
                 return null
         }
@@ -440,10 +440,11 @@ class CoverStore(private val context: Context) {
                         val copied = context.contentResolver
                                 .openInputStream(uri)
                                 ?.use { ins: InputStream ->
-                                        tmp.outputStream().use { out ->
-                                                ins.copyTo(out)
-                                        }
-                                        true
+                                        SafeFileOps.copyStreamBounded(
+                                                ins,
+                                                tmp,
+                                                SafeFileOps.MAX_IMAGE_BYTES,
+                                        )
                                 } ?: false
                         if (!copied || !tmp.isFile || tmp.length() == 0L) {
                                 false

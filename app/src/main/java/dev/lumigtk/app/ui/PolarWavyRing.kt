@@ -10,8 +10,8 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -42,6 +42,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -55,15 +58,17 @@ import kotlin.math.sin
 
 /**
  * 全屏播放页核心视觉组件：
- * - 中央大圆形歌曲封面（点击直接更换封面，支持可选黑胶缓慢旋转，暂停时平滑停住）；
+ * - 中央大圆形歌曲封面（轻点直接更换封面，支持可选黑胶缓慢旋转，暂停时平滑停住）；
  * - 外圈 Material Design 3 Expressive 极坐标动态波浪进度环（可切换极简圆环）；
- * - 支持手指沿外圈圆环直接拖拽调节播放进度。
+ * - 统一手势仲裁：外圈 48dp 宽触控环支持零延迟点按与 360° 顺滑拖拽调进度，
+ *   与中央封面点击彻底隔离，零误触、零冲突。
  */
 @Composable
 fun PolarWavyCoverRing(
         coverPath: String,
         fraction: Float,
         isPlaying: Boolean,
+        enabled: Boolean,
         wavyEnabled: Boolean,
         vinylSpin: Boolean,
         pal: MonetPalette,
@@ -72,14 +77,17 @@ fun PolarWavyCoverRing(
         onRingDragStart: () -> Unit,
         onRingDragFraction: (Float) -> Unit,
         onRingSeekCommit: (Float) -> Unit,
+        onRingDragCancel: () -> Unit = {},
         modifier: Modifier = Modifier,
 ) {
         var dragging by remember { mutableStateOf(false) }
         var dragFrac by remember { mutableFloatStateOf(fraction) }
         var spinDeg by remember { mutableFloatStateOf(0f) }
+        val latestCoverClick by rememberUpdatedState(onCoverClick)
         val latestStart by rememberUpdatedState(onRingDragStart)
         val latestFrac by rememberUpdatedState(onRingDragFraction)
         val latestCommit by rememberUpdatedState(onRingSeekCommit)
+        val latestCancel by rememberUpdatedState(onRingDragCancel)
 
         // 帧率无关唱片旋转（暂停时平滑停在当前角度，不跳变回零）
         LaunchedEffect(isPlaying, vinylSpin) {
@@ -102,59 +110,41 @@ fun PolarWavyCoverRing(
         )
         val phase = rememberPolarWavePhase(isPlaying && wavyEnabled)
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
-        val coverSize = ringSize - 38.dp
+        val coverSize = ringSize - 40.dp
+        val touchSize = ringSize + 16.dp
 
         Box(
                 contentAlignment = Alignment.Center,
                 modifier = modifier
-                        .size(ringSize)
-                        .pointerInput(ringSize) {
-                                detectDragGestures(
-                                        onDragStart = { pt ->
-                                                val f = ringAngleFraction(
-                                                        pt,
-                                                        size.width.toFloat(),
-                                                        size.height.toFloat(),
-                                                ) ?: return@detectDragGestures
-                                                dragging = true
-                                                dragFrac = f
-                                                latestStart()
-                                                latestFrac(f)
-                                        },
-                                        onDrag = { ch, _ ->
-                                                if (!dragging) {
-                                                        return@detectDragGestures
-                                                }
-                                                ch.consume()
-                                                val f = rawAngleFraction(
-                                                        ch.position,
-                                                        size.width.toFloat(),
-                                                        size.height.toFloat(),
-                                                )
-                                                dragFrac = f
-                                                latestFrac(f)
-                                        },
-                                        onDragEnd = {
-                                                if (!dragging) {
-                                                        return@detectDragGestures
-                                                }
-                                                val target = dragFrac
-                                                dragging = false
-                                                latestCommit(target)
-                                        },
-                                        onDragCancel = {
-                                                if (!dragging) {
-                                                        return@detectDragGestures
-                                                }
-                                                val target = dragFrac
-                                                dragging = false
-                                                latestCommit(target)
-                                        },
-                                )
-                        },
+                        .size(touchSize)
+                        .polarRingPointer(
+                                enabled = enabled,
+                                ringSize = ringSize,
+                                coverSize = coverSize,
+                                onCoverTap = { latestCoverClick() },
+                                onPressStart = { f ->
+                                        dragging = true
+                                        dragFrac = f
+                                        latestFrac(f)
+                                },
+                                onMoveStart = { latestStart() },
+                                onDrag = { f ->
+                                        dragFrac = f
+                                        latestFrac(f)
+                                },
+                                onCommit = { target ->
+                                        dragging = false
+                                        latestCommit(target)
+                                },
+                                onCancel = {
+                                        dragging = false
+                                        latestCancel()
+                                },
+                        ),
         ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                         drawPolarRing(
+                                visualRadiusPx = ringSize.toPx() * 0.5f,
                                 frac = shownFrac,
                                 waveAmpDp = waveAmp,
                                 phase = phase,
@@ -164,7 +154,7 @@ fun PolarWavyCoverRing(
                         )
                 }
 
-                // 中央大圆形歌曲封面（点击直接更换并持久化记录）
+                // 中央大圆形歌曲封面（轻点中央区域更换封面，外圈留给波浪进度环拖拽）
                 Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -174,7 +164,13 @@ fun PolarWavyCoverRing(
                                 }
                                 .clip(CircleShape)
                                 .background(pal.primaryContainer)
-                                .clickable(onClick = onCoverClick),
+                                .semantics {
+                                        contentDescription = "点击更换歌曲封面"
+                                        onClick {
+                                                latestCoverClick()
+                                                true
+                                        }
+                                },
                 ) {
                         if (coverPath.isNotEmpty() && File(coverPath).isFile) {
                                 AsyncImage(
@@ -190,6 +186,121 @@ fun PolarWavyCoverRing(
                                         tint = pal.onPrimaryContainer,
                                         modifier = Modifier.size(coverSize * 0.38f),
                                 )
+                        }
+                }
+        }
+}
+
+private fun Modifier.polarRingPointer(
+        enabled: Boolean,
+        ringSize: Dp,
+        coverSize: Dp,
+        onCoverTap: () -> Unit,
+        onPressStart: (Float) -> Unit,
+        onMoveStart: () -> Unit,
+        onDrag: (Float) -> Unit,
+        onCommit: (Float) -> Unit,
+        onCancel: () -> Unit,
+): Modifier {
+        return pointerInput(enabled, ringSize, coverSize) {
+                val coverR = coverSize.toPx() * 0.5f
+                val ringInnerR = (coverR - 12.dp.toPx())
+                        .coerceAtLeast(coverR * 0.68f)
+                val ringOuterR = size.width * 0.5f + 12.dp.toPx()
+                val slop = viewConfiguration.touchSlop
+
+                awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val cx = size.width * 0.5f
+                        val cy = size.height * 0.5f
+                        val dist = hypot(
+                                down.position.x - cx,
+                                down.position.y - cy,
+                        )
+                        if (dist > ringOuterR) {
+                                return@awaitEachGesture
+                        }
+                        down.consume()
+
+                        // 中央封面轻点区：不触发进度拖拽，仅在未滑动且抬手仍在封面内时更换封面
+                        if (dist < ringInnerR) {
+                                var exceededSlop = false
+                                var upInside = false
+                                while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull {
+                                                it.id == down.id
+                                        } ?: break
+                                        val mv = hypot(
+                                                ch.position.x - down.position.x,
+                                                ch.position.y - down.position.y,
+                                        )
+                                        if (mv > slop) {
+                                                exceededSlop = true
+                                        }
+                                        if (!ch.pressed) {
+                                                ch.consume()
+                                                val endDist = hypot(
+                                                        ch.position.x - cx,
+                                                        ch.position.y - cy,
+                                                )
+                                                upInside = endDist <= coverR
+                                                break
+                                        }
+                                        ch.consume()
+                                }
+                                if (!exceededSlop && upInside) {
+                                        onCoverTap()
+                                }
+                                return@awaitEachGesture
+                        }
+
+                        // 外圈波浪进度环：零延迟点按与 360° 极坐标连续拖拽
+                        if (!enabled) {
+                                return@awaitEachGesture
+                        }
+                        var curF = rawAngleFraction(
+                                down.position,
+                                size.width.toFloat(),
+                                size.height.toFloat(),
+                        )
+                        var moved = false
+                        var completed = false
+                        onPressStart(curF)
+                        try {
+                                while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull {
+                                                it.id == down.id
+                                        } ?: break
+                                        if (!ch.pressed) {
+                                                ch.consume()
+                                                completed = true
+                                                break
+                                        }
+                                        val mv = hypot(
+                                                ch.position.x - down.position.x,
+                                                ch.position.y - down.position.y,
+                                        )
+                                        if (!moved && mv > 6f) {
+                                                moved = true
+                                                onMoveStart()
+                                        }
+                                        val rawF = rawAngleFraction(
+                                                ch.position,
+                                                size.width.toFloat(),
+                                                size.height.toFloat(),
+                                        )
+                                        curF = clampPolarWrap(curF, rawF)
+                                        onDrag(curF)
+                                        ch.consume()
+                                }
+                        } finally {
+                                if (completed) {
+                                        onCommit(curF)
+                                } else {
+                                        onCancel()
+                                }
                         }
                 }
         }
@@ -214,19 +325,20 @@ private fun rememberPolarWavePhase(active: Boolean): Float {
         return v
 }
 
-private fun ringAngleFraction(pt: Offset, w: Float, h: Float): Float? {
-        val cx = w * 0.5f
-        val cy = h * 0.5f
-        val dist = hypot(pt.x - cx, pt.y - cy)
-        val outerR = minOf(w, h) * 0.5f
-        val innerR = outerR * 0.72f
-        if (dist < innerR || dist > outerR + 24f) {
-                return null
+/**
+ * 防止手指拖到 12 点钟起点/终点附近时在 0.0 与 1.0 之间误翻转跳变。
+ */
+internal fun clampPolarWrap(prev: Float, next: Float): Float {
+        if (prev > 0.85f && next < 0.15f) {
+                return 1f
         }
-        return rawAngleFraction(pt, w, h)
+        if (prev < 0.15f && next > 0.85f) {
+                return 0f
+        }
+        return next.coerceIn(0f, 1f)
 }
 
-private fun rawAngleFraction(pt: Offset, w: Float, h: Float): Float {
+internal fun rawAngleFraction(pt: Offset, w: Float, h: Float): Float {
         val cx = w * 0.5f
         val cy = h * 0.5f
         val ang = atan2((pt.y - cy).toDouble(), (pt.x - cx).toDouble())
@@ -238,6 +350,7 @@ private fun rawAngleFraction(pt: Offset, w: Float, h: Float): Float {
 }
 
 private fun DrawScope.drawPolarRing(
+        visualRadiusPx: Float,
         frac: Float,
         waveAmpDp: Float,
         phase: Float,
@@ -249,7 +362,7 @@ private fun DrawScope.drawPolarRing(
         val cy = size.height * 0.5f
         val strokePx = 4.2.dp.toPx()
         val ampPx = waveAmpDp.dp.toPx()
-        val baseR = minOf(cx, cy) - strokePx - 7.dp.toPx()
+        val baseR = minOf(visualRadiusPx, minOf(cx, cy)) - strokePx - 7.dp.toPx()
 
         if (frac <= 0.002f) {
                 drawCircle(

@@ -25,8 +25,16 @@ class SettingsStore(private val context: Context) {
          * 读取持久化配置（若壁纸文件已失效则自动清空路径）。
          */
         fun load(): LumiSettings {
+                val wpDir = File(context.filesDir, "wallpaper")
                 val wp = prefs.getString(KEY_WALLPAPER, "") ?: ""
-                val validWp = if (wp.isNotEmpty() && File(wp).isFile) wp else ""
+                val wpFile = if (wp.isNotEmpty()) File(wp) else null
+                val validWp = if (wpFile != null && wpFile.isFile &&
+                        SafeFileOps.isWithinDir(wpDir, wpFile)
+                ) {
+                        wpFile.absolutePath
+                } else {
+                        ""
+                }
                 val alpha = prefs.getFloat(KEY_ALPHA, 0.88f)
                         .coerceIn(0.3f, 1.0f)
                 val speed = prefs.getFloat(KEY_SPEED, 1.0f)
@@ -174,11 +182,13 @@ class SettingsStore(private val context: Context) {
                 val copied = runCatching {
                         val cr = context.contentResolver
                         cr.openInputStream(uri)?.use { ins ->
-                                dst.outputStream().use { out ->
-                                        ins.copyTo(out)
-                                }
-                        } ?: return null
-                }.isSuccess
+                                SafeFileOps.copyStreamBounded(
+                                        ins,
+                                        dst,
+                                        SafeFileOps.MAX_IMAGE_BYTES,
+                                )
+                        } ?: false
+                }.getOrDefault(false)
                 if (!copied || !dst.isFile || dst.length() == 0L) {
                         dst.delete()
                         return null
@@ -249,12 +259,14 @@ class SettingsStore(private val context: Context) {
                 val tmp = File(context.filesDir, "cookies.txt.tmp")
                 return runCatching {
                         val cr = context.contentResolver
-                        cr.openInputStream(uri)?.use { ins ->
-                                tmp.outputStream().use { out ->
-                                        ins.copyTo(out)
-                                }
-                        } ?: return false
-                        if (!tmp.isFile || tmp.length() == 0L) {
+                        val copied = cr.openInputStream(uri)?.use { ins ->
+                                SafeFileOps.copyStreamBounded(
+                                        ins,
+                                        tmp,
+                                        SafeFileOps.MAX_TEXT_BYTES,
+                                )
+                        } ?: false
+                        if (!copied || !tmp.isFile || tmp.length() == 0L) {
                                 tmp.delete()
                                 return false
                         }
@@ -262,6 +274,10 @@ class SettingsStore(private val context: Context) {
                                 tmp.copyTo(dst, overwrite = true)
                                 tmp.delete()
                         }
+                        dst.setReadable(false, false)
+                        dst.setReadable(true, true)
+                        dst.setWritable(false, false)
+                        dst.setWritable(true, true)
                         dst.isFile && dst.length() > 0L
                 }.onFailure {
                         tmp.delete()

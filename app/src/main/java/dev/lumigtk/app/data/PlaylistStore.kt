@@ -56,10 +56,14 @@ class PlaylistStore(private val context: Context) {
                                                 continue
                                         }
                                         val cf = obj.optString("cover", "")
-                                        val cp = if (cf.isNotEmpty() &&
-                                                File(dir, cf).isFile
+                                        val safeCover = SafeFileOps.safeChildFile(
+                                                dir,
+                                                cf,
+                                        )
+                                        val cp = if (safeCover != null &&
+                                                safeCover.isFile
                                         ) {
-                                                File(dir, cf).absolutePath
+                                                safeCover.absolutePath
                                         } else {
                                                 ""
                                         }
@@ -141,7 +145,7 @@ class PlaylistStore(private val context: Context) {
                 val updated = current.filterNot { it.id == id }
                 savePlaylists(updated)
                 if (victim != null && victim.coverPath.isNotEmpty()) {
-                        File(victim.coverPath).delete()
+                        deleteOwnedImage(victim.coverPath)
                 }
                 return updated
         }
@@ -161,7 +165,7 @@ class PlaylistStore(private val context: Context) {
                 }
                 savePlaylists(updated)
                 if (oldPath.isNotEmpty() && oldPath != dst.absolutePath) {
-                        File(oldPath).delete()
+                        deleteOwnedImage(oldPath)
                 }
                 return updated
         }
@@ -287,11 +291,12 @@ class PlaylistStore(private val context: Context) {
                                 val out = LinkedHashMap<HomeCardKind, String>()
                                 for (k in HomeCardKind.entries) {
                                         val name = obj.optString(k.id, "")
-                                        if (name.isNotEmpty()) {
-                                                val img = File(dir, name)
-                                                if (img.isFile) {
-                                                        out[k] = img.absolutePath
-                                                }
+                                        val img = SafeFileOps.safeChildFile(
+                                                dir,
+                                                name,
+                                        )
+                                        if (img != null && img.isFile) {
+                                                out[k] = img.absolutePath
                                         }
                                 }
                                 out
@@ -311,7 +316,7 @@ class PlaylistStore(private val context: Context) {
                 next[kind] = dst.absolutePath
                 saveHomeCovers(next)
                 if (old.isNotEmpty() && old != dst.absolutePath) {
-                        File(old).delete()
+                        deleteOwnedImage(old)
                 }
                 return next
         }
@@ -324,8 +329,15 @@ class PlaylistStore(private val context: Context) {
                 val next = current.toMutableMap()
                 next.remove(kind)
                 saveHomeCovers(next)
-                File(old).delete()
+                deleteOwnedImage(old)
                 return Pair(next, true)
+        }
+
+        private fun deleteOwnedImage(path: String) {
+                val target = File(path)
+                if (SafeFileOps.isWithinDir(playlistsDir(), target)) {
+                        target.delete()
+                }
         }
 
         private fun saveHomeCovers(map: Map<HomeCardKind, String>) {
@@ -453,10 +465,11 @@ class PlaylistStore(private val context: Context) {
                         val copied = context.contentResolver
                                 .openInputStream(uri)
                                 ?.use { ins ->
-                                        tmp.outputStream().use { out ->
-                                                ins.copyTo(out)
-                                        }
-                                        true
+                                        SafeFileOps.copyStreamBounded(
+                                                ins,
+                                                tmp,
+                                                SafeFileOps.MAX_IMAGE_BYTES,
+                                        )
                                 } ?: false
                         if (!copied || !tmp.isFile || tmp.length() == 0L) {
                                 return null

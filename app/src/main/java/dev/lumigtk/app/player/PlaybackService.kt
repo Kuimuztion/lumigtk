@@ -14,6 +14,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommands
 import dev.lumigtk.app.MainActivity
 import dev.lumigtk.app.model.TrackItem
 import java.io.File
@@ -158,7 +159,42 @@ class PlaybackService : MediaSessionService() {
                         PendingIntent.FLAG_IMMUTABLE or
                                 PendingIntent.FLAG_UPDATE_CURRENT,
                 )
+                // 安全边界：仅本应用自身控制器拥有完整队列写入权限；
+                // 系统通知栏、蓝牙耳机、车载等外部控制器仅开放安全播控指令，杜绝第三方注入任意媒体 URI。
+                val sessionCallback = object : MediaSession.Callback {
+                        override fun onConnect(
+                                session: MediaSession,
+                                controller: MediaSession.ControllerInfo,
+                        ): MediaSession.ConnectionResult {
+                                if (controller.packageName == packageName) {
+                                        return super.onConnect(session, controller)
+                                }
+                                val safePlayerCmds = Player.Commands.Builder()
+                                        .add(Player.COMMAND_PLAY_PAUSE)
+                                        .add(Player.COMMAND_STOP)
+                                        .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+                                        .add(Player.COMMAND_SEEK_BACK)
+                                        .add(Player.COMMAND_SEEK_FORWARD)
+                                        .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                                        .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                                        .add(Player.COMMAND_SEEK_TO_NEXT)
+                                        .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                                        .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+                                        .add(Player.COMMAND_GET_METADATA)
+                                        .add(Player.COMMAND_GET_TIMELINE)
+                                        .add(Player.COMMAND_GET_AUDIO_ATTRIBUTES)
+                                        .add(Player.COMMAND_GET_VOLUME)
+                                        .add(Player.COMMAND_SET_VOLUME)
+                                        .add(Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS)
+                                        .build()
+                                return MediaSession.ConnectionResult.accept(
+                                        SessionCommands.EMPTY,
+                                        safePlayerCmds,
+                                )
+                        }
+                }
                 mediaSession = MediaSession.Builder(this, sessionPlayer)
+                        .setCallback(sessionCallback)
                         .setSessionActivity(sessionActivity)
                         .build()
         }

@@ -47,9 +47,10 @@ class TrackLibrary(private val context: Context) {
                 rawTitle: String,
         ): Result<TrackItem> {
                 val oldFile = File(track.path)
-                if (!oldFile.isFile) {
+                val baseDir = audioDir()
+                if (!oldFile.isFile || !SafeFileOps.isWithinDir(baseDir, oldFile)) {
                         return Result.failure(
-                                IllegalStateException("文件不存在"),
+                                IllegalStateException("文件不存在或路径非法"),
                         )
                 }
                 val ext = oldFile.extension.ifEmpty { "flac" }
@@ -60,8 +61,10 @@ class TrackLibrary(private val context: Context) {
                                 IllegalArgumentException("名称不能为空"),
                         )
                 }
-                val parent = oldFile.parentFile ?: audioDir()
-                val newFile = File(parent, "$clean.$ext")
+                val newFile = SafeFileOps.safeChildFile(baseDir, "$clean.$ext")
+                        ?: return Result.failure(
+                                IllegalArgumentException("无效文件名"),
+                        )
                 if (newFile.absolutePath == oldFile.absolutePath) {
                         return Result.success(track)
                 }
@@ -93,6 +96,9 @@ class TrackLibrary(private val context: Context) {
          */
         fun deleteTrack(track: TrackItem): Boolean {
                 val f = File(track.path)
+                if (!SafeFileOps.isWithinDir(audioDir(), f)) {
+                        return false
+                }
                 return !f.exists() || f.delete()
         }
 
@@ -118,13 +124,15 @@ class TrackLibrary(private val context: Context) {
                 val ok = runCatching {
                         val cr = context.contentResolver
                         cr.openInputStream(uri)?.use { ins ->
-                                dst.outputStream().use { out ->
-                                        ins.copyTo(out)
-                                }
+                                SafeFileOps.copyStreamBounded(
+                                        ins,
+                                        dst,
+                                        SafeFileOps.MAX_AUDIO_BYTES,
+                                )
                         } ?: return Result.failure(
                                 IllegalStateException("无法读取所选音频"),
                         )
-                }.isSuccess
+                }.getOrDefault(false)
                 if (!ok || !dst.isFile || dst.length() == 0L) {
                         dst.delete()
                         return Result.failure(

@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.TrackItem
@@ -41,10 +42,10 @@ import java.io.File
 class MainActivity : ComponentActivity() {
         private val vm: LumiViewModel by viewModels()
 
-        private var pendingCoverTrack: TrackItem? = null
-        private var pendingCoverPlaylist: PlaylistItem? = null
-        private var pendingCoverHomeCard: HomeCardKind? = null
-        private var pendingLyricsTrack: TrackItem? = null
+        private var pendingCoverTrackPath: String? = null
+        private var pendingCoverPlaylistId: String? = null
+        private var pendingCoverHomeCardId: String? = null
+        private var pendingLyricsTrackPath: String? = null
 
         private val pickWallpaperLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
@@ -54,13 +55,29 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.PickVisualMedia(),
         ) { uri ->
                 if (uri != null) {
-                        pendingCoverTrack?.let { vm.setCustomTrackCover(it, uri) }
-                        pendingCoverPlaylist?.let { vm.setPlaylistCover(it.id, uri) }
-                        pendingCoverHomeCard?.let { vm.setHomeCardCover(it, uri) }
+                        val trkPath = pendingCoverTrackPath
+                        val plId = pendingCoverPlaylistId
+                        val cardId = pendingCoverHomeCardId
+                        if (!trkPath.isNullOrEmpty()) {
+                                val trk = vm.uiState.value.tracks.firstOrNull {
+                                        it.path == trkPath
+                                } ?: TrackItem(
+                                        path = trkPath,
+                                        title = File(trkPath).nameWithoutExtension,
+                                        sizeBytes = File(trkPath).length(),
+                                )
+                                vm.setCustomTrackCover(trk, uri)
+                        } else if (!plId.isNullOrEmpty()) {
+                                vm.setPlaylistCover(plId, uri)
+                        } else if (!cardId.isNullOrEmpty()) {
+                                HomeCardKind.entries
+                                        .firstOrNull { it.id == cardId }
+                                        ?.let { vm.setHomeCardCover(it, uri) }
+                        }
                 }
-                pendingCoverTrack = null
-                pendingCoverPlaylist = null
-                pendingCoverHomeCard = null
+                pendingCoverTrackPath = null
+                pendingCoverPlaylistId = null
+                pendingCoverHomeCardId = null
         }
 
         private val pickAudioLauncher = registerForActivityResult(
@@ -70,9 +87,16 @@ class MainActivity : ComponentActivity() {
         private val pickLyricsLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
         ) { uri ->
-                val trk = pendingLyricsTrack
-                pendingLyricsTrack = null
-                if (uri != null && trk != null) {
+                val trkPath = pendingLyricsTrackPath
+                pendingLyricsTrackPath = null
+                if (uri != null && !trkPath.isNullOrEmpty()) {
+                        val trk = vm.uiState.value.tracks.firstOrNull {
+                                it.path == trkPath
+                        } ?: TrackItem(
+                                path = trkPath,
+                                title = File(trkPath).nameWithoutExtension,
+                                sizeBytes = File(trkPath).length(),
+                        )
                         vm.importLrcForTrack(trk, uri)
                 }
         }
@@ -87,6 +111,16 @@ class MainActivity : ComponentActivity() {
 
         override fun onCreate(savedInstanceState: Bundle?) {
                 super.onCreate(savedInstanceState)
+                if (savedInstanceState != null) {
+                        pendingCoverTrackPath = savedInstanceState
+                                .getString(STATE_COVER_TRACK)
+                        pendingCoverPlaylistId = savedInstanceState
+                                .getString(STATE_COVER_PLAYLIST)
+                        pendingCoverHomeCardId = savedInstanceState
+                                .getString(STATE_COVER_HOME)
+                        pendingLyricsTrackPath = savedInstanceState
+                                .getString(STATE_LYRICS_TRACK)
+                }
                 requestNotificationPermIfNeeded()
                 handleShareIntent(intent)
 
@@ -174,6 +208,14 @@ class MainActivity : ComponentActivity() {
                 }
         }
 
+        override fun onSaveInstanceState(outState: Bundle) {
+                super.onSaveInstanceState(outState)
+                outState.putString(STATE_COVER_TRACK, pendingCoverTrackPath)
+                outState.putString(STATE_COVER_PLAYLIST, pendingCoverPlaylistId)
+                outState.putString(STATE_COVER_HOME, pendingCoverHomeCardId)
+                outState.putString(STATE_LYRICS_TRACK, pendingLyricsTrackPath)
+        }
+
         override fun onNewIntent(intent: Intent) {
                 super.onNewIntent(intent)
                 handleShareIntent(intent)
@@ -189,31 +231,31 @@ class MainActivity : ComponentActivity() {
         }
 
         private fun launchTrackCoverPicker(track: TrackItem) {
-                pendingCoverTrack = track
-                pendingCoverPlaylist = null
-                pendingCoverHomeCard = null
+                pendingCoverTrackPath = track.path
+                pendingCoverPlaylistId = null
+                pendingCoverHomeCardId = null
                 val media = ActivityResultContracts.PickVisualMedia.ImageOnly
                 pickCoverLauncher.launch(PickVisualMediaRequest(media))
         }
 
         private fun launchPlaylistCoverPicker(playlist: PlaylistItem) {
-                pendingCoverTrack = null
-                pendingCoverPlaylist = playlist
-                pendingCoverHomeCard = null
+                pendingCoverTrackPath = null
+                pendingCoverPlaylistId = playlist.id
+                pendingCoverHomeCardId = null
                 val media = ActivityResultContracts.PickVisualMedia.ImageOnly
                 pickCoverLauncher.launch(PickVisualMediaRequest(media))
         }
 
         private fun launchHomeCardCoverPicker(kind: HomeCardKind) {
-                pendingCoverTrack = null
-                pendingCoverPlaylist = null
-                pendingCoverHomeCard = kind
+                pendingCoverTrackPath = null
+                pendingCoverPlaylistId = null
+                pendingCoverHomeCardId = kind.id
                 val media = ActivityResultContracts.PickVisualMedia.ImageOnly
                 pickCoverLauncher.launch(PickVisualMediaRequest(media))
         }
 
         private fun launchLyricsPicker(track: TrackItem) {
-                pendingLyricsTrack = track
+                pendingLyricsTrackPath = track.path
                 pickLyricsLauncher.launch(arrayOf("text/*", "*/*"))
         }
 
@@ -279,13 +321,13 @@ class MainActivity : ComponentActivity() {
         private fun openAudioDirectory() {
                 val base = getExternalFilesDir(null) ?: filesDir
                 val dir = File(base, "audio").apply { mkdirs() }
-                val candidates = buildAudioDirIntents(dir)
+                val candidates = buildAudioDirIntents()
                 for ((idx, target) in candidates.withIndex()) {
                         val ok = runCatching { startActivity(target) }.isSuccess
                         if (!ok) {
                                 continue
                         }
-                        if (idx >= 3) {
+                        if (idx >= 2) {
                                 copyPathWithToast(dir.absolutePath)
                         }
                         return
@@ -293,7 +335,7 @@ class MainActivity : ComponentActivity() {
                 copyPathWithToast(dir.absolutePath)
         }
 
-        private fun buildAudioDirIntents(dir: File): List<Intent> {
+        private fun buildAudioDirIntents(): List<Intent> {
                 val authority = "com.android.externalstorage.documents"
                 val relPath = "Android/data/$packageName/files/audio"
                 val docUri = DocumentsContract.buildDocumentUri(
@@ -307,9 +349,6 @@ class MainActivity : ComponentActivity() {
                 return listOf(
                         dirIntent(docUri, DocumentsContract.Document.MIME_TYPE_DIR),
                         dirIntent(docUri, "resource/folder"),
-                        Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.fromFile(dir), "resource/folder")
-                        },
                         Intent(Intent.ACTION_VIEW).apply { data = rootUri },
                 )
         }
@@ -333,21 +372,41 @@ class MainActivity : ComponentActivity() {
         }
 
         private fun shareTrackFile(track: TrackItem) {
+                val base = getExternalFilesDir(null) ?: filesDir
+                val audioDir = File(base, "audio")
                 val file = File(track.path)
-                if (!file.isFile) {
-                        vm.setStatus("音频文件不存在")
+                if (!file.isFile || !SafeFileOps.isWithinDir(audioDir, file)) {
+                        vm.setStatus("音频文件不存在或路径非法")
                         return
                 }
-                val uri = FileProvider.getUriForFile(
-                        this,
-                        "$packageName.fileprovider",
-                        file,
-                )
+                val uri = runCatching {
+                        FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                file,
+                        )
+                }.getOrNull()
+                if (uri == null) {
+                        vm.setStatus("无法生成分享链接")
+                        return
+                }
                 val send = Intent(Intent.ACTION_SEND).apply {
                         type = "audio/*"
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                startActivity(Intent.createChooser(send, "分享音频"))
+                val ok = runCatching {
+                        startActivity(Intent.createChooser(send, "分享音频"))
+                }.isSuccess
+                if (!ok) {
+                        vm.setStatus("未找到可用的分享应用")
+                }
+        }
+
+        companion object {
+                private const val STATE_COVER_TRACK = "pending_cover_track"
+                private const val STATE_COVER_PLAYLIST = "pending_cover_pl"
+                private const val STATE_COVER_HOME = "pending_cover_home"
+                private const val STATE_LYRICS_TRACK = "pending_lyrics_track"
         }
 }

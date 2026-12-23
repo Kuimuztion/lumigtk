@@ -53,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -209,28 +210,41 @@ private fun NowPlayingBody(
         }
         val hasLyrics = state.currentLyrics.isNotEmpty() &&
                 state.showLyricsInNowPlaying
+        val canSeek = curTrack != null && dur > 0L
 
-        Box(
-                modifier = Modifier
-                        .fillMaxSize()
-                        .background(pal.surface)
-                        // 拦截全屏播放页内所有未被子控件处理的点击/长按/拖动，彻底防止穿透到下方曲库/首页的 ⋮ 菜单与列表
-                        .pointerInput(Unit) {
-                                awaitPointerEventScope {
-                                        while (true) {
-                                                awaitPointerEvent().changes
-                                                        .forEach { it.consume() }
+        LaunchedEffect(state.currentTrackPath) {
+                dragPreviewFrac = -1f
+                onSeekMute(false)
+        }
+        DisposableEffect(Unit) {
+                onDispose { onSeekMute(false) }
+        }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+                // 底层氛围背景 + 独立兄弟层触摸屏障：
+                // 仅吸收落到空白区域的触摸以彻底阻断穿透到下方曲库/首页 ⋮ 菜单，
+                // 绝不作为祖先节点干扰上层波浪进度条、极坐标波浪环与歌词滑动手势。
+                Box(
+                        modifier = Modifier
+                                .fillMaxSize()
+                                .background(pal.surface)
+                                .pointerInput(Unit) {
+                                        awaitPointerEventScope {
+                                                while (true) {
+                                                        awaitPointerEvent().changes
+                                                                .forEach { it.consume() }
+                                                }
                                         }
-                                }
-                        },
-        ) {
-                NowPlayingBackdrop(
-                        blurBitmap = state.nowPlayingBlurBitmap,
-                        wallpaperPath = state.settings.wallpaperPath,
-                        useCoverBlur = state.settings.nowPlayingBlurBg,
-                        darkMode = state.settings.darkMode,
-                        pal = pal,
-                )
+                                },
+                ) {
+                        NowPlayingBackdrop(
+                                blurBitmap = state.nowPlayingBlurBitmap,
+                                wallpaperPath = state.settings.wallpaperPath,
+                                useCoverBlur = state.settings.nowPlayingBlurBg,
+                                darkMode = state.settings.darkMode,
+                                pal = pal,
+                        )
+                }
 
                 Column(
                         modifier = Modifier
@@ -241,9 +255,9 @@ private fun NowPlayingBody(
                         horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                         NowPlayingTopBar(
+                                title = curTrack?.title ?: "未播放",
                                 pal = pal,
                                 onClose = onClose,
-                                onOpenSettings = onOpenSettings,
                         )
                         Spacer(Modifier.height(8.dp))
 
@@ -253,6 +267,7 @@ private fun NowPlayingBody(
                                         coverPath = coverPath,
                                         fraction = frac,
                                         isPlaying = state.isPlaying,
+                                        enabled = canSeek,
                                         wavyEnabled = state.settings.wavyRingEnabled,
                                         vinylSpin = state.settings.coverVinylSpin,
                                         pal = pal,
@@ -269,6 +284,10 @@ private fun NowPlayingBody(
                                                 if (dur > 0L) {
                                                         onSeekTo((f * dur).toLong())
                                                 }
+                                                onSeekMute(false)
+                                        },
+                                        onRingDragCancel = {
+                                                dragPreviewFrac = -1f
                                                 onSeekMute(false)
                                         },
                                 )
@@ -293,6 +312,7 @@ private fun NowPlayingBody(
                                                 coverPath = coverPath,
                                                 fraction = frac,
                                                 isPlaying = state.isPlaying,
+                                                enabled = canSeek,
                                                 wavyEnabled = state.settings.wavyRingEnabled,
                                                 vinylSpin = state.settings.coverVinylSpin,
                                                 pal = pal,
@@ -315,15 +335,18 @@ private fun NowPlayingBody(
                                                         }
                                                         onSeekMute(false)
                                                 },
+                                                onRingDragCancel = {
+                                                        dragPreviewFrac = -1f
+                                                        onSeekMute(false)
+                                                },
                                         )
                                 }
                         }
 
                         Spacer(Modifier.height(10.dp))
 
-                        // 无框通透底部控制区（标题 + 收藏/倍速/歌词 + 波浪进度条 + 播放键）
+                        // 无框通透底部控制区（左：模式/倍速/歌词胶囊，右：收藏/设置，下：波浪进度条与居中播放键）
                         NowPlayingBottomDeck(
-                                title = curTrack?.title ?: "未播放",
                                 hasTrack = curTrack != null,
                                 isFav = isFav,
                                 hasLyrics = state.currentLyrics.isNotEmpty(),
@@ -339,6 +362,7 @@ private fun NowPlayingBody(
                                 onToggleFavorite = {
                                         curTrack?.let(onToggleFavorite)
                                 },
+                                onOpenSettings = onOpenSettings,
                                 onSpeedChange = onSpeedChange,
                                 onToggleLyrics = onToggleLyrics,
                                 onImportLyrics = {
@@ -357,6 +381,10 @@ private fun NowPlayingBody(
                                         if (dur > 0L) {
                                                 onSeekTo((f * dur).toLong())
                                         }
+                                        onSeekMute(false)
+                                },
+                                onSeekCancel = {
+                                        dragPreviewFrac = -1f
                                         onSeekMute(false)
                                 },
                                 onPrev = onPrev,
@@ -412,22 +440,23 @@ private fun NowPlayingBackdrop(
 
 @Composable
 private fun NowPlayingTopBar(
+        title: String,
         pal: MonetPalette,
         onClose: () -> Unit,
-        onOpenSettings: () -> Unit,
 ) {
-        Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+        Box(
+                modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp),
         ) {
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
+                                .align(Alignment.CenterStart)
                                 .clip(CircleShape)
                                 .clickable(onClick = onClose)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
                 ) {
                         Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -442,21 +471,19 @@ private fun NowPlayingTopBar(
                                 fontWeight = FontWeight.Medium,
                         )
                 }
-                Surface(
-                        onClick = onOpenSettings,
-                        shape = CircleShape,
-                        color = pal.surfaceContainer.copy(alpha = 0.42f),
-                        contentColor = pal.onSurface,
-                        modifier = Modifier.size(40.dp),
-                ) {
-                        Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                        imageVector = Icons.Rounded.Settings,
-                                        contentDescription = "设置",
-                                        modifier = Modifier.size(20.dp),
-                                )
-                        }
-                }
+                Text(
+                        text = title,
+                        color = pal.onSurface,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxWidth()
+                                .padding(horizontal = 84.dp),
+                )
         }
 }
 
@@ -517,7 +544,6 @@ private fun CenteredLyricsView(
 
 @Composable
 private fun NowPlayingBottomDeck(
-        title: String,
         hasTrack: Boolean,
         isFav: Boolean,
         hasLyrics: Boolean,
@@ -531,6 +557,7 @@ private fun NowPlayingBottomDeck(
         playMode: PlayMode,
         pal: MonetPalette,
         onToggleFavorite: () -> Unit,
+        onOpenSettings: () -> Unit,
         onSpeedChange: (Float) -> Unit,
         onToggleLyrics: () -> Unit,
         onImportLyrics: () -> Unit,
@@ -539,6 +566,7 @@ private fun NowPlayingBottomDeck(
         onSeekMute: (Boolean) -> Unit,
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
+        onSeekCancel: () -> Unit,
         onPrev: () -> Unit,
         onTogglePlay: () -> Unit,
         onNext: () -> Unit,
@@ -550,50 +578,21 @@ private fun NowPlayingBottomDeck(
                         .fillMaxWidth()
                         .padding(bottom = 8.dp),
         ) {
+                // 选项栏：左对齐紧凑胶囊（模式 / 倍速 / 歌词），右对齐圆形图标（收藏 / 设置）
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier.fillMaxWidth(),
                 ) {
-                        Text(
-                                text = title,
-                                color = pal.onSurface,
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                        .weight(1f)
-                                        .padding(end = 8.dp),
-                        )
                         Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                                Surface(
-                                        onClick = onToggleFavorite,
-                                        enabled = hasTrack,
-                                        shape = CircleShape,
-                                        color = Color.Transparent,
-                                        modifier = Modifier.size(36.dp),
-                                ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                        imageVector = if (isFav) {
-                                                                Icons.Rounded.Favorite
-                                                        } else {
-                                                                Icons.Rounded.FavoriteBorder
-                                                        },
-                                                        contentDescription = "收藏",
-                                                        tint = if (isFav) {
-                                                                pal.primary
-                                                        } else {
-                                                                pal.onSurfaceVariant
-                                                        },
-                                                        modifier = Modifier.size(21.dp),
-                                                )
-                                        }
-                                }
+                                NowPlayingModePill(
+                                        current = playMode,
+                                        pal = pal,
+                                        onSelect = onPlayModeChange,
+                                )
                                 SpeedPillPopup(
                                         currentSpeed = speed,
                                         pal = pal,
@@ -611,6 +610,50 @@ private fun NowPlayingBottomDeck(
                                         onClearLyrics = onClearLyrics,
                                 )
                         }
+                        Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                                Surface(
+                                        onClick = onToggleFavorite,
+                                        enabled = hasTrack,
+                                        shape = CircleShape,
+                                        color = pal.surfaceContainer.copy(alpha = 0.45f),
+                                        modifier = Modifier.size(34.dp),
+                                ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                        imageVector = if (isFav) {
+                                                                Icons.Rounded.Favorite
+                                                        } else {
+                                                                Icons.Rounded.FavoriteBorder
+                                                        },
+                                                        contentDescription = "收藏",
+                                                        tint = if (isFav) {
+                                                                pal.primary
+                                                        } else {
+                                                                pal.onSurface
+                                                        },
+                                                        modifier = Modifier.size(18.dp),
+                                                )
+                                        }
+                                }
+                                Surface(
+                                        onClick = onOpenSettings,
+                                        shape = CircleShape,
+                                        color = pal.surfaceContainer.copy(alpha = 0.45f),
+                                        contentColor = pal.onSurface,
+                                        modifier = Modifier.size(34.dp),
+                                ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                        imageVector = Icons.Rounded.Settings,
+                                                        contentDescription = "设置",
+                                                        modifier = Modifier.size(18.dp),
+                                                )
+                                        }
+                                }
+                        }
                 }
 
                 WavyScrubber(
@@ -622,6 +665,7 @@ private fun NowPlayingBottomDeck(
                         onDragStart = { onSeekMute(true) },
                         onDragFraction = onDragFraction,
                         onSeekCommit = onSeekCommit,
+                        onSeekCancel = onSeekCancel,
                 )
 
                 Row(
@@ -645,71 +689,63 @@ private fun NowPlayingBottomDeck(
 
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(
+                                22.dp,
+                                Alignment.CenterHorizontally,
+                        ),
                         modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
                 ) {
-                        NowPlayingModePill(
-                                current = playMode,
-                                pal = pal,
-                                onSelect = onPlayModeChange,
-                        )
-                        Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        Surface(
+                                onClick = onPrev,
+                                shape = CircleShape,
+                                color = pal.secondaryContainer.copy(alpha = 0.85f),
+                                contentColor = pal.onSecondaryContainer,
+                                modifier = Modifier.size(48.dp),
                         ) {
-                                Surface(
-                                        onClick = onPrev,
-                                        shape = CircleShape,
-                                        color = pal.secondaryContainer.copy(alpha = 0.85f),
-                                        contentColor = pal.onSecondaryContainer,
-                                        modifier = Modifier.size(46.dp),
-                                ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                        Icons.Rounded.SkipPrevious,
-                                                        contentDescription = "上一首",
-                                                        modifier = Modifier.size(24.dp),
-                                                )
-                                        }
-                                }
-                                Surface(
-                                        onClick = onTogglePlay,
-                                        shape = CircleShape,
-                                        color = pal.primary,
-                                        contentColor = pal.onPrimary,
-                                        modifier = Modifier.size(58.dp),
-                                ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                        imageVector = if (isPlaying) {
-                                                                Icons.Rounded.Pause
-                                                        } else {
-                                                                Icons.Rounded.PlayArrow
-                                                        },
-                                                        contentDescription = "播放暂停",
-                                                        modifier = Modifier.size(30.dp),
-                                                )
-                                        }
-                                }
-                                Surface(
-                                        onClick = onNext,
-                                        shape = CircleShape,
-                                        color = pal.secondaryContainer.copy(alpha = 0.85f),
-                                        contentColor = pal.onSecondaryContainer,
-                                        modifier = Modifier.size(46.dp),
-                                ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                        Icons.Rounded.SkipNext,
-                                                        contentDescription = "下一首",
-                                                        modifier = Modifier.size(24.dp),
-                                                )
-                                        }
+                                Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                                Icons.Rounded.SkipPrevious,
+                                                contentDescription = "上一首",
+                                                modifier = Modifier.size(25.dp),
+                                        )
                                 }
                         }
-                        Spacer(Modifier.width(4.dp))
+                        Surface(
+                                onClick = onTogglePlay,
+                                shape = CircleShape,
+                                color = pal.primary,
+                                contentColor = pal.onPrimary,
+                                modifier = Modifier.size(60.dp),
+                        ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                                imageVector = if (isPlaying) {
+                                                        Icons.Rounded.Pause
+                                                } else {
+                                                        Icons.Rounded.PlayArrow
+                                                },
+                                                contentDescription = "播放暂停",
+                                                modifier = Modifier.size(30.dp),
+                                        )
+                                }
+                        }
+                        Surface(
+                                onClick = onNext,
+                                shape = CircleShape,
+                                color = pal.secondaryContainer.copy(alpha = 0.85f),
+                                contentColor = pal.onSecondaryContainer,
+                                modifier = Modifier.size(48.dp),
+                        ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                                Icons.Rounded.SkipNext,
+                                                contentDescription = "下一首",
+                                                modifier = Modifier.size(25.dp),
+                                        )
+                                }
+                        }
                 }
         }
 }
@@ -737,7 +773,7 @@ private fun SpeedPillPopup(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(
-                                        horizontal = 10.dp,
+                                        horizontal = 9.dp,
                                         vertical = 6.dp,
                                 ),
                         ) {
@@ -750,6 +786,8 @@ private fun SpeedPillPopup(
                                         text = "${currentSpeed}x",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
                                 )
                         }
                 }
@@ -818,7 +856,7 @@ private fun LyricsActionPopup(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(
-                                        horizontal = 10.dp,
+                                        horizontal = 9.dp,
                                         vertical = 6.dp,
                                 ),
                         ) {
@@ -831,6 +869,8 @@ private fun LyricsActionPopup(
                                         text = label,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
                                 )
                         }
                 }
@@ -905,26 +945,28 @@ private fun NowPlayingModePill(
                         contentColor = pal.onSurface,
                         border = BorderStroke(
                                 1.dp,
-                                pal.outlineVariant.copy(alpha = 0.5f),
+                                pal.outlineVariant.copy(alpha = 0.55f),
                         ),
                 ) {
                         Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(
-                                        horizontal = 12.dp,
-                                        vertical = 8.dp,
+                                        horizontal = 9.dp,
+                                        vertical = 6.dp,
                                 ),
                         ) {
                                 Icon(
                                         icon,
                                         contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
+                                        modifier = Modifier.size(14.dp),
                                 )
                                 Text(
                                         text = current.label,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
                                 )
                         }
                 }
