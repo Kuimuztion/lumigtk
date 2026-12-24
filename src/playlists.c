@@ -79,7 +79,8 @@ void playlists_load(struct playlist_store *st)
 					cur = g_new0(struct playlist_item, 1);
 					cur->id = g_strdup(cols[0]);
 					cur->name = g_strdup(cols[1]);
-					if (g_strv_length(cols) >= 3 && cols[2][0])
+					if (g_strv_length(cols) >= 3 &&
+					    is_safe_basename(cols[2]))
 						cur->cover_file = g_strdup(cols[2]);
 					cur->tracks = g_ptr_array_new_with_free_func(
 						g_free);
@@ -190,7 +191,7 @@ bool playlists_delete(struct playlist_store *st, int idx)
 	if (!st || idx < 0 || idx >= (int)st->items->len)
 		return false;
 	pl = g_ptr_array_index(st->items, idx);
-	if (pl->cover_file && *pl->cover_file) {
+	if (is_safe_basename(pl->cover_file)) {
 		char *dir = playlists_dir();
 		char *full = g_build_filename(dir, pl->cover_file, NULL);
 
@@ -223,7 +224,7 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 		g_free(dir);
 		return false;
 	}
-	if (pl->cover_file && *pl->cover_file) {
+	if (is_safe_basename(pl->cover_file)) {
 		char *old = g_build_filename(dir, pl->cover_file, NULL);
 
 		g_unlink(old);
@@ -241,7 +242,7 @@ char *playlists_cover_path(const struct playlist_item *pl)
 	char *dir;
 	char *full;
 
-	if (!pl || !pl->cover_file || !*pl->cover_file)
+	if (!pl || !is_safe_basename(pl->cover_file))
 		return NULL;
 	dir = playlists_dir();
 	full = g_build_filename(dir, pl->cover_file, NULL);
@@ -497,9 +498,12 @@ static void load_home_map(char *names[HOME_CARD_COUNT])
 			if (g_strv_length(cols) == 2 && cols[1][0]) {
 				for (i = 0; i < HOME_CARD_COUNT; ++i) {
 					if (strcmp(cols[0], home_keys[i]) == 0) {
-						g_free(names[i]);
-						names[i] = g_strdup(
-							g_strstrip(cols[1]));
+						char *val = g_strstrip(cols[1]);
+
+						if (is_safe_basename(val)) {
+							g_free(names[i]);
+							names[i] = g_strdup(val);
+						}
 					}
 				}
 			}
@@ -576,7 +580,7 @@ bool home_cover_set(enum home_card_kind card, const char *src_image)
 		return false;
 	}
 	load_home_map(names);
-	if (names[card] && *names[card]) {
+	if (is_safe_basename(names[card])) {
 		char *old = g_build_filename(dir, names[card], NULL);
 
 		g_unlink(old);
@@ -601,7 +605,7 @@ bool home_cover_clear(enum home_card_kind card)
 	if (card < 0 || card >= HOME_CARD_COUNT)
 		return false;
 	load_home_map(names);
-	if (names[card] && *names[card]) {
+	if (is_safe_basename(names[card])) {
 		char *dir = playlists_dir();
 		char *old = g_build_filename(dir, names[card], NULL);
 

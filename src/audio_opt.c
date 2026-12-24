@@ -109,6 +109,45 @@ void audio_opt_set_bitrate(int kbps)
 	g_mutex_unlock(&opt_lock);
 }
 
+int audio_opt_get_bitrate(void)
+{
+	int kbps;
+
+	g_mutex_lock(&opt_lock);
+	kbps = (target_kbps == 192 || target_kbps == 256) ? target_kbps : 128;
+	g_mutex_unlock(&opt_lock);
+	return kbps;
+}
+
+bool audio_opt_remux_m4a(const char *src_path, const char *dst_path,
+			 char **err_out)
+{
+	const char *argv[] = {
+		"ffmpeg", "-hide_banner", "-loglevel", "error",
+		"-nostdin", "-y", "-i", src_path,
+		"-map", "0:a:0", "-vn", "-c:a", "copy",
+		"-movflags", "+faststart", dst_path, NULL,
+	};
+	char *out = NULL;
+	char *err = NULL;
+	bool ok;
+	GStatBuf st;
+
+	if (!src_path || !dst_path)
+		return false;
+	ok = run_command(argv, &out, &err);
+	if (ok && (g_stat(dst_path, &st) != 0 || st.st_size < 1024))
+		ok = false;
+	if (!ok) {
+		g_unlink(dst_path);
+		if (err_out)
+			*err_out = g_strdup(err ? err : "ffmpeg 快速封装失败");
+	}
+	g_free(out);
+	g_free(err);
+	return ok;
+}
+
 bool audio_opt_encode_m4a(const char *src_path, const char *dst_path,
 			  double start_sec, double end_sec, char **err_out)
 {
@@ -354,6 +393,7 @@ static char *unique_m4a_path(const char *dir, const char *src_name)
 	char *dot = strrchr(stem, '.');
 	char *fname;
 	char *cand;
+	char *base;
 	int n = 2;
 
 	if (dot)
@@ -361,10 +401,13 @@ static char *unique_m4a_path(const char *dir, const char *src_name)
 	fname = g_strdup_printf("%s.m4a", stem);
 	cand = g_build_filename(dir, fname, NULL);
 	g_free(fname);
-	if (g_ascii_strcasecmp(src_name, g_path_get_basename(cand)) == 0) {
+	base = g_path_get_basename(cand);
+	if (g_ascii_strcasecmp(src_name, base) == 0) {
+		g_free(base);
 		g_free(stem);
 		return cand;
 	}
+	g_free(base);
 	while (g_file_test(cand, G_FILE_TEST_EXISTS) && n < 10000) {
 		g_free(cand);
 		fname = g_strdup_printf("%s (%d).m4a", stem, n++);
@@ -442,16 +485,32 @@ static gpointer opt_worker(gpointer p)
 				g_free(src);
 				continue;
 			}
+			/* 替换前校验源文件未被用户删除或修改，防复活已删曲目 */
+			{
+				GStatBuf st_now;
+
+				if (g_stat(src, &st_now) != 0 ||
+				    st_now.st_size != st_old.st_size ||
+				    st_now.st_mtime != st_old.st_mtime) {
+					g_unlink(tmp);
+					g_free(tmp);
+					g_free(src);
+					continue;
+				}
+			}
 			/* 防负优化 */
 			if (!is_heavy_ext(fname) &&
-			    st_new.st_size >= (st_old.st_size * 95) / 100) {
+			    (uint64_t)st_new.st_size >=
+				    ((uint64_t)st_old.st_size * 95ULL) /
+					    100ULL) {
 				g_unlink(tmp);
 				audio_opt_mark_current(src);
 			} else {
 				char *dst = unique_m4a_path(adir, fname);
 				bool same = strcmp(dst, src) == 0;
 
-				if (g_rename(tmp, dst) == 0) {
+				/* 使用跨挂载点安全替换，彻底修复 tmpfs->ext4 EXDEV 失败 */
+				if (move_or_copy_replace(tmp, dst)) {
 					char *new_base = g_path_get_basename(dst);
 					uint64_t saved = 0;
 

@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * 视频链接导入引擎：
- * - 遍历全文查找首个受支持链接（B 站 / 抖音 / 快手及其短链）；
- * - 下载最佳音频并同步抓取封面 (--write-thumbnail) 与平台字幕 (--write-subs)；
- * - 通过 audio_opt_encode_m4a() 支持可选起止时间裁剪并输出紧凑 M4A，登记当前优化版本；
- * - 支持取消导入与后台在线更新 yt-dlp -U。
+ * Linux 端视频链接导入引擎：
+ * - B 站视频优先走原生 HTTP API 直连快路径（view + playurl + 纯 DASH AAC 音轨直下
+ *   + ffmpeg -c:a copy 毫秒级封装，跳过 yt-dlp 冷启动与无谓重编码）；
+ * - 抖音、快手或受限/番剧链接无缝回退至提速配置后的 yt-dlp；
+ * - 支持任意阶段即时取消，取消时曲库保持干净、临时目录留于缓存区供“清缓存”统计与清理。
  */
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "audio_opt.h"
@@ -17,6 +18,10 @@
 #include "covers.h"
 #include "importer.h"
 #include "lyrics.h"
+
+#define BILI_UA		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " \
+			"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+#define BILI_REF	"https://www.bilibili.com/"
 
 static const char *const supported_hosts[] = {
 	"bilibili.com", "b23.tv", "douyin.com", "iesdouyin.com",
@@ -60,22 +65,56 @@ static bool host_matches(const char *host, size_t len, const char *domain)
 	return len == dlen || host[len - dlen - 1] == '.';
 }
 
+/*
+ * 严格解析 URI 并校验协议（仅 http/https）、禁止 userinfo（@ 权威欺骗）、
+ * 禁止控制字符与反斜杠、且 host 严格命中白名单域名。
+ */
 static bool host_supported(const char *url)
 {
-	const char *host = strstr(url, "://");
-	size_t len = 0;
+	GUri *uri;
+	const char *scheme;
+	const char *host;
+	const unsigned char *p;
+	size_t len;
 	size_t i;
+	bool ok = false;
 
-	if (!host)
+	if (!url || !*url || strlen(url) > 2048)
 		return false;
-	host += 3;
-	while (host[len] && !strchr("/?#:", host[len]))
-		++len;
-	for (i = 0; supported_hosts[i]; ++i) {
-		if (host_matches(host, len, supported_hosts[i]))
-			return true;
+	for (p = (const unsigned char *)url; *p; ++p) {
+		if (*p <= 0x20 || *p == '\\')
+			return false;
 	}
-	return false;
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (!uri)
+		return false;
+	scheme = g_uri_get_scheme(uri);
+	host = g_uri_get_host(uri);
+	if (!scheme ||
+	    (g_ascii_strcasecmp(scheme, "https") != 0 &&
+	     g_ascii_strcasecmp(scheme, "http") != 0))
+		goto out;
+	if (g_uri_get_userinfo(uri) != NULL)
+		goto out;
+	if (!host || !*host)
+		goto out;
+	len = strlen(host);
+	for (i = 0; supported_hosts[i]; ++i) {
+		if (host_matches(host, len, supported_hosts[i])) {
+			ok = true;
+			break;
+		}
+	}
+out:
+	g_uri_unref(uri);
+	return ok;
+}
+
+static char *normalize_https(const char *url)
+{
+	if (url && g_ascii_strncasecmp(url, "http://", 7) == 0)
+		return g_strdup_printf("https://%s", url + 7);
+	return g_strdup(url ? url : "");
 }
 
 char *importer_extract_url(const char *text)
@@ -101,8 +140,12 @@ char *importer_extract_url(const char *text)
 		while (url_char((unsigned char)*pos))
 			g_string_append_c(s, *pos++);
 		url = g_string_free(s, FALSE);
-		if (host_supported(url))
-			return url;
+		if (host_supported(url)) {
+			char *safe = normalize_https(url);
+
+			g_free(url);
+			return safe;
+		}
 		g_free(url);
 		if (pos == start)
 			++pos;
@@ -112,9 +155,20 @@ char *importer_extract_url(const char *text)
 
 static bool is_short_link(const char *url)
 {
-	return strstr(url, "://b23.tv/") != NULL ||
-	       strstr(url, "://v.douyin.com/") != NULL ||
-	       strstr(url, "://v.kuaishou.com/") != NULL;
+	GUri *uri = url ? g_uri_parse(url, G_URI_FLAGS_NONE, NULL) : NULL;
+	const char *host;
+	bool hit = false;
+
+	if (!uri)
+		return false;
+	host = g_uri_get_host(uri);
+	if (host) {
+		hit = g_ascii_strcasecmp(host, "b23.tv") == 0 ||
+		      g_ascii_strcasecmp(host, "v.douyin.com") == 0 ||
+		      g_ascii_strcasecmp(host, "v.kuaishou.com") == 0;
+	}
+	g_uri_unref(uri);
+	return hit;
 }
 
 static gboolean deliver_progress(gpointer p)
@@ -142,8 +196,10 @@ static void post_progress(struct import_job *job, double frac, const char *text)
 static void resolve_short_link(struct import_job *job)
 {
 	const char *argv[] = {
-		"curl", "-sL", "-o", "/dev/null", "-w", "%{url_effective}",
-		"--max-time", "20", job->url, NULL,
+		"curl", "-sL", "--proto", "=http,https",
+		"--proto-redir", "=http,https", "--max-redirs", "5",
+		"-o", "/dev/null", "-w", "%{url_effective}",
+		"--max-time", "12", "--", job->url, NULL,
 	};
 	char *out = NULL;
 	char *err = NULL;
@@ -154,7 +210,7 @@ static void resolve_short_link(struct import_job *job)
 		g_strstrip(out);
 		if (host_supported(out)) {
 			g_free(job->url);
-			job->url = g_strdup(out);
+			job->url = normalize_https(out);
 		}
 	}
 	g_free(out);
@@ -175,6 +231,502 @@ static bool parse_percent(const char *s, double *out)
 	return true;
 }
 
+/* ---------- 轻量 JSON 提取与 B 站原生直连快路径 ---------- */
+
+static int hex_val(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static const char *decode_json_str(const char *q, char *out, size_t cap)
+{
+	const char *p = q;
+	GString *g;
+
+	if (!p || *p != '"' || !out || cap == 0)
+		return NULL;
+	g = g_string_new(NULL);
+	++p;
+	while (*p && *p != '"') {
+		if (*p != '\\') {
+			g_string_append_c(g, *p++);
+			continue;
+		}
+		++p;
+		if (!*p) {
+			g_string_free(g, TRUE);
+			return NULL;
+		}
+		if (*p == '"' || *p == '\\' || *p == '/') {
+			g_string_append_c(g, *p++);
+		} else if (*p == 'n' || *p == 'r' || *p == 't') {
+			g_string_append_c(g, ' ');
+			++p;
+		} else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+			int a = hex_val(p[1]), b = hex_val(p[2]);
+			int c = hex_val(p[3]), d = hex_val(p[4]);
+
+			if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+				gunichar cp = (gunichar)((a << 12) | (b << 8) |
+							 (c << 4) | d);
+
+				if (g_unichar_validate(cp))
+					g_string_append_unichar(g, cp);
+			}
+			p += 5;
+		} else {
+			++p;
+		}
+	}
+	g_strlcpy(out, g->str, cap);
+	g_string_free(g, TRUE);
+	return *p == '"' ? p + 1 : NULL;
+}
+
+static bool json_find_str(const char *s, const char *end, const char *key,
+			  char *out, size_t cap)
+{
+	char needle[64];
+	size_t nlen;
+	const char *p = s;
+
+	g_snprintf(needle, sizeof(needle), "\"%s\"", key);
+	nlen = strlen(needle);
+	while (p && p < end) {
+		const char *hit = strstr(p, needle);
+
+		if (!hit || hit >= end)
+			return false;
+		p = hit + nlen;
+		while (p < end && g_ascii_isspace(*p))
+			++p;
+		if (p >= end || *p != ':')
+			continue;
+		++p;
+		while (p < end && g_ascii_isspace(*p))
+			++p;
+		if (p < end && *p == '"')
+			return decode_json_str(p, out, cap) != NULL;
+	}
+	return false;
+}
+
+static bool json_find_i64(const char *s, const char *end, const char *key,
+			  int64_t *out)
+{
+	char needle[64];
+	size_t nlen;
+	const char *p = s;
+
+	g_snprintf(needle, sizeof(needle), "\"%s\"", key);
+	nlen = strlen(needle);
+	while (p && p < end) {
+		const char *hit = strstr(p, needle);
+		char *ep = NULL;
+
+		if (!hit || hit >= end)
+			return false;
+		p = hit + nlen;
+		while (p < end && g_ascii_isspace(*p))
+			++p;
+		if (p >= end || *p != ':')
+			continue;
+		++p;
+		while (p < end && g_ascii_isspace(*p))
+			++p;
+		if (p < end && (*p == '-' || g_ascii_isdigit(*p))) {
+			long long val = strtoll(p, &ep, 10);
+
+			if (ep && ep > p) {
+				*out = (int64_t)val;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static const char *find_matching_bracket(const char *open_pos, char open_ch,
+					 char close_ch)
+{
+	const char *p = open_pos;
+	int depth = 0;
+	bool in_str = false;
+
+	while (p && *p) {
+		if (in_str) {
+			if (*p == '\\' && p[1]) {
+				p += 2;
+				continue;
+			}
+			if (*p == '"')
+				in_str = false;
+		} else {
+			if (*p == '"')
+				in_str = true;
+			else if (*p == open_ch)
+				++depth;
+			else if (*p == close_ch && --depth == 0)
+				return p;
+		}
+		++p;
+	}
+	return NULL;
+}
+
+static bool extract_bvid_and_page(const char *url, char bvid[16], int *page_out)
+{
+	GUri *uri = url ? g_uri_parse(url, G_URI_FLAGS_NONE, NULL) : NULL;
+	const char *host;
+	const char *path;
+	const char *v;
+	const char *pq;
+	int i;
+	bool ok = false;
+
+	if (!uri)
+		return false;
+	host = g_uri_get_host(uri);
+	path = g_uri_get_path(uri);
+	if (!host || !path || !host_matches(host, strlen(host), "bilibili.com"))
+		goto out;
+	v = strstr(path, "/video/BV");
+	if (!v)
+		goto out;
+	v += 7;
+	for (i = 0; i < 12; ++i) {
+		if (!g_ascii_isalnum(v[i]))
+			goto out;
+		bvid[i] = v[i];
+	}
+	bvid[12] = '\0';
+	*page_out = 1;
+	pq = strstr(url, "?p=");
+	if (!pq)
+		pq = strstr(url, "&p=");
+	if (pq) {
+		int p = atoi(pq + 3);
+
+		if (p > 1)
+			*page_out = p;
+	}
+	ok = true;
+out:
+	g_uri_unref(uri);
+	return ok;
+}
+
+static bool safe_https_url(const char *raw, char *out, size_t cap)
+{
+	char *norm = normalize_https(raw);
+	GUri *uri = NULL;
+	const char *scheme;
+	const char *host;
+	const unsigned char *p;
+	bool ok = false;
+
+	if (!norm || !*norm || strlen(norm) > 2048)
+		goto out;
+	for (p = (const unsigned char *)norm; *p; ++p) {
+		if (*p <= 0x20 || *p == '\\')
+			goto out;
+	}
+	uri = g_uri_parse(norm, G_URI_FLAGS_NONE, NULL);
+	if (!uri)
+		goto out;
+	scheme = g_uri_get_scheme(uri);
+	host = g_uri_get_host(uri);
+	if (!scheme || g_ascii_strcasecmp(scheme, "https") != 0 ||
+	    g_uri_get_userinfo(uri) != NULL || !host || !*host)
+		goto out;
+	g_strlcpy(out, norm, cap);
+	ok = true;
+out:
+	if (uri)
+		g_uri_unref(uri);
+	g_free(norm);
+	return ok;
+}
+
+static bool curl_fetch_json(const char *url, const char *cookies,
+			    char **out_json)
+{
+	const char *argv[28];
+	char *err = NULL;
+	int n = 0;
+	bool ok;
+
+	argv[n++] = "curl";
+	argv[n++] = "-sS";
+	argv[n++] = "--compressed";
+	argv[n++] = "--proto";
+	argv[n++] = "=https";
+	argv[n++] = "--proto-redir";
+	argv[n++] = "=https";
+	argv[n++] = "--max-redirs";
+	argv[n++] = "3";
+	argv[n++] = "--connect-timeout";
+	argv[n++] = "8";
+	argv[n++] = "--max-time";
+	argv[n++] = "12";
+	argv[n++] = "-A";
+	argv[n++] = BILI_UA;
+	argv[n++] = "-e";
+	argv[n++] = BILI_REF;
+	if (cookies && *cookies) {
+		argv[n++] = "-b";
+		argv[n++] = cookies;
+	}
+	argv[n++] = "--";
+	argv[n++] = url;
+	argv[n] = NULL;
+
+	ok = run_command(argv, out_json, &err) && *out_json && **out_json;
+	g_free(err);
+	return ok;
+}
+
+static void on_curl_prog_line(const char *line, void *data)
+{
+	struct import_job *job = data;
+	const char *pct_pos = strchr(line, '%');
+	const char *num;
+	double pct = 0.0;
+	double frac;
+	char *text;
+
+	if (!pct_pos || pct_pos == line)
+		return;
+	num = pct_pos;
+	while (num > line && (g_ascii_isdigit(num[-1]) || num[-1] == '.'))
+		--num;
+	if (!parse_percent(num, &pct))
+		return;
+	if (pct < 0.0)
+		pct = 0.0;
+	if (pct > 100.0)
+		pct = 100.0;
+	frac = 0.14 + 0.72 * (pct / 100.0);
+	text = g_strdup_printf("下载音频 %.1f%%", pct);
+	post_progress(job, frac, text);
+	g_free(text);
+}
+
+static bool pick_bili_audio_url(const char *play_json, int target_kbps,
+				char *out_url, size_t cap)
+{
+	const char *dash = strstr(play_json, "\"dash\"");
+	const char *akey = dash ? strstr(dash, "\"audio\"") : NULL;
+	const char *arr = akey ? strchr(akey, '[') : NULL;
+	const char *arr_end = arr ? find_matching_bracket(arr, '[', ']') : NULL;
+	const char *p;
+	int64_t budget = (int64_t)target_kbps * 1000LL + 56000LL;
+	int64_t best_in_bw = -1;
+	int64_t best_any_bw = -1;
+	char best_in[2048] = { 0 };
+	char best_any[2048] = { 0 };
+
+	if (!arr_end)
+		return false;
+	p = arr + 1;
+	while (p < arr_end) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+		int64_t bw = 0;
+		char u[2048] = { 0 };
+
+		if (!obj || obj >= arr_end)
+			break;
+		oend = find_matching_bracket(obj, '{', '}');
+		if (!oend || oend > arr_end)
+			break;
+		json_find_i64(obj, oend, "bandwidth", &bw);
+		if (!json_find_str(obj, oend, "baseUrl", u, sizeof(u)))
+			json_find_str(obj, oend, "base_url", u, sizeof(u));
+		if (u[0]) {
+			if (bw > 0 && bw <= budget && bw > best_in_bw) {
+				best_in_bw = bw;
+				g_strlcpy(best_in, u, sizeof(best_in));
+			}
+			if (best_any_bw < 0 || (bw > 0 && bw < best_any_bw)) {
+				best_any_bw = bw > 0 ? bw : 1;
+				g_strlcpy(best_any, u, sizeof(best_any));
+			}
+		}
+		p = oend + 1;
+	}
+	if (best_in[0])
+		return safe_https_url(best_in, out_url, cap);
+	if (best_any[0])
+		return safe_https_url(best_any, out_url, cap);
+	return false;
+}
+
+static bool try_bilibili_fast_import(struct import_job *job,
+				     const char *job_dir,
+				     const char *cookies,
+				     char **out_media, char **out_name)
+{
+	char bvid[16] = { 0 };
+	char api_url[512];
+	char audio_url[2048] = { 0 };
+	char pic_url[2048] = { 0 };
+	char title[512] = { 0 };
+	char pic_raw[2048] = { 0 };
+	char *view_json = NULL;
+	char *play_json = NULL;
+	char *m4s_path = NULL;
+	char *tail = NULL;
+	int page = 1;
+	int64_t code = -1;
+	int64_t cid = 0;
+	bool ok = false;
+
+	if (!extract_bvid_and_page(job->url, bvid, &page))
+		return false;
+
+	post_progress(job, 0.06, "极速解析 B 站音轨");
+	g_snprintf(api_url, sizeof(api_url),
+		   "https://api.bilibili.com/x/web-interface/view?bvid=%s",
+		   bvid);
+	if (!curl_fetch_json(api_url, cookies, &view_json) ||
+	    run_is_cancelled())
+		goto out;
+	{
+		const char *vend = view_json + strlen(view_json);
+
+		if (!json_find_i64(view_json, vend, "code", &code) || code != 0)
+			goto out;
+		if (!json_find_str(view_json, vend, "title", title,
+				   sizeof(title)) || !title[0])
+			goto out;
+		json_find_str(view_json, vend, "pic", pic_raw, sizeof(pic_raw));
+		if (page > 1) {
+			const char *pages = strstr(view_json, "\"pages\"");
+			const char *arr = pages ? strchr(pages, '[') : NULL;
+			const char *aend = arr
+					   ? find_matching_bracket(arr, '[', ']')
+					   : NULL;
+			const char *p = arr ? arr + 1 : NULL;
+
+			while (p && aend && p < aend) {
+				const char *obj = strchr(p, '{');
+				const char *oend;
+				int64_t pnum = 0;
+
+				if (!obj || obj >= aend)
+					break;
+				oend = find_matching_bracket(obj, '{', '}');
+				if (!oend || oend > aend)
+					break;
+				if (json_find_i64(obj, oend, "page", &pnum) &&
+				    pnum == (int64_t)page) {
+					json_find_i64(obj, oend, "cid", &cid);
+					break;
+				}
+				p = oend + 1;
+			}
+		}
+		if (cid <= 0)
+			json_find_i64(view_json, vend, "cid", &cid);
+		if (cid <= 0)
+			goto out;
+	}
+
+	g_snprintf(api_url, sizeof(api_url),
+		   "https://api.bilibili.com/x/player/playurl"
+		   "?bvid=%s&cid=%lld&fnval=16&fnver=0&fourk=1",
+		   bvid, (long long)cid);
+	if (!curl_fetch_json(api_url, cookies, &play_json) ||
+	    run_is_cancelled())
+		goto out;
+	if (!pick_bili_audio_url(play_json, audio_opt_get_bitrate(),
+				 audio_url, sizeof(audio_url)))
+		goto out;
+
+	m4s_path = g_build_filename(job_dir, "bili_audio.m4s", NULL);
+	{
+		const char *argv[28];
+		int n = 0;
+
+		argv[n++] = "curl";
+		argv[n++] = "-#";
+		argv[n++] = "--fail";
+		argv[n++] = "--proto";
+		argv[n++] = "=https";
+		argv[n++] = "--proto-redir";
+		argv[n++] = "=https";
+		argv[n++] = "--max-redirs";
+		argv[n++] = "5";
+		argv[n++] = "--connect-timeout";
+		argv[n++] = "10";
+		argv[n++] = "--max-time";
+		argv[n++] = "180";
+		argv[n++] = "-A";
+		argv[n++] = BILI_UA;
+		argv[n++] = "-e";
+		argv[n++] = BILI_REF;
+		if (cookies && *cookies) {
+			argv[n++] = "-b";
+			argv[n++] = cookies;
+		}
+		argv[n++] = "-o";
+		argv[n++] = m4s_path;
+		argv[n++] = "--";
+		argv[n++] = audio_url;
+		argv[n] = NULL;
+
+		if (!run_streamed(argv, on_curl_prog_line, job, &tail) ||
+		    !g_file_test(m4s_path, G_FILE_TEST_IS_REGULAR))
+			goto out;
+	}
+	if (run_is_cancelled())
+		goto out;
+
+	if (pic_raw[0] && safe_https_url(pic_raw, pic_url, sizeof(pic_url))) {
+		char *cpath = g_build_filename(job_dir, "cover.jpg", NULL);
+		const char *cargv[] = {
+			"curl", "-sS", "--fail", "--proto", "=https",
+			"--proto-redir", "=https", "--max-redirs", "3",
+			"--max-time", "8", "--max-filesize", "8388608",
+			"-A", BILI_UA, "-e", BILI_REF,
+			"-o", cpath, "--", pic_url, NULL,
+		};
+		char *co = NULL, *ce = NULL;
+
+		if (!run_command(cargv, &co, &ce))
+			g_unlink(cpath);
+		g_free(co);
+		g_free(ce);
+		g_free(cpath);
+	}
+
+	*out_media = m4s_path;
+	m4s_path = NULL;
+	*out_name = sanitize_filename(title);
+	if (!*out_name || !**out_name) {
+		g_free(*out_name);
+		*out_name = g_strdup(bvid);
+	}
+	ok = true;
+out:
+	if (!ok && !run_is_cancelled() && m4s_path)
+		g_unlink(m4s_path);
+	g_free(m4s_path);
+	g_free(tail);
+	g_free(play_json);
+	g_free(view_json);
+	return ok;
+}
+
+/* ---------- yt-dlp 回退链路 ---------- */
+
 static void on_ytdlp_line(const char *line, void *data)
 {
 	struct import_job *job = data;
@@ -192,7 +744,7 @@ static void on_ytdlp_line(const char *line, void *data)
 		return;
 	}
 	if (p && parse_percent(p + 10, &pct)) {
-		frac = 0.06 + 0.76 * (pct / 100.0);
+		frac = 0.08 + 0.74 * (pct / 100.0);
 		if (frac > 0.84)
 			frac = 0.84;
 		text = g_strdup_printf("下载音频 %.1f%%", pct);
@@ -249,12 +801,33 @@ static void cleanup_dir_tree(const char *dir)
 		return;
 	while ((name = g_dir_read_name(d))) {
 		char *p = g_build_filename(dir, name, NULL);
+		GStatBuf st;
 
-		g_unlink(p);
+		if (g_lstat(p, &st) == 0 && S_ISDIR(st.st_mode))
+			cleanup_dir_tree(p);
+		else
+			g_unlink(p);
 		g_free(p);
 	}
 	g_dir_close(d);
 	g_rmdir(dir);
+}
+
+static bool path_is_inside_dir(const char *base_dir, const char *target_path)
+{
+	char *rbase = realpath(base_dir, NULL);
+	char *rtgt = realpath(target_path, NULL);
+	size_t blen;
+	bool ok = false;
+
+	if (rbase && rtgt) {
+		blen = strlen(rbase);
+		ok = strncmp(rtgt, rbase, blen) == 0 &&
+		     (rtgt[blen] == '/' || (blen > 0 && rbase[blen - 1] == '/'));
+	}
+	free(rbase);
+	free(rtgt);
+	return ok;
 }
 
 static char *track_name_from_file(const char *path)
@@ -297,12 +870,12 @@ static char *unique_m4a_dst(const char *dir, const char *name)
 static bool run_import(struct import_job *job)
 {
 	char *root_work = tmp_work_dir();
-	char *job_dir = g_strdup_printf("%s/imp_%08x", root_work, g_random_int());
-	char *tmpl = g_build_filename(job_dir, "%(title).60s [%(id)s].%(ext)s",
-				      NULL);
-	char *pathfile = g_build_filename(job_dir, "out.path", NULL);
+	char *job_tmpl = g_build_filename(root_work, "imp_XXXXXX", NULL);
+	char *job_dir = g_mkdtemp_full(job_tmpl, 0700);
+	char *tmpl = NULL;
+	char *pathfile = NULL;
 	char *cookies = cookies_path();
-	const char *argv[40];
+	const char *argv[44];
 	char *tail = NULL;
 	char *content = NULL;
 	char *media = NULL;
@@ -311,61 +884,131 @@ static bool run_import(struct import_job *job)
 	char *dst = NULL;
 	char *enc_err = NULL;
 	int n = 0;
+	bool used_fast = false;
+	bool fast_remux = false;
+	bool keep_residual = false;
 	bool ok = false;
 
-	g_mkdir_with_parents(job_dir, 0755);
+	if (!job_dir) {
+		job->message = g_strdup("无法创建临时工作目录");
+		goto out;
+	}
+	tmpl = g_build_filename(job_dir, "%(title).60s [%(id)s].%(ext)s", NULL);
+	pathfile = g_build_filename(job_dir, "out.path", NULL);
+
+	if (!host_supported(job->url)) {
+		job->message = g_strdup("不受支持或不安全的视频链接");
+		goto out;
+	}
 	post_progress(job, 0.02, "解析链接");
 	resolve_short_link(job);
-
-	argv[n++] = "yt-dlp";
-	argv[n++] = "--no-playlist";
-	argv[n++] = "--newline";
-	argv[n++] = "--no-colors";
-	argv[n++] = "-f";
-	argv[n++] = "ba[ext=m4a]/ba/bv*+ba/b";
-	argv[n++] = "--write-thumbnail";
-	argv[n++] = "--write-subs";
-	argv[n++] = "--write-auto-subs";
-	argv[n++] = "--sub-langs";
-	argv[n++] = "zh-Hans,zh-CN,zh,ja,en";
-	argv[n++] = "--sub-format";
-	argv[n++] = "srt/vtt/best";
-	argv[n++] = "--print-to-file";
-	argv[n++] = "after_move:filepath";
-	argv[n++] = pathfile;
-	argv[n++] = "-o";
-	argv[n++] = tmpl;
-	if (cookies) {
-		argv[n++] = "--cookies";
-		argv[n++] = cookies;
-	}
-	argv[n++] = "--";
-	argv[n++] = job->url;
-	argv[n] = NULL;
-
-	if (!run_streamed(argv, on_ytdlp_line, job, &tail) &&
-	    !g_file_test(pathfile, G_FILE_TEST_IS_REGULAR)) {
-		job->message = error_message("下载失败", tail);
+	if (run_is_cancelled()) {
+		keep_residual = true;
+		job->message = g_strdup("已取消导入");
 		goto out;
 	}
-	if (!g_file_get_contents(pathfile, &content, NULL, NULL)) {
-		job->message = g_strdup("下载完成，但未能获取媒体路径");
-		goto out;
-	}
-	media = last_line(content);
-	if (!g_file_test(media, G_FILE_TEST_IS_REGULAR)) {
-		job->message = g_strdup("下载完成，但未找到媒体文件");
+	if (!host_supported(job->url)) {
+		job->message = g_strdup("短链重定向目标不受支持");
 		goto out;
 	}
 
-	name = track_name_from_file(media);
+	used_fast = try_bilibili_fast_import(job, job_dir, cookies,
+					     &media, &name);
+	if (run_is_cancelled()) {
+		keep_residual = true;
+		job->message = g_strdup("已取消导入");
+		goto out;
+	}
+	if (used_fast) {
+		fast_remux = true;
+	} else {
+		argv[n++] = "yt-dlp";
+		argv[n++] = "--no-playlist";
+		argv[n++] = "--newline";
+		argv[n++] = "--no-colors";
+		argv[n++] = "--no-warnings";
+		argv[n++] = "--no-check-formats";
+		argv[n++] = "--concurrent-fragments";
+		argv[n++] = "4";
+		argv[n++] = "--extractor-retries";
+		argv[n++] = "1";
+		argv[n++] = "--fragment-retries";
+		argv[n++] = "2";
+		argv[n++] = "--socket-timeout";
+		argv[n++] = "15";
+		argv[n++] = "-f";
+		argv[n++] = "ba[ext=m4a]/ba/bv*+ba/b";
+		argv[n++] = "--write-thumbnail";
+		argv[n++] = "--print-to-file";
+		argv[n++] = "after_move:filepath";
+		argv[n++] = pathfile;
+		argv[n++] = "-o";
+		argv[n++] = tmpl;
+		if (cookies) {
+			argv[n++] = "--cookies";
+			argv[n++] = cookies;
+		}
+		argv[n++] = "--";
+		argv[n++] = job->url;
+		argv[n] = NULL;
+
+		if (!run_streamed(argv, on_ytdlp_line, job, &tail) &&
+		    !g_file_test(pathfile, G_FILE_TEST_IS_REGULAR)) {
+			if (run_is_cancelled()) {
+				keep_residual = true;
+				job->message = g_strdup("已取消导入");
+			} else {
+				job->message = error_message("下载失败", tail);
+			}
+			goto out;
+		}
+		if (run_is_cancelled()) {
+			keep_residual = true;
+			job->message = g_strdup("已取消导入");
+			goto out;
+		}
+		if (!read_file_bounded(pathfile, 65536, &content, NULL)) {
+			job->message = g_strdup("下载完成，但未能获取媒体路径");
+			goto out;
+		}
+		media = last_line(content);
+		if (!g_file_test(media, G_FILE_TEST_IS_REGULAR) ||
+		    !path_is_inside_dir(job_dir, media)) {
+			job->message = g_strdup("下载完成，但未找到合法媒体文件");
+			goto out;
+		}
+		name = track_name_from_file(media);
+		{
+			const char *dot = strrchr(media, '.');
+
+			fast_remux = dot && (g_ascii_strcasecmp(dot, ".m4a") == 0 ||
+					     g_ascii_strcasecmp(dot, ".m4s") == 0);
+		}
+	}
+
 	adir = audio_dir();
 	dst = unique_m4a_dst(adir, name);
-	post_progress(job, 0.88, "优化音频体积");
-	if (!audio_opt_encode_m4a(media, dst, job->start_sec, job->end_sec,
-				  &enc_err)) {
-		job->message = error_message("音频转码失败", enc_err);
+	post_progress(job, 0.88,
+		      fast_remux && job->start_sec < 0.0 && job->end_sec < 0.0
+			? "快速封装 M4A" : "优化音频体积");
+	if (fast_remux && job->start_sec < 0.0 && job->end_sec < 0.0 &&
+	    audio_opt_remux_m4a(media, dst, NULL)) {
+		/* 毫秒级无损封装成功 */
+	} else if (!audio_opt_encode_m4a(media, dst, job->start_sec,
+					 job->end_sec, &enc_err)) {
 		g_unlink(dst);
+		if (run_is_cancelled()) {
+			keep_residual = true;
+			job->message = g_strdup("已取消导入");
+		} else {
+			job->message = error_message("音频转码失败", enc_err);
+		}
+		goto out;
+	}
+	if (run_is_cancelled()) {
+		keep_residual = true;
+		g_unlink(dst);
+		job->message = g_strdup("已取消导入");
 		goto out;
 	}
 	audio_opt_mark_current(dst);
@@ -380,7 +1023,8 @@ static bool run_import(struct import_job *job)
 	job->message = g_strdup_printf("已导入: %s", name);
 	ok = true;
 out:
-	cleanup_dir_tree(job_dir);
+	if (job_dir && !keep_residual)
+		cleanup_dir_tree(job_dir);
 	g_free(enc_err);
 	g_free(dst);
 	g_free(adir);
@@ -391,7 +1035,7 @@ out:
 	g_free(cookies);
 	g_free(pathfile);
 	g_free(tmpl);
-	g_free(job_dir);
+	g_free(job_tmpl);
 	g_free(root_work);
 	return ok;
 }
@@ -428,6 +1072,7 @@ void importer_start_ex(const char *url, double start_sec, double end_sec,
 	struct import_job *job = g_new0(struct import_job, 1);
 	GThread *thread;
 
+	run_cancel_reset();
 	job->url = g_strdup(url);
 	job->start_sec = start_sec;
 	job->end_sec = end_sec;

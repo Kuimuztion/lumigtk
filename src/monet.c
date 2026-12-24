@@ -164,60 +164,67 @@ void monet_compute_palette(const int seed_rgb[3], bool dark,
 	tc = pc * 0.65 < 0.13 ? pc * 0.65 : 0.13;
 
 	if (dark) {
-		out->primary = tone_color(80.0, pc, h);
-		out->on_primary = tone_color(20.0, pc, h);
+		double fg_c = clampd(pc * 0.30, 0.032, 0.058);
+		double sub_c = clampd(pc * 0.45, 0.048, 0.082);
+
+		out->primary = tone_color(84.0, pc, h);
+		out->on_primary = tone_color(18.0, pc, h);
 		out->primary_container = tone_color(33.0, pc * 0.72, h);
-		out->on_primary_container = tone_color(92.0, pc * 0.45, h);
+		out->on_primary_container = tone_color(94.0, pc * 0.45, h);
 		out->secondary_container = tone_color(34.0, sc, sh);
-		out->on_secondary_container = tone_color(91.0, sc * 0.6, sh);
-		out->tertiary = tone_color(80.0, tc, th);
+		out->on_secondary_container = tone_color(93.0, sc * 0.6, sh);
+		out->tertiary = tone_color(84.0, tc, th);
 		out->tertiary_container = tone_color(34.0, tc * 0.70, th);
-		out->on_tertiary_container = tone_color(92.0, tc * 0.45, th);
-		out->error = tone_color(80.0, 0.145, 27.0);
-		out->on_error = tone_color(20.0, 0.120, 27.0);
-		out->surface = tone_color(15.0, 0.011, h);
-		out->surface_lowest = tone_color(11.0, 0.011, h);
-		out->surface_low = tone_color(18.0, 0.011, h);
-		out->surface_container = tone_color(21.0, 0.012, h);
-		out->surface_high = tone_color(24.5, 0.013, h);
-		out->surface_highest = tone_color(28.5, 0.014, h);
-		out->on_surface = tone_color(91.0, 0.012, h);
-		out->on_surface_variant = tone_color(78.0, 0.024, h);
-		out->outline = tone_color(60.0, 0.024, h);
-		out->outline_variant = tone_color(36.0, 0.024, h);
+		out->on_tertiary_container = tone_color(94.0, tc * 0.45, th);
+		out->error = tone_color(82.0, 0.145, 27.0);
+		out->on_error = tone_color(18.0, 0.120, 27.0);
+		out->surface = tone_color(15.0, 0.015, h);
+		out->surface_lowest = tone_color(11.0, 0.014, h);
+		out->surface_low = tone_color(18.0, 0.015, h);
+		out->surface_container = tone_color(21.0, 0.016, h);
+		out->surface_high = tone_color(24.5, 0.017, h);
+		out->surface_highest = tone_color(28.5, 0.018, h);
+		/* 深色表面配明亮浅色同色系字符（如深绿底配亮浅薄荷绿字） */
+		out->on_surface = tone_color(95.0, fg_c, h);
+		out->on_surface_variant = tone_color(88.0, sub_c, h);
+		out->outline = tone_color(64.0, 0.028, h);
+		out->outline_variant = tone_color(38.0, 0.026, h);
 		return;
 	}
 
-	{
-		double pt = 48.0;
-
-		out->on_primary = tone_color(100.0, 0.0, h);
-		out->primary = tone_color(pt, pc, h);
-		while (contrast_ratio(out->on_primary, out->primary) < 4.6 &&
-		       pt > 34.0) {
-			pt -= 2.0;
-			out->primary = tone_color(pt, pc, h);
-		}
-	}
-	out->primary_container = tone_color(91.0, pc * 0.55, h);
-	out->on_primary_container = tone_color(22.0, pc, h);
-	out->secondary_container = tone_color(90.0, sc, sh);
-	out->on_secondary_container = tone_color(22.0, sc, sh);
-	out->tertiary = tone_color(48.0, tc, th);
-	out->tertiary_container = tone_color(91.0, tc * 0.55, th);
-	out->on_tertiary_container = tone_color(22.0, tc, th);
-	out->error = tone_color(48.0, 0.175, 27.0);
-	out->on_error = tone_color(100.0, 0.0, 27.0);
 	out->surface = tone_color(98.5, 0.011, h);
 	out->surface_lowest = tone_color(100.0, 0.006, h);
 	out->surface_low = tone_color(96.5, 0.011, h);
 	out->surface_container = tone_color(94.5, 0.011, h);
 	out->surface_high = tone_color(92.5, 0.012, h);
 	out->surface_highest = tone_color(90.5, 0.013, h);
-	out->on_surface = tone_color(20.0, 0.014, h);
-	out->on_surface_variant = tone_color(40.0, 0.024, h);
-	out->outline = tone_color(56.0, 0.024, h);
-	out->outline_variant = tone_color(83.0, 0.024, h);
+	{
+		double pt = 44.0;
+
+		out->on_primary = tone_color(100.0, 0.0, h);
+		out->primary = tone_color(pt, pc, h);
+		while ((contrast_ratio(out->on_primary, out->primary) < 4.7 ||
+			contrast_ratio(out->primary, out->surface_high) < 4.7) &&
+		       pt > 30.0) {
+			pt -= 2.0;
+			out->primary = tone_color(pt, pc, h);
+		}
+	}
+	out->primary_container = tone_color(91.0, pc * 0.55, h);
+	out->on_primary_container = tone_color(20.0, pc, h);
+	out->secondary_container = tone_color(90.0, sc, sh);
+	out->on_secondary_container = tone_color(20.0, sc, sh);
+	out->tertiary = tone_color(44.0, tc, th);
+	out->tertiary_container = tone_color(91.0, tc * 0.55, th);
+	out->on_tertiary_container = tone_color(20.0, tc, th);
+	out->error = tone_color(46.0, 0.175, 27.0);
+	out->on_error = tone_color(100.0, 0.0, 27.0);
+	/* 浅色表面配深色同色系字符（如浅绿底配深森林绿字） */
+	out->on_surface = tone_color(16.0, clampd(pc * 0.36, 0.038, 0.068), h);
+	out->on_surface_variant = tone_color(
+		28.0, clampd(pc * 0.48, 0.050, 0.086), h);
+	out->outline = tone_color(52.0, 0.028, h);
+	out->outline_variant = tone_color(80.0, 0.026, h);
 }
 
 static void rgb_to_hsv(double r, double g, double b, double *h, double *s,
@@ -296,6 +303,11 @@ bool monet_extract_palette_from_image(const char *path, int out[3][3])
 	stride = gdk_pixbuf_get_rowstride(pb);
 	nch = gdk_pixbuf_get_n_channels(pb);
 	px = gdk_pixbuf_get_pixels(pb);
+	if (w <= 0 || h <= 0 || nch < 3 ||
+	    gdk_pixbuf_get_bits_per_sample(pb) != 8) {
+		g_object_unref(pb);
+		return false;
+	}
 
 	for (y = 0; y < h; ++y) {
 		for (x = 0; x < w; ++x) {

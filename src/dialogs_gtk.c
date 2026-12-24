@@ -159,19 +159,41 @@ struct imp_dlg_ctx {
 	GtkWidget		*url_entry;
 	GtkWidget		*start_entry;
 	GtkWidget		*end_entry;
+	GCancellable		*clip_cancel;
 	import_dialog_cb	on_url;
 	confirm_dialog_cb	on_local;
 	void			*data;
 };
 
-static void on_imp_clip_ready(GObject *src, GAsyncResult *res, gpointer p)
+static void imp_dlg_ctx_free(gpointer p)
 {
 	struct imp_dlg_ctx *c = p;
-	char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res,
-						   NULL);
 
-	if (txt && *txt && GTK_IS_EDITABLE(c->url_entry))
-		gtk_editable_set_text(GTK_EDITABLE(c->url_entry), txt);
+	if (c->clip_cancel) {
+		g_cancellable_cancel(c->clip_cancel);
+		g_object_unref(c->clip_cancel);
+	}
+	g_free(c);
+}
+
+static void on_imp_clip_ready(GObject *src, GAsyncResult *res, gpointer p)
+{
+	GError *err = NULL;
+	char *txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(src), res,
+						   &err);
+
+	if (g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+		g_clear_error(&err);
+		g_free(txt);
+		return;
+	}
+	g_clear_error(&err);
+	if (txt && *txt) {
+		struct imp_dlg_ctx *c = p;
+
+		if (GTK_IS_EDITABLE(c->url_entry))
+			gtk_editable_set_text(GTK_EDITABLE(c->url_entry), txt);
+	}
 	g_free(txt);
 }
 
@@ -181,7 +203,8 @@ static void on_imp_paste(GtkWidget *btn, gpointer p)
 	GdkClipboard *clip = gdk_display_get_clipboard(
 		gtk_widget_get_display(c->dlg));
 
-	gdk_clipboard_read_text_async(clip, NULL, on_imp_clip_ready, c);
+	gdk_clipboard_read_text_async(clip, c->clip_cancel,
+				      on_imp_clip_ready, c);
 }
 
 static void on_imp_local(GtkWidget *btn, gpointer p)
@@ -230,6 +253,7 @@ void lumi_open_import_dialog(GtkWindow *parent, import_dialog_cb on_url,
 	c->url_entry = gtk_entry_new();
 	c->start_entry = gtk_entry_new();
 	c->end_entry = gtk_entry_new();
+	c->clip_cancel = g_cancellable_new();
 	c->on_url = on_url;
 	c->on_local = on_pick_local;
 	c->data = data;
@@ -284,7 +308,8 @@ void lumi_open_import_dialog(GtkWindow *parent, import_dialog_cb on_url,
 	gtk_box_append(GTK_BOX(box), btns);
 	gtk_window_set_child(GTK_WINDOW(c->dlg), box);
 
-	g_object_set_data_full(G_OBJECT(c->dlg), "imp-ctx", c, g_free);
+	g_object_set_data_full(G_OBJECT(c->dlg), "imp-ctx", c,
+			       imp_dlg_ctx_free);
 	g_signal_connect(paste_btn, "clicked", G_CALLBACK(on_imp_paste), c);
 	g_signal_connect(local_btn, "clicked", G_CALLBACK(on_imp_local), c);
 	g_signal_connect(ok, "clicked", G_CALLBACK(on_imp_confirm), c);

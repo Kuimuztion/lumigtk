@@ -377,12 +377,19 @@ static const char *const main_css_rules_b =
 	".pl-row { padding: 8px 12px; border-radius: 18px;"
 	" background-color: transparent; }\n"
 	".pl-row:hover { background-color: alpha(@m3_on_surface, 0.08); }\n"
-	/* 文本与搜索框 */
-	".page-title { font-size: 20px; font-weight: 700; color: @m3_on_surface; }\n"
-	".now-title { font-size: 15px; font-weight: 600; color: @m3_on_surface; }\n"
-	".now-lyric { font-size: 12px; color: @m3_pri; }\n"
-	".muted { color: @m3_on_surface_var; font-size: 12px; }\n"
-	".mono { font-family: monospace; font-size: 12px; color: @m3_on_surface_var; }\n"
+	/* 文本与搜索框（壁纸上方附带柔和投影，避免亮色/花哨壁纸吞字） */
+	".page-title { font-size: 20px; font-weight: 700; color: @m3_on_surface;"
+	" text-shadow: 0 1px 3px @m3_txt_shadow; }\n"
+	".now-title { font-size: 15px; font-weight: 600; color: @m3_on_surface;"
+	" text-shadow: 0 1px 3px @m3_txt_shadow; }\n"
+	".now-lyric { font-size: 13px; font-weight: 600; color: @m3_pri;"
+	" text-shadow: 0 1px 4px @m3_txt_shadow; }\n"
+	".muted { color: @m3_on_surface_var; font-size: 12.5px; font-weight: 500;"
+	" text-shadow: 0 1px 3px @m3_txt_shadow; }\n"
+	".mono { font-family: monospace; font-size: 12.5px; font-weight: 500;"
+	" color: @m3_on_surface_var; text-shadow: 0 1px 3px @m3_txt_shadow; }\n"
+	".track-row label, .pl-row label {"
+	" text-shadow: 0 1px 3px @m3_txt_shadow; }\n"
 	"entry.m3-search { border-radius: 999px; background-color: @m3_chip_bg;"
 	" color: @m3_on_surface; border: 1px solid @m3_outline_var;"
 	" padding: 6px 14px; }\n"
@@ -474,11 +481,11 @@ void settings_apply(const struct app_settings *s,
 		return;
 	}
 
-	scrim_a = 0.58 - (1.0 - s->panel_alpha) * 0.45;
-	if (scrim_a < 0.16)
-		scrim_a = 0.16;
-	if (scrim_a > 0.65)
-		scrim_a = 0.65;
+	scrim_a = 0.58 - (1.0 - s->panel_alpha) * 0.40;
+	if (scrim_a < 0.24)
+		scrim_a = 0.24;
+	if (scrim_a > 0.68)
+		scrim_a = 0.68;
 
 	append_rgba(css, "m3_pri", pal.primary, 1.0);
 	append_rgba(css, "m3_on_pri", pal.on_primary, 1.0);
@@ -500,6 +507,9 @@ void settings_apply(const struct app_settings *s,
 	append_rgba(css, "m3_chip_bg", pal.surface_highest, 0.66);
 	append_rgba(css, "m3_card_bg", pal.surface_container, 0.78);
 	append_rgba(css, "m3_scrim", pal.surface, scrim_a);
+	g_string_append(css, dark
+		? "@define-color m3_txt_shadow rgba(0,0,0,0.62);\n"
+		: "@define-color m3_txt_shadow rgba(255,255,255,0.74);\n");
 
 	g_string_append(css, main_css_rules_a);
 	g_string_append(css, main_css_rules_b);

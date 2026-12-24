@@ -67,9 +67,9 @@ static void ensure_loaded_locked(void)
 			cols = g_strsplit(lines[i], "\t", 3);
 			if (g_strv_length(cols) >= 3 && cols[0][0]) {
 				r = g_new0(struct cover_rec, 1);
-				if (cols[1][0])
+				if (is_safe_basename(cols[1]))
 					r->custom_file = g_strdup(cols[1]);
-				if (cols[2][0])
+				if (is_safe_basename(cols[2]))
 					r->auto_file = g_strdup(cols[2]);
 				g_hash_table_replace(cover_cache,
 						     g_strdup(cols[0]), r);
@@ -129,7 +129,8 @@ static void delete_cover_if_unused_locked(const char *file_name)
 	char *dir;
 	char *full;
 
-	if (!file_name || !*file_name || is_file_referenced_locked(file_name))
+	if (!is_safe_basename(file_name) ||
+	    is_file_referenced_locked(file_name))
 		return;
 	dir = covers_dir();
 	full = g_build_filename(dir, file_name, NULL);
@@ -144,12 +145,21 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 	GdkPixbuf *raw;
 	GdkPixbuf *work = NULL;
 	GdkPixbuf *scaled = NULL;
+	int iw = 0, ih = 0;
 	int w, h;
 	bool ok;
 
 	if (!src_path || !dst_path || max_dim < 16)
 		return false;
-	raw = gdk_pixbuf_new_from_file(src_path, NULL);
+	/* 解码前先探查图片头尺寸，防御超高分辨率图片解压炸弹 OOM */
+	if (!gdk_pixbuf_get_file_info(src_path, &iw, &ih) ||
+	    iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384)
+		return false;
+	if (iw > max_dim * 4 || ih > max_dim * 4)
+		raw = gdk_pixbuf_new_from_file_at_scale(
+			src_path, max_dim * 2, max_dim * 2, TRUE, NULL);
+	else
+		raw = gdk_pixbuf_new_from_file(src_path, NULL);
 	if (!raw)
 		return false;
 	w = gdk_pixbuf_get_width(raw);
@@ -216,7 +226,7 @@ char *covers_get_path(const char *track_fname, bool *out_is_custom)
 	ensure_loaded_locked();
 	r = g_hash_table_lookup(cover_cache, track_fname);
 	if (r) {
-		if (r->custom_file && *r->custom_file) {
+		if (is_safe_basename(r->custom_file)) {
 			char *cand = g_build_filename(dir, r->custom_file, NULL);
 
 			if (g_file_test(cand, G_FILE_TEST_IS_REGULAR)) {
@@ -227,7 +237,7 @@ char *covers_get_path(const char *track_fname, bool *out_is_custom)
 				g_free(cand);
 			}
 		}
-		if (!res && r->auto_file && *r->auto_file) {
+		if (!res && is_safe_basename(r->auto_file)) {
 			char *cand = g_build_filename(dir, r->auto_file, NULL);
 
 			if (g_file_test(cand, G_FILE_TEST_IS_REGULAR))
@@ -438,6 +448,25 @@ void covers_on_delete(const char *track_fname)
 	g_free(oa);
 }
 
+static bool is_file_active_locked(const char *file_name)
+{
+	GHashTableIter it;
+	gpointer k, v;
+
+	if (!file_name || !*file_name)
+		return false;
+	g_hash_table_iter_init(&it, cover_cache);
+	while (g_hash_table_iter_next(&it, &k, &v)) {
+		const struct cover_rec *r = v;
+		const char *act = (r->custom_file && *r->custom_file)
+				  ? r->custom_file : r->auto_file;
+
+		if (act && strcmp(act, file_name) == 0)
+			return true;
+	}
+	return false;
+}
+
 static uint64_t scan_orphans(bool do_delete)
 {
 	char *dir = covers_dir();
@@ -451,11 +480,31 @@ static uint64_t scan_orphans(bool do_delete)
 	}
 	g_mutex_lock(&cover_lock);
 	ensure_loaded_locked();
+	if (do_delete) {
+		GHashTableIter it;
+		gpointer k, v;
+		bool dirty = false;
+
+		g_hash_table_iter_init(&it, cover_cache);
+		while (g_hash_table_iter_next(&it, &k, &v)) {
+			struct cover_rec *r = v;
+
+			if (r->custom_file && *r->custom_file &&
+			    r->auto_file && *r->auto_file) {
+				g_clear_pointer(&r->auto_file, g_free);
+				dirty = true;
+			}
+		}
+		if (dirty)
+			save_index_locked();
+	}
 	while ((name = g_dir_read_name(d))) {
 		char *full;
 		GStatBuf st;
 
-		if (is_file_referenced_locked(name))
+		/* 跳过活跃封面及正在写入的临时文件，防止误判误删 */
+		if (is_file_active_locked(name) ||
+		    strstr(name, ".tmp.") != NULL)
 			continue;
 		full = g_build_filename(dir, name, NULL);
 		if (g_lstat(full, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -578,7 +627,8 @@ cairo_surface_t *covers_make_blurred_surface(const char *image_path)
 	stride = gdk_pixbuf_get_rowstride(pb);
 	nch = gdk_pixbuf_get_n_channels(pb);
 	px = gdk_pixbuf_get_pixels(pb);
-	if (w < 4 || h < 4) {
+	if (w < 4 || h < 4 || nch < 3 ||
+	    gdk_pixbuf_get_bits_per_sample(pb) != 8) {
 		g_object_unref(pb);
 		return NULL;
 	}

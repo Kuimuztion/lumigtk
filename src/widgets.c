@@ -13,7 +13,7 @@
 #include "widgets.h"
 
 #define PI_D		3.14159265358979323846
-#define AVATAR_LRU_CAP	64
+#define AVATAR_LRU_CAP	128
 
 /* ---------- 通用工具：GdkPixbuf 转 Cairo ARGB32 居中正方形裁切表面 ---------- */
 
@@ -23,15 +23,23 @@ static cairo_surface_t *load_cairo_image(const char *path, int max_dim,
 	GdkPixbuf *raw;
 	GdkPixbuf *work = NULL;
 	GdkPixbuf *scaled = NULL;
+	int iw = 0, ih = 0;
 	int w, h, ow, oh, stride, nch, x, y;
 	const guchar *px;
 	cairo_surface_t *surf;
 	unsigned char *dst;
 	int dstride;
 
-	if (!path || !*path)
+	if (!path || !*path || max_dim < 8)
 		return NULL;
-	raw = gdk_pixbuf_new_from_file(path, NULL);
+	if (!gdk_pixbuf_get_file_info(path, &iw, &ih) ||
+	    iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384)
+		return NULL;
+	if (iw > max_dim * 4 || ih > max_dim * 4)
+		raw = gdk_pixbuf_new_from_file_at_scale(
+			path, max_dim * 2, max_dim * 2, TRUE, NULL);
+	else
+		raw = gdk_pixbuf_new_from_file(path, NULL);
 	if (!raw)
 		return NULL;
 	w = gdk_pixbuf_get_width(raw);
@@ -55,13 +63,24 @@ static cairo_surface_t *load_cairo_image(const char *path, int max_dim,
 
 		if (longest > max_dim) {
 			double sc = (double)max_dim / (double)longest;
+			int nw = (int)(w * sc + 0.5);
+			int nh = (int)(h * sc + 0.5);
 
+			if (nw < 1)
+				nw = 1;
+			if (nh < 1)
+				nh = 1;
 			scaled = gdk_pixbuf_scale_simple(
-				raw, (int)(w * sc + 0.5),
-				(int)(h * sc + 0.5), GDK_INTERP_BILINEAR);
+				raw, nw, nh, GDK_INTERP_BILINEAR);
 		} else {
 			scaled = g_object_ref(raw);
 		}
+	}
+	if (!scaled) {
+		if (work)
+			g_object_unref(work);
+		g_object_unref(raw);
+		return NULL;
 	}
 
 	ow = gdk_pixbuf_get_width(scaled);
@@ -69,6 +88,14 @@ static cairo_surface_t *load_cairo_image(const char *path, int max_dim,
 	stride = gdk_pixbuf_get_rowstride(scaled);
 	nch = gdk_pixbuf_get_n_channels(scaled);
 	px = gdk_pixbuf_get_pixels(scaled);
+	if (ow <= 0 || oh <= 0 || nch < 3 ||
+	    gdk_pixbuf_get_bits_per_sample(scaled) != 8) {
+		g_object_unref(scaled);
+		if (work)
+			g_object_unref(work);
+		g_object_unref(raw);
+		return NULL;
+	}
 
 	surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, ow, oh);
 	dst = cairo_image_surface_get_data(surf);
@@ -360,14 +387,21 @@ void lumi_wavy_scrubber_set_state(GtkWidget *w, double frac, bool playing,
 {
 	struct wavy_scrubber_data *d = g_object_get_data(G_OBJECT(w),
 							 "wavy-data");
+	bool changed;
 
 	if (!d)
+		return;
+	changed = fabs(d->frac - frac) > 0.0004 || d->playing != playing ||
+		  d->enabled != enabled;
+	if (!changed)
 		return;
 	d->frac = frac;
 	d->playing = playing;
 	d->enabled = enabled;
 	scrubber_ensure_tick(w, d);
-	gtk_widget_queue_draw(w);
+	/* 帧时钟动画运行中会自动按原生刷新率重绘，无需重复排队 */
+	if (!d->tick_id)
+		gtk_widget_queue_draw(w);
 }
 
 void lumi_wavy_scrubber_set_palette(GtkWidget *w,
@@ -504,12 +538,31 @@ static void polar_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 	cairo_arc(cr, cx, cy, cover_r, 0.0, 2.0 * PI_D);
 	cairo_stroke(cr);
 
-	/* 外圈底环 */
-	cairo_set_source_rgba(cr, d->pal.on_surface.r, d->pal.on_surface.g,
-			      d->pal.on_surface.b, 0.22);
-	cairo_set_line_width(cr, 4.5);
-	cairo_arc(cr, cx, cy, ring_r, 0.0, 2.0 * PI_D);
-	cairo_stroke(cr);
+	/* 外圈未播底环（同步裁切掉已播波浪弧段，留出 M3 断点间隙） */
+	{
+		double start_ang = -PI_D * 0.5;
+		double two_pi = 2.0 * PI_D;
+		double sweep = f * two_pi;
+		double gap_ang = ring_r > 10.0 ? (11.0 / ring_r) : 0.08;
+
+		cairo_set_source_rgba(cr, d->pal.on_surface.r,
+				      d->pal.on_surface.g,
+				      d->pal.on_surface.b, 0.22);
+		cairo_set_line_width(cr, 4.5);
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		if (f <= 0.015) {
+			cairo_arc(cr, cx, cy, ring_r, 0.0, two_pi);
+			cairo_stroke(cr);
+		} else if (f < 0.985) {
+			double in_a0 = start_ang + sweep + gap_ang;
+			double in_a1 = start_ang + two_pi - gap_ang;
+
+			if (in_a1 > in_a0 + 0.02) {
+				cairo_arc(cr, cx, cy, ring_r, in_a0, in_a1);
+				cairo_stroke(cr);
+			}
+		}
+	}
 
 	if (f <= 0.002)
 		return;
@@ -687,15 +740,22 @@ void lumi_polar_ring_set_state(GtkWidget *w, double frac, bool playing,
 			       bool wavy_enabled, bool vinyl_spin)
 {
 	struct polar_ring_data *d = g_object_get_data(G_OBJECT(w), "polar-data");
+	bool changed;
 
 	if (!d)
+		return;
+	changed = fabs(d->frac - frac) > 0.0004 || d->playing != playing ||
+		  d->wavy_enabled != wavy_enabled ||
+		  d->vinyl_spin != vinyl_spin;
+	if (!changed)
 		return;
 	d->frac = frac;
 	d->playing = playing;
 	d->wavy_enabled = wavy_enabled;
 	d->vinyl_spin = vinyl_spin;
 	polar_ensure_tick(w, d);
-	gtk_widget_queue_draw(w);
+	if (!d->tick_id)
+		gtk_widget_queue_draw(w);
 }
 
 void lumi_polar_ring_set_cover(GtkWidget *w, const char *cover_path)
@@ -732,6 +792,7 @@ void lumi_polar_ring_set_palette(GtkWidget *w, const struct monet_palette *pal)
 struct avatar_lru_entry {
 	char		*path;
 	cairo_surface_t	*surf;
+	bool		failed;
 	uint64_t	stamp;
 };
 
@@ -747,7 +808,7 @@ static cairo_surface_t *avatar_lru_get(const char *path)
 	for (i = 0; i < AVATAR_LRU_CAP; ++i) {
 		if (avatar_lru[i].path && strcmp(avatar_lru[i].path, path) == 0) {
 			avatar_lru[i].stamp = ++avatar_lru_clock;
-			return avatar_lru[i].surf;
+			return avatar_lru[i].failed ? NULL : avatar_lru[i].surf;
 		}
 		if (!avatar_lru[i].path && empty < 0)
 			empty = i;
@@ -758,13 +819,12 @@ static cairo_surface_t *avatar_lru_get(const char *path)
 		cairo_surface_t *s = load_cairo_image(path, 96, true);
 		int slot = empty >= 0 ? empty : oldest;
 
-		if (!s)
-			return NULL;
 		g_free(avatar_lru[slot].path);
 		if (avatar_lru[slot].surf)
 			cairo_surface_destroy(avatar_lru[slot].surf);
 		avatar_lru[slot].path = g_strdup(path);
 		avatar_lru[slot].surf = s;
+		avatar_lru[slot].failed = (s == NULL);
 		avatar_lru[slot].stamp = ++avatar_lru_clock;
 		return s;
 	}
@@ -784,6 +844,7 @@ void lumi_avatar_cache_invalidate(const char *cover_path)
 				cairo_surface_destroy(avatar_lru[i].surf);
 				avatar_lru[i].surf = NULL;
 			}
+			avatar_lru[i].failed = false;
 			avatar_lru[i].stamp = 0;
 		}
 	}

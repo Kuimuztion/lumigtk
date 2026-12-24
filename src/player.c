@@ -10,6 +10,7 @@
 #include "player.h"
 
 static GstElement *playbin;
+static guint bus_watch_id;
 static player_eos_fn eos_fn;
 static void *eos_data;
 static bool want_play;
@@ -68,6 +69,7 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 	case GST_MESSAGE_ERROR:
 		gst_message_parse_error(msg, &err, &dbg);
 		g_warning("播放错误: %s", err->message);
+		want_play = false;
 		g_clear_error(&err);
 		g_free(dbg);
 		break;
@@ -102,13 +104,17 @@ bool player_init(player_eos_fn on_eos, void *data)
 	sync_mute();
 
 	bus = gst_element_get_bus(playbin);
-	gst_bus_add_watch(bus, bus_cb, NULL);
+	bus_watch_id = gst_bus_add_watch(bus, bus_cb, NULL);
 	gst_object_unref(bus);
 	return true;
 }
 
 void player_shutdown(void)
 {
+	if (bus_watch_id) {
+		g_source_remove(bus_watch_id);
+		bus_watch_id = 0;
+	}
 	if (!playbin)
 		return;
 	gst_element_set_state(playbin, GST_STATE_NULL);

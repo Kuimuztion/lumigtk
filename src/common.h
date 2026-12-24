@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME	"lumigtk"
+#define APP_VERSION	"1.3.2"
 
 /*
  * config_dir - 获取并确保创建应用配置目录（~/.config/lumigtk）
@@ -61,6 +62,22 @@ char *cookies_path(void);
  * cookies_target_path - 返回 cookies.txt 目标保存路径（不论是否存在）
  */
 char *cookies_target_path(void);
+
+/*
+ * is_safe_basename - 校验名称为严格单段安全文件名（拒绝空串、. / ..、分隔符与控制字符）
+ */
+bool is_safe_basename(const char *name);
+
+/*
+ * read_file_bounded - 读取不超过 max_bytes 字节的常规文件（防大文件 OOM）
+ */
+bool read_file_bounded(const char *path, size_t max_bytes,
+		       char **out_buf, size_t *out_len);
+
+/*
+ * move_or_copy_replace - 跨文件系统安全替换目标文件（同分区原子 rename，跨分区先拷至同目录临时文件再 rename）
+ */
+bool move_or_copy_replace(const char *src_path, const char *dst_path);
 
 /*
  * is_supported_audio - 判断文件名扩展名是否为受支持的音频格式
@@ -136,6 +153,16 @@ typedef void (*line_fn)(const char *line, void *data);
  * run_streamed - 执行外部命令并逐行回调合并后的 stdout/stderr（支持取消）
  */
 bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail);
+
+/*
+ * run_cancel_reset - 复位 run_streamed() 取消标志（每次新导入前调用）
+ */
+void run_cancel_reset(void);
+
+/*
+ * run_is_cancelled - 查询当前是否已请求取消导入子进程
+ */
+bool run_is_cancelled(void);
 
 /*
  * run_cancel_active - 强制中止当前正在运行的 run_streamed() 子进程

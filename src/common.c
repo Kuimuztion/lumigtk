@@ -22,13 +22,15 @@ static const char *const audio_exts[] = {
 
 static GMutex active_proc_lock;
 static GSubprocess *active_proc;
+static bool active_cancel_req;
 
 static char *ensure_subdir(const char *root, const char *sub)
 {
 	char *dir = sub ? g_build_filename(root, APP_NAME, sub, NULL)
 			: g_build_filename(root, APP_NAME, NULL);
 
-	g_mkdir_with_parents(dir, 0755);
+	g_mkdir_with_parents(dir, 0700);
+	g_chmod(dir, 0700);
 	return dir;
 }
 
@@ -59,17 +61,30 @@ char *playlists_dir(void)
 
 char *tmp_root_dir(void)
 {
-	return ensure_subdir(g_get_tmp_dir(), NULL);
+	/* 存放于用户私有缓存目录（0700），杜绝公共 /tmp 多用户符号链接劫持 */
+	return ensure_subdir(g_get_user_cache_dir(), "tmp");
 }
 
 char *tmp_video_dir(void)
 {
-	return ensure_subdir(g_get_tmp_dir(), "video");
+	char *root = tmp_root_dir();
+	char *dir = g_build_filename(root, "video", NULL);
+
+	g_mkdir_with_parents(dir, 0700);
+	g_chmod(dir, 0700);
+	g_free(root);
+	return dir;
 }
 
 char *tmp_work_dir(void)
 {
-	return ensure_subdir(g_get_tmp_dir(), "work");
+	char *root = tmp_root_dir();
+	char *dir = g_build_filename(root, "work", NULL);
+
+	g_mkdir_with_parents(dir, 0700);
+	g_chmod(dir, 0700);
+	g_free(root);
+	return dir;
 }
 
 char *cookies_target_path(void)
@@ -89,6 +104,78 @@ char *cookies_path(void)
 		return path;
 	g_free(path);
 	return NULL;
+}
+
+bool is_safe_basename(const char *name)
+{
+	const unsigned char *p;
+
+	if (!name || !*name)
+		return false;
+	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+		return false;
+	for (p = (const unsigned char *)name; *p; ++p) {
+		if (*p < 0x20 || *p == '/' || *p == '\\')
+			return false;
+	}
+	return true;
+}
+
+bool read_file_bounded(const char *path, size_t max_bytes,
+		       char **out_buf, size_t *out_len)
+{
+	GStatBuf st;
+	char *data = NULL;
+	gsize len = 0;
+
+	if (!path || !out_buf || max_bytes == 0)
+		return false;
+	*out_buf = NULL;
+	if (out_len)
+		*out_len = 0;
+	if (g_stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return false;
+	if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes)
+		return false;
+	if (!g_file_get_contents(path, &data, &len, NULL))
+		return false;
+	if (len > max_bytes) {
+		g_free(data);
+		return false;
+	}
+	*out_buf = data;
+	if (out_len)
+		*out_len = (size_t)len;
+	return true;
+}
+
+bool move_or_copy_replace(const char *src_path, const char *dst_path)
+{
+	char *tmp;
+	GFile *sf;
+	GFile *tf;
+	bool ok;
+
+	if (!src_path || !dst_path)
+		return false;
+	if (g_rename(src_path, dst_path) == 0)
+		return true;
+	/* 跨挂载点（如 tmpfs -> ext4 触发 EXDEV）时先复制到目标同目录临时文件再原子替换 */
+	tmp = g_strdup_printf("%s.lumi_tmp.%08x", dst_path, g_random_int());
+	sf = g_file_new_for_path(src_path);
+	tf = g_file_new_for_path(tmp);
+	ok = g_file_copy(sf, tf, G_FILE_COPY_OVERWRITE | G_FILE_COPY_NOFOLLOW_SYMLINKS,
+			 NULL, NULL, NULL, NULL);
+	g_object_unref(tf);
+	g_object_unref(sf);
+	if (ok && g_rename(tmp, dst_path) == 0) {
+		g_unlink(src_path);
+		g_free(tmp);
+		return true;
+	}
+	g_unlink(tmp);
+	g_free(tmp);
+	return false;
 }
 
 bool is_supported_audio(const char *name)
@@ -140,9 +227,19 @@ char *sanitize_filename(const char *name)
 			*p = '_';
 	}
 	g_strstrip(s);
+	while (*s == '.' || *s == '-')
+		memmove(s, s + 1, strlen(s));
 	len = strlen(s);
 	while (len > 0 && (s[len - 1] == '.' || s[len - 1] == ' '))
 		s[--len] = '\0';
+	/* 限制文件名长度防止超出 EXT4/NTFS 255 字节上限 */
+	if (len > 180) {
+		size_t cut = 180;
+
+		while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80)
+			--cut;
+		s[cut] = '\0';
+	}
 	if (*s && is_win_reserved(s)) {
 		char *safe = g_strdup_printf("_%s", s);
 
@@ -292,19 +389,25 @@ void format_size_bytes(uint64_t bytes, char *buf, size_t cap)
 bool open_in_file_manager(const char *path)
 {
 	char *target;
+	char *uri;
 	char *argv[3];
-	bool ok;
+	bool ok = false;
 
 	if (!path || !*path)
 		return false;
 	target = g_file_test(path, G_FILE_TEST_IS_DIR)
 		 ? g_strdup(path)
 		 : g_path_get_dirname(path);
-	argv[0] = "xdg-open";
-	argv[1] = target;
-	argv[2] = NULL;
-	ok = g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
-			   NULL, NULL, NULL, NULL);
+	/* 转换为 file:// URI 传给 xdg-open，杜绝文件名以 '-' 开头导致的参数注入 */
+	uri = g_filename_to_uri(target, NULL, NULL);
+	if (uri) {
+		argv[0] = "xdg-open";
+		argv[1] = uri;
+		argv[2] = NULL;
+		ok = g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH,
+				   NULL, NULL, NULL, NULL);
+		g_free(uri);
+	}
 	g_free(target);
 	return ok;
 }
@@ -411,7 +514,10 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	}
 
 	g_mutex_lock(&active_proc_lock);
+	g_clear_object(&active_proc);
 	active_proc = g_object_ref(proc);
+	if (active_cancel_req)
+		g_subprocess_force_exit(proc);
 	g_mutex_unlock(&active_proc_lock);
 
 	din = g_data_input_stream_new(g_subprocess_get_stdout_pipe(proc));
@@ -419,6 +525,9 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 					     G_DATA_STREAM_NEWLINE_TYPE_ANY);
 	while ((line = g_data_input_stream_read_line(din, NULL, NULL,
 						     NULL))) {
+		/* 限制子进程输出日志缓存上限 256 KB，防异常刷屏耗尽内存 */
+		if (all->len > 262144)
+			g_string_erase(all, 0, all->len - 65536);
 		g_string_append(all, line);
 		g_string_append_c(all, '\n');
 		if (on_line)
@@ -440,9 +549,27 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	return ok;
 }
 
+void run_cancel_reset(void)
+{
+	g_mutex_lock(&active_proc_lock);
+	active_cancel_req = false;
+	g_mutex_unlock(&active_proc_lock);
+}
+
+bool run_is_cancelled(void)
+{
+	bool c;
+
+	g_mutex_lock(&active_proc_lock);
+	c = active_cancel_req;
+	g_mutex_unlock(&active_proc_lock);
+	return c;
+}
+
 void run_cancel_active(void)
 {
 	g_mutex_lock(&active_proc_lock);
+	active_cancel_req = true;
 	if (active_proc)
 		g_subprocess_force_exit(active_proc);
 	g_mutex_unlock(&active_proc_lock);

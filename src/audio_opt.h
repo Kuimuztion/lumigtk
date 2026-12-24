@@ -28,6 +28,9 @@ typedef void (*opt_progress_fn)(const struct opt_progress_ev *ev, void *data);
 typedef void (*opt_done_fn)(const struct opt_done_ev *ev, void *data);
 
 void audio_opt_set_bitrate(int kbps);
+int audio_opt_get_bitrate(void);
+bool audio_opt_remux_m4a(const char *src_path, const char *dst_path,
+			 char **err_out);
 bool audio_opt_encode_m4a(const char *src_path, const char *dst_path,
 			  double start_sec, double end_sec, char **err_out);
 void audio_opt_mark_current(const char *audio_path);

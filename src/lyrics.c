@@ -15,30 +15,38 @@
 #include "common.h"
 #include "lyrics.h"
 
+#define MAX_LYRICS_FILE_BYTES	(4U * 1024U * 1024U)
+
 static char *managed_lrc_path(const char *track_fname)
 {
 	char *dir;
+	char *base;
 	char *stem;
 	char *dot;
+	char *clean;
 	char *fname;
 	char *path;
 
 	if (!track_fname || !*track_fname)
 		return NULL;
-	stem = g_strdup(track_fname);
+	base = g_path_get_basename(track_fname);
+	stem = g_strdup(base);
+	g_free(base);
 	dot = strrchr(stem, '.');
 	if (dot && dot > stem)
 		*dot = '\0';
-	if (!*stem) {
-		g_free(stem);
+	clean = sanitize_filename(stem);
+	g_free(stem);
+	if (!is_safe_basename(clean)) {
+		g_free(clean);
 		return NULL;
 	}
 	dir = lyrics_dir();
-	fname = g_strdup_printf("%s.lrc", stem);
+	fname = g_strdup_printf("%s.lrc", clean);
 	path = g_build_filename(dir, fname, NULL);
 	g_free(fname);
 	g_free(dir);
-	g_free(stem);
+	g_free(clean);
 	return path;
 }
 
@@ -95,15 +103,21 @@ static bool parse_lrc_tag(const char *s, int64_t *out_ms, const char **out_end)
 	++p;
 	if (!isdigit((unsigned char)*p))
 		return false;
-	while (isdigit((unsigned char)*p))
+	while (isdigit((unsigned char)*p)) {
+		if (min > 99999)
+			return false;
 		min = min * 10 + (*p++ - '0');
+	}
 	if (*p != ':')
 		return false;
 	++p;
 	if (!isdigit((unsigned char)*p))
 		return false;
-	while (isdigit((unsigned char)*p))
+	while (isdigit((unsigned char)*p)) {
+		if (sec > 999)
+			return false;
 		sec = sec * 10 + (*p++ - '0');
+	}
 	if (*p == '.' || *p == ':') {
 		++p;
 		while (isdigit((unsigned char)*p)) {
@@ -175,7 +189,8 @@ static bool parse_lrc_file(const char *path, struct lyrics_doc *out)
 	char *content = NULL;
 	bool ok;
 
-	if (!path || !g_file_get_contents(path, &content, NULL, NULL))
+	if (!path || !read_file_bounded(path, MAX_LYRICS_FILE_BYTES,
+					&content, NULL))
 		return false;
 	ok = parse_lrc_text(content, out);
 	g_free(content);
@@ -247,12 +262,13 @@ bool lyrics_import_lrc(const char *track_fname, const char *src_lrc_path)
 {
 	struct lyrics_doc check = { 0 };
 	char *content = NULL;
-	gsize len = 0;
+	size_t len = 0;
 	char *dst;
 	bool ok;
 
-	if (!src_lrc_path || !g_file_get_contents(src_lrc_path, &content, &len,
-						  NULL))
+	if (!src_lrc_path ||
+	    !read_file_bounded(src_lrc_path, MAX_LYRICS_FILE_BYTES,
+			       &content, &len))
 		return false;
 	if (!parse_lrc_text(content, &check)) {
 		g_free(content);
@@ -298,11 +314,16 @@ static bool parse_srt_ts(const char *s, int64_t *out_ms)
 
 	if (sscanf(s, "%d:%d:%d,%d", &a, &b, &c, &ms) == 4 ||
 	    sscanf(s, "%d:%d:%d.%d", &a, &b, &c, &ms) == 4) {
+		if (a < 0 || b < 0 || c < 0 || ms < 0 || a > 999 || b > 59 ||
+		    c > 59 || ms > 999)
+			return false;
 		*out_ms = ((int64_t)a * 3600LL + b * 60LL + c) * 1000LL + ms;
 		return true;
 	}
 	if (sscanf(s, "%d:%d.%d", &b, &c, &ms) == 3 ||
 	    sscanf(s, "%d:%d,%d", &b, &c, &ms) == 3) {
+		if (b < 0 || c < 0 || ms < 0 || b > 999 || c > 59 || ms > 999)
+			return false;
 		*out_ms = ((int64_t)b * 60LL + c) * 1000LL + ms;
 		return true;
 	}
@@ -342,7 +363,8 @@ bool lyrics_convert_srt_to_lrc(const char *srt_path, const char *track_fname)
 	bool ok = false;
 
 	if (!dst || g_file_test(dst, G_FILE_TEST_IS_REGULAR) || !srt_path ||
-	    !g_file_get_contents(srt_path, &content, NULL, NULL)) {
+	    !read_file_bounded(srt_path, MAX_LYRICS_FILE_BYTES,
+			       &content, NULL)) {
 		g_free(dst);
 		g_free(content);
 		return false;
@@ -400,7 +422,8 @@ struct fetch_ctx {
 static char *clean_title_query(const char *raw)
 {
 	GString *out = g_string_new(NULL);
-	const char *p = raw;
+	char *valid = raw ? g_utf8_make_valid(raw, -1) : g_strdup("");
+	const char *p = valid;
 	int depth = 0;
 
 	while (p && *p) {
@@ -423,8 +446,9 @@ static char *clean_title_query(const char *raw)
 		p = next;
 	}
 	g_strstrip(out->str);
-	if (!out->str[0] && raw)
-		g_string_assign(out, raw);
+	if (!out->str[0] && *valid)
+		g_string_assign(out, valid);
+	g_free(valid);
 	return g_string_free(out, FALSE);
 }
 
@@ -454,14 +478,20 @@ static char *extract_json_synced_lyrics(const char *json)
 					g_string_append_c(lrc, '\t');
 				else if (*q == '"' || *q == '\\' || *q == '/')
 					g_string_append_c(lrc, *q);
-				else if (*q == 'u' && strlen(q + 1) >= 4) {
+				else if (*q == 'u' &&
+					 isxdigit((unsigned char)q[1]) &&
+					 isxdigit((unsigned char)q[2]) &&
+					 isxdigit((unsigned char)q[3]) &&
+					 isxdigit((unsigned char)q[4])) {
 					char hex[5];
 					gunichar u;
 
 					memcpy(hex, q + 1, 4);
 					hex[4] = '\0';
 					u = (gunichar)strtoul(hex, NULL, 16);
-					g_string_append_unichar(lrc, u);
+					/* 跳过无效 Unicode 代理码点，防止非法 UTF-8 触发 Pango 断言 */
+					if (g_unichar_validate(u))
+						g_string_append_unichar(lrc, u);
 					q += 4;
 				}
 			} else {
@@ -496,9 +526,11 @@ static gpointer fetch_worker(gpointer p)
 	char *esc = g_uri_escape_string(clean, NULL, FALSE);
 	char *url = g_strdup_printf("https://lrclib.net/api/search?q=%s", esc);
 	const char *argv[] = {
-		"curl", "-fsSL", "--max-time", "12",
-		"-A", "LumiGTK/1.3.0 (https://github.com/Kuimuztion/lumigtk)",
-		url, NULL,
+		"curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+		"--max-redirs", "3", "--max-filesize", "2097152",
+		"--max-time", "12",
+		"-A", "LumiGTK/" APP_VERSION " (https://github.com/Kuimuztion/lumigtk)",
+		"--", url, NULL,
 	};
 	char *out = NULL;
 	char *err = NULL;
