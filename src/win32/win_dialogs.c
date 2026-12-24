@@ -2388,6 +2388,11 @@ void win_settings_refresh(const struct win_settings_info *info)
 	InvalidateRect(swin->hwnd, NULL, FALSE);
 }
 
+bool win_settings_is_open(void)
+{
+	return swin != NULL && swin->hwnd != NULL && IsWindow(swin->hwnd);
+}
+
 void win_settings_close(void)
 {
 	if (swin && swin->hwnd)

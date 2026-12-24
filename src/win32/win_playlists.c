@@ -191,7 +191,7 @@ void win_playlists_load(struct win_playlist_store *store)
 					_snwprintf(pl->id, 48, L"%ls", wid);
 					pl->id[47] = L'\0';
 					sanitize_field(pl->name, 128, wname);
-					if (wcov) {
+					if (win_is_safe_basename(wcov)) {
 						_snwprintf(pl->cover_file, 256,
 							   L"%ls", wcov);
 						pl->cover_file[255] = L'\0';
@@ -275,7 +275,7 @@ static void delete_cover_if_unused(const struct win_playlist_store *store,
 	wchar_t full[WIN_PATH_CAP];
 	int i;
 
-	if (!cover_file || !*cover_file)
+	if (!win_is_safe_basename(cover_file))
 		return;
 	for (i = 0; i < store->count; ++i) {
 		if (i == skip_idx)
@@ -383,7 +383,7 @@ bool win_playlists_cover_path(const struct win_playlist *pl, wchar_t *out,
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t full[WIN_PATH_CAP];
 
-	if (!pl || !pl->cover_file[0] || !out || cap == 0)
+	if (!pl || !win_is_safe_basename(pl->cover_file) || !out || cap == 0)
 		return false;
 	out[0] = L'\0';
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))

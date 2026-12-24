@@ -218,6 +218,18 @@ void win_draw_text(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
 		   DWRITE_TEXT_ALIGNMENT align);
 
 /*
+ * win_draw_text_over_wp - 在壁纸上方绘制带柔和对比度阴影的高可读性文字
+ * @rt / @br / @fmt / @text / @rc / @color / @align: 同 win_draw_text
+ * @with_shadow: true 时绘制轻柔背光/投影防止高亮壁纸冲淡文字
+ * @dark_mode:   true 深色模式（投暗影），false 浅色模式（投柔白光晕）
+ */
+void win_draw_text_over_wp(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
+			   IDWriteTextFormat *fmt, const wchar_t *text,
+			   D2D1_RECT_F rc, D2D1_COLOR_F color,
+			   DWRITE_TEXT_ALIGNMENT align,
+			   bool with_shadow, bool dark_mode);
+
+/*
  * win_draw_cover_bitmap - 按 CSS cover + center 规则铺满绘制壁纸位图
  */
 void win_draw_cover_bitmap(ID2D1HwndRenderTarget *rt, ID2D1Bitmap *bmp,

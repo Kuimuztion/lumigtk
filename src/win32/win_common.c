@@ -702,7 +702,8 @@ static void deref_symlink_path(wchar_t *path, size_t cap)
 					wlen = sub_len / sizeof(wchar_t);
 				}
 			}
-			if (src && wlen > 0 && wlen < cap) {
+			if (src && wlen > 0 && wlen < cap &&
+			    wlen < WIN_PATH_CAP) {
 				wchar_t target[WIN_PATH_CAP];
 
 				wmemcpy(target, src, wlen);
@@ -849,7 +850,8 @@ static void feed_lines(struct cbuf *line, const char *chunk, size_t n,
 				line->len = 0;
 				line->data[0] = '\0';
 			}
-		} else {
+		} else if (line->len < 16384) {
+			/* 限制单行缓冲上限 16 KB，防止无换行异常输出触发 OOM */
 			cbuf_append(line, &c, 1);
 		}
 	}
@@ -862,7 +864,11 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	HANDLE rpipe = NULL;
 	HANDLE wpipe = NULL;
 	HANDLE job = NULL;
-	STARTUPINFOW si = { 0 };
+	STARTUPINFOEXW siex = { 0 };
+	LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+	SIZE_T attr_sz = 0;
+	HANDLE inherit_list[1];
+	DWORD create_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
 	PROCESS_INFORMATION pi = { 0 };
 	wchar_t *cmdline = NULL;
 	wchar_t *fresh_path = NULL;
@@ -891,16 +897,42 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	    resolve_executable(argv[0], fresh_path, resolved_exe, WIN_PATH_CAP))
 		app_name = resolved_exe;
 
-	si.cb = sizeof(si);
-	si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-	si.wShowWindow = SW_HIDE;
-	si.hStdOutput = wpipe;
-	si.hStdError = wpipe;
-	si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+	siex.StartupInfo.cb = sizeof(siex.StartupInfo);
+	siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+	siex.StartupInfo.wShowWindow = SW_HIDE;
+	siex.StartupInfo.hStdOutput = wpipe;
+	siex.StartupInfo.hStdError = wpipe;
+	siex.StartupInfo.hStdInput = NULL;
+
+	/* 仅显式继承当前子进程的 wpipe，消除多线程并发 CreateProcessW 管道句柄泄漏死锁 */
+	InitializeProcThreadAttributeList(NULL, 1, 0, &attr_sz);
+	if (attr_sz > 0) {
+		attr_list = malloc(attr_sz);
+		if (attr_list &&
+		    InitializeProcThreadAttributeList(attr_list, 1, 0,
+						      &attr_sz)) {
+			inherit_list[0] = wpipe;
+			if (UpdateProcThreadAttribute(
+				    attr_list, 0,
+				    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+				    inherit_list, sizeof(inherit_list),
+				    NULL, NULL)) {
+				siex.StartupInfo.cb = sizeof(siex);
+				siex.lpAttributeList = attr_list;
+				create_flags |= EXTENDED_STARTUPINFO_PRESENT;
+			} else {
+				DeleteProcThreadAttributeList(attr_list);
+				free(attr_list);
+				attr_list = NULL;
+			}
+		} else {
+			free(attr_list);
+			attr_list = NULL;
+		}
+	}
 
 	if (!CreateProcessW(app_name, cmdline, NULL, NULL, TRUE,
-			    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-			    env, NULL, &si, &pi)) {
+			    create_flags, env, NULL, &siex.StartupInfo, &pi)) {
 		DWORD gle = GetLastError();
 		char *tool_u8 = argv[0] ? win_wide_to_utf8(argv[0]) : NULL;
 		char err[256];
@@ -991,7 +1023,11 @@ static bool spawn_and_read(const wchar_t *const *argv, win_line_fn on_line,
 	CloseHandle(pi.hThread);
 	CloseHandle(pi.hProcess);
 out_pipes:
-	/* 统一释放管道句柄与临时内存 */
+	/* 统一释放管道句柄、属性列表与临时内存 */
+	if (attr_list) {
+		DeleteProcThreadAttributeList(attr_list);
+		free(attr_list);
+	}
 	if (wpipe)
 		CloseHandle(wpipe);
 	CloseHandle(rpipe);
@@ -1029,6 +1065,21 @@ bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 }
 
 /* ---------- 多格式音频、Cookies 与临时缓存管理 ---------- */
+
+bool win_is_safe_basename(const wchar_t *name)
+{
+	const wchar_t *p;
+
+	if (!name || !*name)
+		return false;
+	if (wcscmp(name, L".") == 0 || wcscmp(name, L"..") == 0)
+		return false;
+	for (p = name; *p; ++p) {
+		if (*p < 0x20 || *p == L'/' || *p == L'\\' || *p == L':')
+			return false;
+	}
+	return true;
+}
 
 bool win_is_supported_audio(const wchar_t *name)
 {

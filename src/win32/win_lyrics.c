@@ -52,14 +52,26 @@ static bool managed_lrc_path(const wchar_t *track_fname, wchar_t *out,
 {
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t stem[WIN_PATH_CAP];
+	wchar_t safe[WIN_PATH_CAP];
+	const wchar_t *s1;
+	const wchar_t *s2;
+	const wchar_t *base;
 	int n;
 
 	if (!track_fname || !*track_fname || !win_lyrics_dir(dir, WIN_PATH_CAP))
 		return false;
-	extract_stem(track_fname, stem, WIN_PATH_CAP);
-	if (!stem[0])
+	base = track_fname;
+	s1 = wcsrchr(track_fname, L'\\');
+	s2 = wcsrchr(track_fname, L'/');
+	if (s1 && s1 + 1 > base)
+		base = s1 + 1;
+	if (s2 && s2 + 1 > base)
+		base = s2 + 1;
+	extract_stem(base, stem, WIN_PATH_CAP);
+	win_sanitize_filename(stem, safe, WIN_PATH_CAP);
+	if (!win_is_safe_basename(safe))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\%ls.lrc", dir, stem);
+	n = _snwprintf(out, cap, L"%ls\\%ls.lrc", dir, safe);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -121,15 +133,21 @@ static bool parse_lrc_tag(const char *s, int64_t *out_ms, const char **out_end)
 	++p;
 	if (!isdigit((unsigned char)*p))
 		return false;
-	while (isdigit((unsigned char)*p))
+	while (isdigit((unsigned char)*p)) {
+		if (min > 99999)
+			return false;
 		min = min * 10 + (*p++ - '0');
+	}
 	if (*p != ':')
 		return false;
 	++p;
 	if (!isdigit((unsigned char)*p))
 		return false;
-	while (isdigit((unsigned char)*p))
+	while (isdigit((unsigned char)*p)) {
+		if (sec > 999)
+			return false;
 		sec = sec * 10 + (*p++ - '0');
+	}
 	if (*p == '.' || *p == ':') {
 		++p;
 		while (isdigit((unsigned char)*p)) {
@@ -154,10 +172,18 @@ static bool parse_lrc_tag(const char *s, int64_t *out_ms, const char **out_end)
 
 static bool parse_lrc_file(const wchar_t *path, struct win_lyrics_doc *out)
 {
-	FILE *fp = _wfopen(path, L"rb");
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	FILE *fp;
 	char line[2048];
 	bool first = true;
 
+	if (!path || !GetFileAttributesExW(path, GetFileExInfoStandard, &fad) ||
+	    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		return false;
+	/* 限制单个歌词文件上限 4 MB，防异常超大文件导致高内存占用 */
+	if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow > 4U * 1024U * 1024U)
+		return false;
+	fp = _wfopen(path, L"rb");
 	if (!fp)
 		return false;
 	while (fgets(line, sizeof(line), fp)) {
@@ -276,6 +302,8 @@ bool win_lyrics_import_lrc(const wchar_t *track_fname,
 	win_lyrics_free(&test);
 	if (!managed_lrc_path(track_fname, dst, WIN_PATH_CAP))
 		return false;
+	if (_wcsicmp(src_lrc_path, dst) == 0)
+		return true;
 	return CopyFileW(src_lrc_path, dst, FALSE) != FALSE;
 }
 
@@ -318,12 +346,17 @@ static bool parse_srt_timestamp(const char *s, int64_t *out_ms)
 
 	if (sscanf(s, "%d:%d:%d,%d", &a, &b, &c, &ms) == 4 ||
 	    sscanf(s, "%d:%d:%d.%d", &a, &b, &c, &ms) == 4) {
+		if (a < 0 || b < 0 || c < 0 || ms < 0 || a > 999 || b > 59 ||
+		    c > 59 || ms > 999)
+			return false;
 		*out_ms = ((int64_t)a * 3600LL + (int64_t)b * 60LL + c) *
 			  1000LL + ms;
 		return true;
 	}
 	if (sscanf(s, "%d:%d.%d", &b, &c, &ms) == 3 ||
 	    sscanf(s, "%d:%d,%d", &b, &c, &ms) == 3) {
+		if (b < 0 || c < 0 || ms < 0 || b > 999 || c > 59 || ms > 999)
+			return false;
 		*out_ms = ((int64_t)b * 60LL + c) * 1000LL + ms;
 		return true;
 	}
@@ -548,6 +581,9 @@ static bool extract_json_synced_lyrics(const char *json, char **out_lrc)
 
 					cp = (unsigned int)strtoul(hex4, NULL, 16);
 					q += 4;
+					/* 跳过孤立 UTF-16 代理码点，避免写入非法 UTF-8 序列 */
+					if (cp >= 0xD800 && cp <= 0xDFFF)
+						continue;
 					if (cp < 0x80) {
 						buf[len++] = (char)cp;
 					} else if (cp < 0x800) {
@@ -598,7 +634,8 @@ static char *http_get_lrclib(const wchar_t *query_title)
 	_snwprintf(path, 1200, L"/api/search?q=%ls", enc);
 	path[1199] = L'\0';
 
-	h_sess = WinHttpOpen(L"LumiGTK/1.3", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+	h_sess = WinHttpOpen(L"LumiGTK/" WIN_APP_VERSION,
+			     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
 			     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!h_sess)
 		return NULL;

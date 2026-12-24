@@ -80,6 +80,10 @@ static void write_escaped_keyfile(FILE *fp, const char *s)
 	for (; *s; ++s) {
 		if (*s == '\\')
 			fputs("\\\\", fp);
+		else if (*s == '\n')
+			fputs("\\n", fp);
+		else if (*s == '\r')
+			fputs("\\r", fp);
 		else
 			fputc(*s, fp);
 	}
@@ -284,6 +288,7 @@ void win_settings_save(const struct win_settings *s)
 	if (!settings_path(path, WIN_PATH_CAP))
 		return;
 	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
 		return;
@@ -650,8 +655,8 @@ bool win_decode_wallpaper(const wchar_t *path, uint32_t max_dim,
 	}
 
 	hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
-	if (FAILED(hr) || w == 0 || h == 0) {
-		/* 尺寸非法：释放帧 */
+	if (FAILED(hr) || w == 0 || h == 0 || w > 16384 || h > 16384) {
+		/* 尺寸非法或过大：防御图片解压炸弹 OOM */
 		goto out_frame;
 	}
 

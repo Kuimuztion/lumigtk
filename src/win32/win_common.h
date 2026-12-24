@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #define WIN_APP_NAME		L"lumigtk"
+#define WIN_APP_VERSION		L"1.3.2"
 #define WIN_PATH_CAP		1024
 
 /*
@@ -81,6 +82,11 @@ uint64_t win_temp_cache_bytes(void);
  * 返回值: 实际释放的字节总数。
  */
 uint64_t win_clear_temp_cache(void);
+
+/*
+ * win_is_safe_basename - 校验为严格单段安全文件名（拒绝空串、. / ..、分隔符、冒号与控制字符）
+ */
+bool win_is_safe_basename(const wchar_t *name);
 
 /*
  * win_is_supported_audio - 判断文件名扩展名是否为受支持的音频格式

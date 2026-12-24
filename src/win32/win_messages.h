@@ -42,5 +42,6 @@
 #define WM_APP_SMTC_CMD			(WM_APP + 12)
 #define WM_APP_TRAY_ICON		(WM_APP + 13)
 #define WM_APP_THUMB_READY		(WM_APP + 14)
+#define WM_APP_LOCAL_IMPORT_DONE	(WM_APP + 15)
 
 #endif /* LUMIGTK_WIN_MESSAGES_H */

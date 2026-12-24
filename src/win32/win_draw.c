@@ -329,6 +329,40 @@ void win_draw_text(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
 				       DWRITE_MEASURING_MODE_NATURAL);
 }
 
+void win_draw_text_over_wp(ID2D1HwndRenderTarget *rt, ID2D1SolidColorBrush *br,
+			   IDWriteTextFormat *fmt, const wchar_t *text,
+			   D2D1_RECT_F rc, D2D1_COLOR_F color,
+			   DWRITE_TEXT_ALIGNMENT align,
+			   bool with_shadow, bool dark_mode)
+{
+	UINT32 len;
+
+	if (!text || !*text)
+		return;
+	len = (UINT32)wcslen(text);
+	IDWriteTextFormat_SetTextAlignment(fmt, align);
+	if (with_shadow) {
+		D2D1_RECT_F sh = {
+			rc.left, rc.top + 1.2f,
+			rc.right, rc.bottom + 1.2f,
+		};
+		D2D1_COLOR_F scol = dark_mode
+			? (D2D1_COLOR_F){ 0.0f, 0.0f, 0.0f, 0.62f * color.a }
+			: (D2D1_COLOR_F){ 1.0f, 1.0f, 1.0f, 0.72f * color.a };
+
+		ID2D1SolidColorBrush_SetColor(br, &scol);
+		ID2D1HwndRenderTarget_DrawText(rt, text, len, fmt, &sh,
+					       (ID2D1Brush *)br,
+					       D2D1_DRAW_TEXT_OPTIONS_CLIP,
+					       DWRITE_MEASURING_MODE_NATURAL);
+	}
+	ID2D1SolidColorBrush_SetColor(br, &color);
+	ID2D1HwndRenderTarget_DrawText(rt, text, len, fmt, &rc,
+				       (ID2D1Brush *)br,
+				       D2D1_DRAW_TEXT_OPTIONS_CLIP,
+				       DWRITE_MEASURING_MODE_NATURAL);
+}
+
 void win_draw_cover_bitmap(ID2D1HwndRenderTarget *rt, ID2D1Bitmap *bmp,
 			   uint32_t bw, uint32_t bh, float dw, float dh)
 {

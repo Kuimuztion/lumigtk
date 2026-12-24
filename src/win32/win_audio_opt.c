@@ -52,6 +52,15 @@ void win_audio_opt_set_bitrate(int kbps)
 	InterlockedExchange(&g_bitrate_kbps, kbps);
 }
 
+int win_audio_opt_get_bitrate(void)
+{
+	LONG br = InterlockedCompareExchange(&g_bitrate_kbps, 0, 0);
+
+	if (br != 128 && br != 192 && br != 256)
+		return 128;
+	return (int)br;
+}
+
 static BOOL CALLBACK init_state_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
 	(void)once;
@@ -345,6 +354,36 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 	return true;
 }
 
+bool win_audio_opt_remux_m4a_cancelable(const wchar_t *src_path,
+					const wchar_t *dst_path,
+					char **err_out)
+{
+	const wchar_t *argv[] = {
+		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error",
+		L"-nostdin", L"-y", L"-i", src_path,
+		L"-map", L"0:a:0", L"-vn", L"-c:a", L"copy",
+		L"-movflags", L"+faststart", dst_path, NULL,
+	};
+	char *out = NULL;
+	uint64_t out_sz = 0;
+	bool ok;
+
+	if (!src_path || !*src_path || !dst_path || !*dst_path)
+		return false;
+	ok = win_run_command_cancelable(argv, &out);
+	if (!ok || !get_file_stat(dst_path, &out_sz, NULL) ||
+	    out_sz < OPT_MIN_VALID_BYTES) {
+		DeleteFileW(dst_path);
+		if (err_out)
+			*err_out = out;
+		else
+			free(out);
+		return false;
+	}
+	free(out);
+	return true;
+}
+
 bool win_audio_opt_encode_m4a(const wchar_t *src_path, const wchar_t *dst_path,
 			      char **err_out)
 {
@@ -516,8 +555,12 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	wchar_t dst_path[WIN_PATH_CAP];
 	const wchar_t *dot;
 	uint64_t old_sz = 0;
+	uint64_t old_mt = 0;
+	uint64_t cur_sz = 0;
+	uint64_t cur_mt = 0;
 	uint64_t new_sz = 0;
 	uint64_t new_mt = 0;
+	static volatile LONG tmp_seq;
 	bool same_path;
 
 	*out_saved = 0;
@@ -530,12 +573,12 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 		*out_busy = true;
 		return false;
 	}
-	if (!get_file_stat(src_path, &old_sz, NULL))
+	if (!get_file_stat(src_path, &old_sz, &old_mt))
 		return false;
 
-	_snwprintf(tmp_m4a, WIN_PATH_CAP, L"%ls\\opt_%08lx_%08lx.m4a",
+	_snwprintf(tmp_m4a, WIN_PATH_CAP, L"%ls\\opt_%08lx_%ld.m4a",
 		   wdir, (unsigned long)GetCurrentProcessId(),
-		   (unsigned long)GetTickCount());
+		   (long)InterlockedIncrement(&tmp_seq));
 	tmp_m4a[WIN_PATH_CAP - 1] = L'\0';
 	DeleteFileW(tmp_m4a);
 
@@ -546,10 +589,15 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 		return false;
 	}
 
-	/* 转码期间用户可能刚好开始播放该曲目，替换前二次复核 */
+	/* 转码期间用户可能播放、删除或重命名了该曲目，替换前二次复核防止复活已删曲目 */
 	if (is_currently_playing(src_path)) {
 		DeleteFileW(tmp_m4a);
 		*out_busy = true;
+		return false;
+	}
+	if (!get_file_stat(src_path, &cur_sz, &cur_mt) ||
+	    cur_sz != old_sz || cur_mt != old_mt) {
+		DeleteFileW(tmp_m4a);
 		return false;
 	}
 

@@ -237,6 +237,7 @@ struct app_state {
 	ID2D1Bitmap		*wp_bmp;
 	uint32_t		wp_w;
 	uint32_t		wp_h;
+	float			wp_luma;
 	uintptr_t		wp_req_id;
 
 	ID2D1Bitmap		*cover_bmp;
@@ -387,6 +388,10 @@ struct app_state {
 	D2D1_RECT_F		rc_min;
 	D2D1_RECT_F		rc_max;
 	D2D1_RECT_F		rc_close;
+
+	/* 首页三大封面与歌单目录内存缓存（避免 WM_PAINT 高频磁盘 syscall） */
+	wchar_t			playlists_dir_cache[WIN_PATH_CAP];
+	wchar_t			home_cover_paths[HOME_CARD_COUNT][WIN_PATH_CAP];
 
 	/* 首页三大封面卡片矩形 */
 	D2D1_RECT_F		rc_home_cards[HOME_CARD_COUNT];
@@ -763,6 +768,8 @@ static void refresh_settings_snapshot(void)
 {
 	struct win_settings_info info;
 
+	if (!win_settings_is_open())
+		return;
 	build_settings_info(&info);
 	win_settings_refresh(&info);
 }
@@ -1137,10 +1144,24 @@ static void upload_image_to_bmp(const struct win_image_buf *img,
 					   img->stride, &bp, dst);
 }
 
+static void refresh_cached_home_and_pl_paths(void)
+{
+	int c;
+
+	win_playlists_dir(g_app.playlists_dir_cache, WIN_PATH_CAP);
+	for (c = 0; c < HOME_CARD_COUNT; ++c) {
+		if (!win_home_cover_get((enum win_home_card)c,
+					g_app.home_cover_paths[c],
+					WIN_PATH_CAP))
+			g_app.home_cover_paths[c][0] = L'\0';
+	}
+}
+
 static void clear_thumb_cache(void)
 {
 	int i;
 
+	refresh_cached_home_and_pl_paths();
 	++g_app.thumb_gen;
 	g_app.thumb_inflight = 0;
 	for (i = 0; i < g_app.thumb_count; ++i) {
@@ -1268,8 +1289,12 @@ static struct thumb_slot *get_thumb_for_playlist(const struct win_playlist *pl)
 {
 	wchar_t cpath[WIN_PATH_CAP];
 
-	if (!win_playlists_cover_path(pl, cpath, WIN_PATH_CAP))
+	if (!pl || !win_is_safe_basename(pl->cover_file) ||
+	    !g_app.playlists_dir_cache[0])
 		return NULL;
+	_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls",
+		   g_app.playlists_dir_cache, pl->cover_file);
+	cpath[WIN_PATH_CAP - 1] = L'\0';
 	return get_thumb_for_path_dim(cpath, THUMB_DIM);
 }
 
@@ -1278,16 +1303,24 @@ static struct thumb_slot *get_thumb_for_home_card(enum win_home_card card)
 	wchar_t cpath[WIN_PATH_CAP];
 	int i;
 
-	if (win_home_cover_get(card, cpath, WIN_PATH_CAP))
-		return get_thumb_for_path_dim(cpath, HOME_THUMB_DIM);
+	if (card >= 0 && card < HOME_CARD_COUNT &&
+	    g_app.home_cover_paths[card][0])
+		return get_thumb_for_path_dim(g_app.home_cover_paths[card],
+					      HOME_THUMB_DIM);
 
-	/* 未自定义时智能回退至对应分区首个有效封面 */
-	if (card == HOME_CARD_PLAYLISTS) {
+	/* 未自定义时智能回退至对应分区首个有效封面（纯内存路径拼接，零磁盘 syscall） */
+	if (card == HOME_CARD_PLAYLISTS && g_app.playlists_dir_cache[0]) {
 		for (i = 0; i < g_app.playlists.count; ++i) {
-			if (win_playlists_cover_path(&g_app.playlists.items[i],
-						     cpath, WIN_PATH_CAP))
+			const wchar_t *cf =
+				g_app.playlists.items[i].cover_file;
+
+			if (win_is_safe_basename(cf)) {
+				_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls",
+					   g_app.playlists_dir_cache, cf);
+				cpath[WIN_PATH_CAP - 1] = L'\0';
 				return get_thumb_for_path_dim(cpath,
 							      HOME_THUMB_DIM);
+			}
 		}
 	} else if (card == HOME_CARD_FAVORITES) {
 		for (i = 0; i < g_app.favorites.count; ++i) {
@@ -2210,6 +2243,44 @@ static void start_import_url_range(const wchar_t *url, double start_sec,
 	}
 }
 
+struct local_imp_job {
+	HWND	hwnd;
+	wchar_t	src[WIN_PATH_CAP];
+	wchar_t	dst[WIN_PATH_CAP];
+};
+
+struct local_imp_res {
+	bool	ok;
+	wchar_t	dst[WIN_PATH_CAP];
+};
+
+static DWORD WINAPI local_import_worker(LPVOID arg)
+{
+	struct local_imp_job *job = arg;
+	struct local_imp_res *res = calloc(1, sizeof(*res));
+	HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+
+	if (res) {
+		if (CopyFileW(job->src, job->dst, FALSE)) {
+			const wchar_t *dst_fn = wcsrchr(job->dst, L'\\');
+
+			if (dst_fn)
+				win_covers_extract_embedded(job->dst,
+							    dst_fn + 1);
+			res->ok = true;
+			_snwprintf(res->dst, WIN_PATH_CAP, L"%ls", job->dst);
+			res->dst[WIN_PATH_CAP - 1] = L'\0';
+		}
+		if (!PostMessageW(job->hwnd, WM_APP_LOCAL_IMPORT_DONE, 0,
+				  (LPARAM)res))
+			free(res);
+	}
+	if (SUCCEEDED(hr))
+		CoUninitialize();
+	free(job);
+	return 0;
+}
+
 static void do_import_local_audio(void)
 {
 	wchar_t src[WIN_PATH_CAP] = { 0 };
@@ -2222,9 +2293,10 @@ static void do_import_local_audio(void)
 	const wchar_t *fname;
 	const wchar_t *dot;
 	const wchar_t *ext;
-	const wchar_t *dst_fn;
 	size_t dir_len;
 	int idx;
+	struct local_imp_job *job;
+	HANDLE th;
 
 	if (!win_pick_local_audio(g_app.hwnd, src, WIN_PATH_CAP))
 		return;
@@ -2263,19 +2335,24 @@ static void do_import_local_audio(void)
 		_snwprintf(clean, WIN_PATH_CAP, L"audio");
 
 	win_unique_audio_path(dir, clean, ext, dst, WIN_PATH_CAP);
-	if (!CopyFileW(src, dst, FALSE)) {
+	job = calloc(1, sizeof(*job));
+	if (!job) {
 		set_status(L"导入本地音频失败");
 		return;
 	}
-	dst_fn = wcsrchr(dst, L'\\');
-	if (dst_fn)
-		win_covers_extract_embedded(dst, dst_fn + 1);
-	scan_library();
-	idx = find_track(dst);
-	if (g_app.cfg.autoplay_import && idx >= 0)
-		play_track(idx);
-	set_status(L"已导入本地音频");
-	maybe_start_optimization();
+	job->hwnd = g_app.hwnd;
+	_snwprintf(job->src, WIN_PATH_CAP, L"%ls", src);
+	job->src[WIN_PATH_CAP - 1] = L'\0';
+	_snwprintf(job->dst, WIN_PATH_CAP, L"%ls", dst);
+	job->dst[WIN_PATH_CAP - 1] = L'\0';
+	set_status(L"正在导入本地音频…");
+	th = CreateThread(NULL, 0, local_import_worker, job, 0, NULL);
+	if (th) {
+		CloseHandle(th);
+	} else {
+		free(job);
+		set_status(L"无法启动本地导入线程");
+	}
 }
 
 static void open_import_dialog_flow(void)
@@ -2299,38 +2376,6 @@ static void open_import_dialog_flow(void)
 		return;
 	}
 	start_import_url_range(url, start_sec, end_sec);
-	free(url);
-}
-
-static void start_import_from_clipboard(bool fallback_dialog)
-{
-	HANDLE hdata;
-	const wchar_t *clip;
-	wchar_t *url = NULL;
-
-	if (g_app.importing) {
-		set_status(L"已有导入任务在进行中");
-		return;
-	}
-	if (OpenClipboard(g_app.hwnd)) {
-		hdata = GetClipboardData(CF_UNICODETEXT);
-		if (hdata) {
-			clip = GlobalLock(hdata);
-			if (clip) {
-				url = win_importer_extract_url(clip);
-				GlobalUnlock(hdata);
-			}
-		}
-		CloseClipboard();
-	}
-	if (!url) {
-		if (fallback_dialog)
-			open_import_dialog_flow();
-		else
-			set_status(L"剪贴板中没有受支持的链接（B 站 / 抖音 / 快手）");
-		return;
-	}
-	start_import_url_range(url, -1.0, -1.0);
 	free(url);
 }
 
@@ -3000,12 +3045,20 @@ static void compute_normal_layout(float w, float h)
 					     w - pad * 2.0f - 36.0f, 22.0f);
 		y += 28.0f;
 	}
-	g_app.rc_status_badge = win_d2d_rect(
-		g_app.rc_bottom.right - 18.0f - 170.0f, y, 170.0f, 22.0f);
-	g_app.rc_status = win_d2d_rect(
-		g_app.rc_bottom.left + 18.0f, y,
-		(g_app.rc_status_badge.left - (g_app.rc_bottom.left + 18.0f)) -
-		8.0f, 22.0f);
+	{
+		bool has_badge = fabs(g_app.cfg.playback_speed - 1.0) > 0.01 ||
+				 g_app.sleep_remaining_sec > 0;
+		float badge_w = has_badge ? 170.0f : 0.0f;
+
+		g_app.rc_status_badge = win_d2d_rect(
+			g_app.rc_bottom.right - 18.0f - badge_w, y,
+			badge_w, 22.0f);
+		g_app.rc_status = win_d2d_rect(
+			g_app.rc_bottom.left + 18.0f, y,
+			(g_app.rc_status_badge.left -
+			 (g_app.rc_bottom.left + 18.0f)) -
+			(has_badge ? 8.0f : 0.0f), 22.0f);
+	}
 
 	menu_x = g_app.rc_mode.left;
 	if (menu_x + menu_w > w - pad)
@@ -3293,19 +3346,23 @@ static void paint_titlebar(bool for_now_playing)
 		win_draw_icon_back(g_app.rt, &g_app.gfx, g_app.br, bic,
 				   g_app.pal.on_surface);
 		btx.left += 32.0f;
-		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_label,
-			      blbl, btx, g_app.pal.on_surface,
-			      DWRITE_TEXT_ALIGNMENT_LEADING);
+		win_draw_text_over_wp(g_app.rt, g_app.br, g_app.gfx.fmt_label,
+				      blbl, btx, g_app.pal.on_surface,
+				      DWRITE_TEXT_ALIGNMENT_LEADING,
+				      g_app.wp_bmp != NULL,
+				      g_app.cfg.mode == WIN_THEME_DARK);
 	} else {
 		win_draw_circle_fill(g_app.rt, g_app.br, g_app.rc_brand_icon,
 				     g_app.pal.primary_container);
 		win_draw_icon_note(g_app.rt, &g_app.gfx, g_app.br,
 				   g_app.rc_brand_icon,
 				   g_app.pal.on_primary_container);
-		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_header,
-			      L"LumiGTK", g_app.rc_brand_text,
-			      g_app.pal.on_surface,
-			      DWRITE_TEXT_ALIGNMENT_LEADING);
+		win_draw_text_over_wp(g_app.rt, g_app.br, g_app.gfx.fmt_header,
+				      L"LumiGTK", g_app.rc_brand_text,
+				      g_app.pal.on_surface,
+				      DWRITE_TEXT_ALIGNMENT_LEADING,
+				      g_app.wp_bmp != NULL,
+				      g_app.cfg.mode == WIN_THEME_DARK);
 	}
 
 	/* 窗口置顶圆形按钮 */
@@ -3325,21 +3382,27 @@ static void paint_titlebar(bool for_now_playing)
 				  g_app.cfg.always_on_top, pfg);
 	}
 
-	win_draw_pill_fill(g_app.rt, g_app.br, imp_rc, g_app.pal.primary);
-	if (imp_prs)
-		win_draw_pill_fill(g_app.rt, g_app.br, imp_rc,
-				   g_app.pal.state_primary_press);
-	else if (g_app.hover_kind == HIT_IMPORT)
-		win_draw_pill_fill(g_app.rt, g_app.br, imp_rc,
-				   g_app.pal.state_primary_hover);
-	paint_ripples_for_rect(g_app.rc_import);
-	win_draw_icon_import(g_app.rt, &g_app.gfx, g_app.br, imp_ic,
-			     g_app.pal.on_primary);
-	imp_tx.left += 24.0f;
-	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_label,
-		      g_app.importing ? L"取消" : L"导入",
-		      imp_tx, g_app.pal.on_primary,
-		      DWRITE_TEXT_ALIGNMENT_CENTER);
+	{
+		D2D1_COLOR_F imp_bg = g_app.importing ? g_app.pal.error
+						      : g_app.pal.primary;
+		D2D1_COLOR_F imp_fg = g_app.importing ? g_app.pal.on_error
+						      : g_app.pal.on_primary;
+
+		win_draw_pill_fill(g_app.rt, g_app.br, imp_rc, imp_bg);
+		if (imp_prs)
+			win_draw_pill_fill(g_app.rt, g_app.br, imp_rc,
+					   g_app.pal.state_primary_press);
+		else if (g_app.hover_kind == HIT_IMPORT)
+			win_draw_pill_fill(g_app.rt, g_app.br, imp_rc,
+					   g_app.pal.state_primary_hover);
+		paint_ripples_for_rect(g_app.rc_import);
+		win_draw_icon_import(g_app.rt, &g_app.gfx, g_app.br, imp_ic,
+				     imp_fg);
+		imp_tx.left += 24.0f;
+		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_label,
+			      g_app.importing ? L"取消" : L"导入",
+			      imp_tx, imp_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+	}
 
 	paint_caption_circle(g_app.rc_min, HIT_MIN, WIN_CAP_MIN, maxd);
 	paint_caption_circle(g_app.rc_max, HIT_MAX, WIN_CAP_MAX, maxd);
@@ -3586,8 +3649,12 @@ static void paint_track_row(int vis_i, int real_i, int cur, float ry, float rw)
 
 	trc.left = av_rc.right + 12.0f;
 	trc.right = more_rc.left - 8.0f;
-	win_draw_text(g_app.rt, g_app.br, fmt, g_app.tracks[real_i].title, trc,
-		      fg, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text_over_wp(g_app.rt, g_app.br, fmt,
+			      g_app.tracks[real_i].title, trc, fg,
+			      DWRITE_TEXT_ALIGNMENT_LEADING,
+			      g_app.wp_bmp != NULL && real_i != cur &&
+			      !dragging_me,
+			      g_app.cfg.mode == WIN_THEME_DARK);
 
 	if (more_hov)
 		win_draw_circle_fill(g_app.rt, g_app.br, more_rc,
@@ -3884,15 +3951,21 @@ static void paint_playlists_page(void)
 					      (rc_cov.right + 22.0f), 24.0f);
 			t_sub = win_d2d_rect(t_name.left, rc_c.top + 38.0f,
 					     t_name.right - t_name.left, 20.0f);
-			win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_title,
-				      g_app.playlists.items[i].name, t_name,
-				      g_app.pal.on_surface,
-				      DWRITE_TEXT_ALIGNMENT_LEADING);
+			win_draw_text_over_wp(g_app.rt, g_app.br,
+					      g_app.gfx.fmt_title,
+					      g_app.playlists.items[i].name,
+					      t_name, g_app.pal.on_surface,
+					      DWRITE_TEXT_ALIGNMENT_LEADING,
+					      g_app.wp_bmp != NULL,
+					      g_app.cfg.mode == WIN_THEME_DARK);
 			_snwprintf(buf, 160, L"%d 首曲目",
 				   g_app.playlists.items[i].track_count);
-			win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_small,
-				      buf, t_sub, g_app.pal.on_surface_variant,
-				      DWRITE_TEXT_ALIGNMENT_LEADING);
+			win_draw_text_over_wp(g_app.rt, g_app.br,
+					      g_app.gfx.fmt_label, buf, t_sub,
+					      g_app.pal.on_surface_variant,
+					      DWRITE_TEXT_ALIGNMENT_LEADING,
+					      g_app.wp_bmp != NULL,
+					      g_app.cfg.mode == WIN_THEME_DARK);
 
 			if (more_hov)
 				win_draw_circle_fill(g_app.rt, g_app.br,
@@ -3941,13 +4014,18 @@ static void paint_playlists_page(void)
 				win_rect_scale(g_app.rc_pl_hdr_cover, 1.08f),
 				2.0f, g_app.pal.primary);
 
-		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_headline,
-			      pl->name, t_name, g_app.pal.on_surface,
-			      DWRITE_TEXT_ALIGNMENT_LEADING);
+		win_draw_text_over_wp(g_app.rt, g_app.br,
+				      g_app.gfx.fmt_headline, pl->name, t_name,
+				      g_app.pal.on_surface,
+				      DWRITE_TEXT_ALIGNMENT_LEADING,
+				      g_app.wp_bmp != NULL,
+				      g_app.cfg.mode == WIN_THEME_DARK);
 		_snwprintf(buf, 160, L"共 %d 首曲目", g_app.vis_count);
-		win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_small, buf,
-			      t_sub, g_app.pal.on_surface_variant,
-			      DWRITE_TEXT_ALIGNMENT_LEADING);
+		win_draw_text_over_wp(g_app.rt, g_app.br, g_app.gfx.fmt_label,
+				      buf, t_sub, g_app.pal.on_surface_variant,
+				      DWRITE_TEXT_ALIGNMENT_LEADING,
+				      g_app.wp_bmp != NULL,
+				      g_app.cfg.mode == WIN_THEME_DARK);
 
 		win_draw_pill_fill(g_app.rt, g_app.br, g_app.rc_pl_hdr_play,
 				   g_app.pal.primary);
@@ -4136,9 +4214,11 @@ static void paint_bottom_panel(void)
 				 g_app.cover_h, g_app.rc_bottom_cover,
 				 0.0f, &g_app.pal);
 
-	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_title, now_title,
-		      g_app.rc_title, g_app.pal.on_surface,
-		      DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text_over_wp(g_app.rt, g_app.br, g_app.gfx.fmt_title,
+			      now_title, g_app.rc_title, g_app.pal.on_surface,
+			      DWRITE_TEXT_ALIGNMENT_LEADING,
+			      g_app.wp_bmp != NULL,
+			      g_app.cfg.mode == WIN_THEME_DARK);
 
 	if (g_app.seek_dragging) {
 		frac = g_app.seek_drag_frac;
@@ -4150,9 +4230,11 @@ static void paint_bottom_panel(void)
 	format_mmss(a, 16, show_pos);
 	format_mmss(b, 16, g_app.last_dur);
 	_snwprintf(tbuf, 40, L"%ls / %ls", a, b);
-	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_mono, tbuf,
-		      g_app.rc_time, g_app.pal.on_surface_variant,
-		      DWRITE_TEXT_ALIGNMENT_TRAILING);
+	win_draw_text_over_wp(g_app.rt, g_app.br, g_app.gfx.fmt_mono, tbuf,
+			      g_app.rc_time, g_app.pal.on_surface_variant,
+			      DWRITE_TEXT_ALIGNMENT_TRAILING,
+			      g_app.wp_bmp != NULL,
+			      g_app.cfg.mode == WIN_THEME_DARK);
 
 	win_draw_wavy_scrubber(
 		g_app.rt, &g_app.gfx, g_app.br, g_app.rc_seek, frac,
@@ -4203,9 +4285,14 @@ static void paint_bottom_panel(void)
 		win_draw_pill_fill(g_app.rt, g_app.br, hrc,
 				   g_app.pal.state_hover);
 	}
-	win_draw_text(g_app.rt, g_app.br, g_app.gfx.fmt_small, status_text,
-		      g_app.rc_status, status_col,
-		      DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text_over_wp(
+		g_app.rt, g_app.br,
+		(status_text == line_buf) ? g_app.gfx.fmt_label
+					  : g_app.gfx.fmt_small,
+		status_text, g_app.rc_status, status_col,
+		DWRITE_TEXT_ALIGNMENT_LEADING,
+		g_app.wp_bmp != NULL,
+		g_app.cfg.mode == WIN_THEME_DARK);
 
 	if (fabs(g_app.cfg.playback_speed - 1.0) > 0.01 &&
 	    g_app.sleep_remaining_sec > 0) {
@@ -5001,10 +5088,36 @@ static void paint_normal_scene(void)
 	slide.dx = dx;
 
 	g_app.pal = g_app.pal_base;
-	if (g_app.wp_bmp)
+	if (g_app.wp_bmp) {
+		D2D1_RECT_F full = win_d2d_rect(0.0f, 0.0f,
+						g_app.win_w, g_app.win_h);
+		D2D1_COLOR_F scrim = g_app.pal.surface;
+		bool dark = g_app.cfg.mode == WIN_THEME_DARK;
+		float inv_a = 1.0f - (float)g_app.cfg.panel_alpha;
+		float a = 0.54f - inv_a * 0.40f;
+		float boost = 0.0f;
+
+		/* 根据壁纸平均亮度自适应补偿遮罩，杜绝高光亮色壁纸吞没字符 */
+		if (dark && g_app.wp_luma > 0.36f)
+			boost = (g_app.wp_luma - 0.36f) * 0.48f;
+		else if (!dark && g_app.wp_luma < 0.64f)
+			boost = (0.64f - g_app.wp_luma) * 0.48f;
+		if (boost > 0.24f)
+			boost = 0.24f;
+		a += boost;
+		if (a < 0.22f)
+			a = 0.22f;
+		if (a > 0.72f)
+			a = 0.72f;
+		scrim.a = a;
+
 		win_draw_cover_bitmap(g_app.rt, g_app.wp_bmp,
 				      g_app.wp_w, g_app.wp_h,
 				      g_app.win_w, g_app.win_h);
+		ID2D1SolidColorBrush_SetColor(g_app.br, &scrim);
+		ID2D1HwndRenderTarget_FillRectangle(g_app.rt, &full,
+						    (ID2D1Brush *)g_app.br);
+	}
 	paint_titlebar(false);
 
 	if (fabsf(dx) > 0.25f)
@@ -5626,7 +5739,7 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 			set_status(L"正在取消导入…");
 			return;
 		}
-		start_import_from_clipboard(true);
+		open_import_dialog_flow();
 		return;
 	case HIT_BOTTOM_COVER:
 	case HIT_STATUS_OPEN_NP:
@@ -6238,6 +6351,7 @@ static void handle_import_done(struct win_import_res *res)
 			MessageBoxW(g_app.hwnd, res->message, L"导入失败",
 				    MB_OK | MB_ICONWARNING);
 		free(res);
+		refresh_settings_snapshot();
 		InvalidateRect(g_app.hwnd, NULL, FALSE);
 		return;
 	}
@@ -6246,6 +6360,7 @@ static void handle_import_done(struct win_import_res *res)
 	if (g_app.cfg.autoplay_import && idx >= 0)
 		play_track(idx);
 	free(res);
+	refresh_settings_snapshot();
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
@@ -6293,8 +6408,9 @@ static void handle_keydown(WPARAM wp)
 		return;
 	}
 	if (wp == 'V' && (GetKeyState(VK_CONTROL) & 0x8000)) {
-		if (!g_app.search_focused && !g_app.picker_search_focused)
-			start_import_from_clipboard(false);
+		if (!g_app.search_focused && !g_app.picker_search_focused &&
+		    !g_app.importing)
+			open_import_dialog_flow();
 		return;
 	}
 	if (g_app.search_focused || g_app.picker_search_focused)
@@ -6855,6 +6971,26 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		if (lp)
 			handle_import_done((struct win_import_res *)lp);
 		return 0;
+	case WM_APP_LOCAL_IMPORT_DONE: {
+		struct local_imp_res *res = (struct local_imp_res *)lp;
+
+		if (res) {
+			if (res->ok) {
+				int idx;
+
+				scan_library();
+				idx = find_track(res->dst);
+				if (g_app.cfg.autoplay_import && idx >= 0)
+					play_track(idx);
+				set_status(L"已导入本地音频");
+				maybe_start_optimization();
+			} else {
+				set_status(L"导入本地音频失败");
+			}
+			free(res);
+		}
+		return 0;
+	}
 	case WM_APP_THUMB_READY:
 		handle_thumb_ready((uintptr_t)wp,
 				   (struct thumb_load_res *)lp);
@@ -6864,17 +7000,41 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 
 		if (img) {
 			if ((uintptr_t)wp == g_app.wp_req_id) {
+				double sum = 0.0;
+				uint32_t cnt = 0;
+
 				g_app.wp_w = img->width;
 				g_app.wp_h = img->height;
+				if (img->pixels && img->width > 0 &&
+				    img->height > 0) {
+					uint32_t step = (img->width * img->height) /
+							4096;
+					uint32_t i;
+					uint32_t total = img->width * img->height;
+
+					if (step < 1)
+						step = 1;
+					for (i = 0; i < total; i += step) {
+						const uint8_t *px =
+							img->pixels + i * 4;
+						double lum = (0.0722 * px[0] +
+							      0.7152 * px[1] +
+							      0.2126 * px[2]) /
+							     255.0;
+
+						sum += lum;
+						++cnt;
+					}
+				}
+				g_app.wp_luma = cnt > 0
+						? (float)(sum / (double)cnt)
+						: 0.45f;
 				upload_image_to_bmp(img, &g_app.wp_bmp);
 				InvalidateRect(hwnd, NULL, FALSE);
 			}
-			/* 上传 GPU 后立刻释放 CPU 原始像素缓冲，大幅降低常驻内存 */
+			/* 上传 GPU 后立刻释放 CPU 原始像素缓冲；不在前台强制换出工作集避免硬缺页卡顿 */
 			win_image_free(img);
 			free(img);
-			HeapCompact(GetProcessHeap(), 0);
-			SetProcessWorkingSetSize(GetCurrentProcess(),
-						 (SIZE_T)-1, (SIZE_T)-1);
 		}
 		return 0;
 	}
@@ -6919,7 +7079,6 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			win_image_free(&res->cover_img);
 			win_image_free(&res->blur_img);
 			free(res);
-			HeapCompact(GetProcessHeap(), 0);
 		}
 		return 0;
 	}
@@ -7085,6 +7244,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	(void)prev;
 	(void)cmdline;
 
+	/* 限制隐式/延迟加载 DLL 仅从 System32 搜索，防止便携目录 DLL 劫持 */
+	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
 	SetProcessDpiAwarenessContext(
 		DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -7121,6 +7283,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	win_settings_load(&g_app.cfg);
 	win_playlists_load(&g_app.playlists);
 	win_favorites_load(&g_app.favorites);
+	refresh_cached_home_and_pl_paths();
 	g_app.view = VIEW_HOME;
 	g_app.page_anim = 1.0f;
 	g_app.popup_anim = 1.0f;

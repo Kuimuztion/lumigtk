@@ -172,25 +172,9 @@ D2D1_COLOR_F win_monet_swatch_color(const int seed[3], bool dark)
 static void fill_light_roles(struct win_palette *p, double H, double pC,
 			     double sH, double sC, double tH, double tC)
 {
-	double pri_tone = 48.0;
-
-	p->on_primary = tone_color(100.0, 0.0, H, 1.0f);
-	p->primary = tone_color(pri_tone, pC, H, 1.0f);
-	/* 对高明度色相（黄/绿）微调主色亮度，确保按钮白字对比度 >= 4.5 */
-	while (win_monet_contrast_ratio(p->on_primary, p->primary) < 4.6 &&
-	       pri_tone > 34.0) {
-		pri_tone -= 2.0;
-		p->primary = tone_color(pri_tone, pC, H, 1.0f);
-	}
-	p->primary_container = tone_color(91.0, pC * 0.55, H, 1.0f);
-	p->on_primary_container = tone_color(22.0, pC, H, 1.0f);
-	p->secondary_container = tone_color(90.0, sC, sH, 1.0f);
-	p->on_secondary_container = tone_color(22.0, sC, sH, 1.0f);
-	p->tertiary = tone_color(48.0, tC, tH, 1.0f);
-	p->tertiary_container = tone_color(91.0, tC * 0.55, tH, 1.0f);
-	p->on_tertiary_container = tone_color(22.0, tC, tH, 1.0f);
-	p->error = tone_color(48.0, 0.175, 27.0, 1.0f);
-	p->on_error = tone_color(100.0, 0.0, 27.0, 1.0f);
+	double pri_tone = 44.0;
+	double fg_c = clamp_d(pC * 0.36, 0.038, 0.068);
+	double sub_c = clamp_d(pC * 0.48, 0.050, 0.086);
 
 	p->surface = tone_color(98.5, 0.011, H, 1.0f);
 	p->surface_lowest = tone_color(100.0, 0.006, H, 1.0f);
@@ -199,38 +183,62 @@ static void fill_light_roles(struct win_palette *p, double H, double pC,
 	p->surface_high = tone_color(92.5, 0.012, H, 1.0f);
 	p->surface_highest = tone_color(90.5, 0.013, H, 1.0f);
 
-	p->on_surface = tone_color(20.0, 0.014, H, 1.0f);
-	p->on_surface_variant = tone_color(40.0, 0.024, H, 1.0f);
-	p->outline = tone_color(56.0, 0.024, H, 1.0f);
-	p->outline_variant = tone_color(83.0, 0.024, H, 1.0f);
+	p->on_primary = tone_color(100.0, 0.0, H, 1.0f);
+	p->primary = tone_color(pri_tone, pC, H, 1.0f);
+	/* 同时确保主色按钮白字与浅色表面上的强调文字/歌词均满足高对比度 */
+	while ((win_monet_contrast_ratio(p->on_primary, p->primary) < 4.7 ||
+		win_monet_contrast_ratio(p->primary, p->surface_high) < 4.7) &&
+	       pri_tone > 30.0) {
+		pri_tone -= 2.0;
+		p->primary = tone_color(pri_tone, pC, H, 1.0f);
+	}
+	p->primary_container = tone_color(91.0, pC * 0.55, H, 1.0f);
+	p->on_primary_container = tone_color(20.0, pC, H, 1.0f);
+	p->secondary_container = tone_color(90.0, sC, sH, 1.0f);
+	p->on_secondary_container = tone_color(20.0, sC, sH, 1.0f);
+	p->tertiary = tone_color(44.0, tC, tH, 1.0f);
+	p->tertiary_container = tone_color(91.0, tC * 0.55, tH, 1.0f);
+	p->on_tertiary_container = tone_color(20.0, tC, tH, 1.0f);
+	p->error = tone_color(46.0, 0.175, 27.0, 1.0f);
+	p->on_error = tone_color(100.0, 0.0, 27.0, 1.0f);
+
+	/* 浅色表面配深色同色系字符（如浅绿底配深森林绿字），醒目清晰 */
+	p->on_surface = tone_color(16.0, fg_c, H, 1.0f);
+	p->on_surface_variant = tone_color(28.0, sub_c, H, 1.0f);
+	p->outline = tone_color(52.0, 0.028, H, 1.0f);
+	p->outline_variant = tone_color(80.0, 0.026, H, 1.0f);
 }
 
 static void fill_dark_roles(struct win_palette *p, double H, double pC,
 			    double sH, double sC, double tH, double tC)
 {
-	p->primary = tone_color(80.0, pC, H, 1.0f);
-	p->on_primary = tone_color(20.0, pC, H, 1.0f);
+	double fg_c = clamp_d(pC * 0.30, 0.032, 0.058);
+	double sub_c = clamp_d(pC * 0.45, 0.048, 0.082);
+
+	p->primary = tone_color(84.0, pC, H, 1.0f);
+	p->on_primary = tone_color(18.0, pC, H, 1.0f);
 	p->primary_container = tone_color(33.0, pC * 0.72, H, 1.0f);
-	p->on_primary_container = tone_color(92.0, pC * 0.45, H, 1.0f);
+	p->on_primary_container = tone_color(94.0, pC * 0.45, H, 1.0f);
 	p->secondary_container = tone_color(34.0, sC, sH, 1.0f);
-	p->on_secondary_container = tone_color(91.0, sC * 0.6, sH, 1.0f);
-	p->tertiary = tone_color(80.0, tC, tH, 1.0f);
+	p->on_secondary_container = tone_color(93.0, sC * 0.6, sH, 1.0f);
+	p->tertiary = tone_color(84.0, tC, tH, 1.0f);
 	p->tertiary_container = tone_color(34.0, tC * 0.70, tH, 1.0f);
-	p->on_tertiary_container = tone_color(92.0, tC * 0.45, tH, 1.0f);
-	p->error = tone_color(80.0, 0.145, 27.0, 1.0f);
-	p->on_error = tone_color(20.0, 0.120, 27.0, 1.0f);
+	p->on_tertiary_container = tone_color(94.0, tC * 0.45, tH, 1.0f);
+	p->error = tone_color(82.0, 0.145, 27.0, 1.0f);
+	p->on_error = tone_color(18.0, 0.120, 27.0, 1.0f);
 
-	p->surface = tone_color(15.0, 0.011, H, 1.0f);
-	p->surface_lowest = tone_color(11.0, 0.011, H, 1.0f);
-	p->surface_low = tone_color(18.0, 0.011, H, 1.0f);
-	p->surface_container = tone_color(21.0, 0.012, H, 1.0f);
-	p->surface_high = tone_color(24.5, 0.013, H, 1.0f);
-	p->surface_highest = tone_color(28.5, 0.014, H, 1.0f);
+	p->surface = tone_color(15.0, 0.015, H, 1.0f);
+	p->surface_lowest = tone_color(11.0, 0.014, H, 1.0f);
+	p->surface_low = tone_color(18.0, 0.015, H, 1.0f);
+	p->surface_container = tone_color(21.0, 0.016, H, 1.0f);
+	p->surface_high = tone_color(24.5, 0.017, H, 1.0f);
+	p->surface_highest = tone_color(28.5, 0.018, H, 1.0f);
 
-	p->on_surface = tone_color(91.0, 0.012, H, 1.0f);
-	p->on_surface_variant = tone_color(78.0, 0.024, H, 1.0f);
-	p->outline = tone_color(60.0, 0.024, H, 1.0f);
-	p->outline_variant = tone_color(36.0, 0.024, H, 1.0f);
+	/* 深色表面配明亮浅色同色系字符（如深绿底配亮浅薄荷绿字），高对比不发灰 */
+	p->on_surface = tone_color(95.0, fg_c, H, 1.0f);
+	p->on_surface_variant = tone_color(88.0, sub_c, H, 1.0f);
+	p->outline = tone_color(64.0, 0.028, H, 1.0f);
+	p->outline_variant = tone_color(38.0, 0.026, H, 1.0f);
 }
 
 void win_palette_compute(const struct win_settings *cfg,

@@ -54,6 +54,23 @@ struct win_opt_done {
 void win_audio_opt_set_bitrate(int kbps);
 
 /*
+ * win_audio_opt_get_bitrate - 读取当前 AAC 目标码率（128 / 192 / 256 kbps）
+ */
+int win_audio_opt_get_bitrate(void);
+
+/*
+ * win_audio_opt_remux_m4a_cancelable - 零重编码快速封装 AAC/M4S 音轨为 M4A
+ * @src_path: 源音频流路径（如 B 站 DASH .m4s / .m4a），非 NULL
+ * @dst_path: 目标 .m4a 路径，非 NULL
+ * @err_out:  可选错误输出缓冲（调用方 free）
+ *
+ * 返回值: true 封装成功且产物有效；false 失败（调用方可回退重编码）。
+ */
+bool win_audio_opt_remux_m4a_cancelable(const wchar_t *src_path,
+					const wchar_t *dst_path,
+					char **err_out);
+
+/*
  * win_audio_opt_encode_m4a - 使用 ffmpeg 将任意音视频源转码为高压缩比 M4A
  * @src_path: 源文件路径（音频或视频），非 NULL
  * @dst_path: 目标 .m4a 路径，非 NULL

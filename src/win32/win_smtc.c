@@ -156,7 +156,9 @@ static bool load_combase_procs(void)
 
 	if (g_ro_get_factory)
 		return true;
-	g_combase = LoadLibraryW(L"combase.dll");
+	/* 强制仅从 System32 加载系统 combase.dll，封堵当前目录 DLL 劫持 */
+	g_combase = LoadLibraryExW(L"combase.dll", NULL,
+				   LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (!g_combase)
 		return false;
 	p1 = GetProcAddress(g_combase, "RoGetActivationFactory");
@@ -289,6 +291,14 @@ create_thumb_ref(const wchar_t *cover_path)
 			uri_buf[o++] = L'%';
 			uri_buf[o++] = L'2';
 			uri_buf[o++] = L'3';
+		} else if (*p == L'%') {
+			uri_buf[o++] = L'%';
+			uri_buf[o++] = L'2';
+			uri_buf[o++] = L'5';
+		} else if (*p == L'?') {
+			uri_buf[o++] = L'%';
+			uri_buf[o++] = L'3';
+			uri_buf[o++] = L'F';
 		} else {
 			uri_buf[o++] = *p;
 		}

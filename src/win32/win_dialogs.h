@@ -131,6 +131,11 @@ void win_settings_open(HWND owner, struct win_gfx *gfx,
 void win_settings_refresh(const struct win_settings_info *info);
 
 /*
+ * win_settings_is_open - 查询设置窗口当前是否处于打开状态
+ */
+bool win_settings_is_open(void);
+
+/*
  * win_settings_close - 若设置窗口已打开则关闭之
  */
 void win_settings_close(void);

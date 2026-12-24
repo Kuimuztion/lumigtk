@@ -181,7 +181,7 @@ static void delete_cover_file_if_unused(const struct cover_table *t,
 	wchar_t cdir[WIN_PATH_CAP];
 	wchar_t full[WIN_PATH_CAP];
 
-	if (!cfile || !*cfile)
+	if (!win_is_safe_basename(cfile))
 		return;
 	if (file_referenced_elsewhere(t, cfile, skip_idx))
 		return;
@@ -233,10 +233,10 @@ static void table_load_locked(struct cover_table *t)
 		if (wtrack && *wtrack) {
 			r = table_upsert(t, wtrack);
 			if (r) {
-				if (wauto)
+				if (win_is_safe_basename(wauto))
 					_snwprintf(r->auto_file, 256,
 						   L"%ls", wauto);
-				if (wcustom)
+				if (win_is_safe_basename(wcustom))
 					_snwprintf(r->custom_file, 256,
 						   L"%ls", wcustom);
 			}
@@ -320,7 +320,7 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 		goto out_dec;
 
 	hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
-	if (FAILED(hr) || w == 0 || h == 0)
+	if (FAILED(hr) || w == 0 || h == 0 || w > 16384 || h > 16384)
 		goto out_frame;
 
 	src = (IWICBitmapSource *)frame;
@@ -454,7 +454,7 @@ bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 	ensure_cache_locked();
 	idx = table_find(&g_cov_cache, track_fname);
 	if (idx >= 0) {
-		if (g_cov_cache.items[idx].custom_file[0]) {
+		if (win_is_safe_basename(g_cov_cache.items[idx].custom_file)) {
 			_snwprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
 				   g_cov_cache.items[idx].custom_file);
 			cand[WIN_PATH_CAP - 1] = L'\0';
@@ -466,7 +466,8 @@ bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 				found = true;
 			}
 		}
-		if (!found && g_cov_cache.items[idx].auto_file[0]) {
+		if (!found &&
+		    win_is_safe_basename(g_cov_cache.items[idx].auto_file)) {
 			_snwprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
 				   g_cov_cache.items[idx].auto_file);
 			cand[WIN_PATH_CAP - 1] = L'\0';
@@ -497,11 +498,13 @@ static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
 	if (!win_covers_dir(cdir, WIN_PATH_CAP))
 		return false;
 
+	static volatile LONG cov_seq;
 	h = fnv1a_wide_ci(track_fname);
-	_snwprintf(fname, 256, L"%ls_%016llx_%08lx.jpg",
+	_snwprintf(fname, 256, L"%ls_%016llx_%08lx_%ld.jpg",
 		   is_custom ? L"custom" : L"auto",
 		   (unsigned long long)h,
-		   (unsigned long)GetTickCount());
+		   (unsigned long)GetTickCount(),
+		   (long)InterlockedIncrement(&cov_seq));
 	fname[255] = L'\0';
 	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", cdir, fname);
 	dst[WIN_PATH_CAP - 1] = L'\0';
@@ -785,7 +788,7 @@ bool win_decode_square_cover(const wchar_t *path, uint32_t max_dim,
 		goto out_dec;
 
 	hr = IWICBitmapFrameDecode_GetSize(frame, &w, &h);
-	if (FAILED(hr) || w == 0 || h == 0)
+	if (FAILED(hr) || w == 0 || h == 0 || w > 16384 || h > 16384)
 		goto out_frame;
 
 	src = (IWICBitmapSource *)frame;
@@ -828,6 +831,9 @@ bool win_decode_square_cover(const wchar_t *path, uint32_t max_dim,
 	if (FAILED(hr))
 		goto out_conv;
 
+	if (side == 0 || side > 8192 ||
+	    (uint64_t)side * (uint64_t)side * 4ULL > 256ULL * 1024ULL * 1024ULL)
+		goto out_conv;
 	bytes = (size_t)side * (size_t)side * 4;
 	buf = malloc(bytes);
 	if (!buf)
