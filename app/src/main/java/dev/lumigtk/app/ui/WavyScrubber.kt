@@ -68,6 +68,7 @@ fun WavyScrubber(
                 label = "waveAmp",
         )
         val phase = rememberWavePhase(isPlaying || waveAmp > 0.05f)
+        val wavePath = remember { Path() }
 
         Canvas(
                 modifier = modifier
@@ -101,6 +102,7 @@ fun WavyScrubber(
                         phase = phase,
                         activeColor = activeColor,
                         inactiveColor = inactiveColor,
+                        path = wavePath,
                 )
         }
 }
@@ -192,6 +194,7 @@ private fun DrawScope.drawWavyTrack(
         phase: Float,
         activeColor: Color,
         inactiveColor: Color,
+        path: Path,
 ) {
         val pad = 8.dp.toPx()
         val cy = size.height * 0.5f
@@ -221,7 +224,7 @@ private fun DrawScope.drawWavyTrack(
         // 左侧已播波浪轨道
         val waveEnd = (hx - gap).coerceAtLeast(x0)
         if (waveEnd > x0 + 1f) {
-                drawSineSegment(x0, waveEnd, cy, waveAmpDp, phase, trackW, activeColor)
+                drawSineSegment(x0, waveEnd, cy, waveAmpDp, phase, trackW, activeColor, path)
         }
 
         // 中间 M3 Expressive 竖向胶囊手柄
@@ -243,11 +246,12 @@ private fun DrawScope.drawSineSegment(
         phase: Float,
         trackW: Float,
         color: Color,
+        path: Path,
 ) {
         val ampPx = waveAmpDp.dp.toPx()
         val freq = (2.0 * PI / 24.dp.toPx()).toFloat()
         val step = 2.dp.toPx()
-        val path = Path()
+        path.rewind()
         var x = x0
         var first = true
         while (x <= xEnd) {

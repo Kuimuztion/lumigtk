@@ -319,30 +319,35 @@ object MonetEngine {
                 alpha: Float,
                 menuA: Float,
         ): MonetPalette {
-                var priTone = 48.0
-                val onPri = toneColor(100.0, 0.0, h)
-                var pri = toneColor(priTone, pC, h)
-                // 对黄/绿等高明度色相微调主色亮度，保证白字对比度 >= 4.5
-                while (contrastRatio(onPri, pri) < 4.6 && priTone > 34.0) {
-                        priTone -= 2.0
-                        pri = toneColor(priTone, pC, h)
-                }
                 val sLow = toneColor(96.5, 0.011, h)
                 val sCon = toneColor(94.5, 0.011, h)
                 val sHi = toneColor(92.5, 0.012, h)
                 val botA = if (alpha < 0.92f) alpha + 0.06f else alpha
+                var priTone = 44.0
+                val onPri = toneColor(100.0, 0.0, h)
+                var pri = toneColor(priTone, pC, h)
+                // 同时确保按钮白字与浅色背景上的强调文本/歌词均具备高对比度
+                while ((contrastRatio(onPri, pri) < 4.7 ||
+                                contrastRatio(pri, sHi) < 4.7) &&
+                        priTone > 30.0
+                ) {
+                        priTone -= 2.0
+                        pri = toneColor(priTone, pC, h)
+                }
+                val fgC = clamp(pC * 0.36, 0.038, 0.068)
+                val subC = clamp(pC * 0.48, 0.050, 0.086)
 
                 return MonetPalette(
                         primary = pri,
                         onPrimary = onPri,
                         primaryContainer = toneColor(91.0, pC * 0.55, h),
-                        onPrimaryContainer = toneColor(22.0, pC, h),
+                        onPrimaryContainer = toneColor(20.0, pC, h),
                         secondaryContainer = toneColor(90.0, sC, sH),
-                        onSecondaryContainer = toneColor(22.0, sC, sH),
-                        tertiary = toneColor(48.0, tC, tH),
+                        onSecondaryContainer = toneColor(20.0, sC, sH),
+                        tertiary = toneColor(44.0, tC, tH),
                         tertiaryContainer = toneColor(91.0, tC * 0.55, tH),
-                        onTertiaryContainer = toneColor(22.0, tC, tH),
-                        error = toneColor(48.0, 0.175, 27.0),
+                        onTertiaryContainer = toneColor(20.0, tC, tH),
+                        error = toneColor(46.0, 0.175, 27.0),
                         onError = toneColor(100.0, 0.0, 27.0),
                         surface = toneColor(98.5, 0.011, h),
                         surfaceLowest = toneColor(100.0, 0.006, h),
@@ -350,10 +355,11 @@ object MonetEngine {
                         surfaceContainer = sCon,
                         surfaceHigh = sHi,
                         surfaceHighest = toneColor(90.5, 0.013, h),
-                        onSurface = toneColor(20.0, 0.014, h),
-                        onSurfaceVariant = toneColor(40.0, 0.024, h),
-                        outline = toneColor(56.0, 0.024, h),
-                        outlineVariant = toneColor(83.0, 0.024, h),
+                        // 浅色表面配深色同色系字符（如浅绿底配深森林绿字）
+                        onSurface = toneColor(16.0, fgC, h),
+                        onSurfaceVariant = toneColor(28.0, subC, h),
+                        outline = toneColor(52.0, 0.028, h),
+                        outlineVariant = toneColor(80.0, 0.026, h),
                         panelTitlebar = sCon.copy(alpha = alpha),
                         panelList = sLow.copy(alpha = alpha),
                         panelBottom = sHi.copy(alpha = botA),
@@ -372,33 +378,36 @@ object MonetEngine {
                 alpha: Float,
                 menuA: Float,
         ): MonetPalette {
-                val sLow = toneColor(18.0, 0.011, h)
-                val sCon = toneColor(21.0, 0.012, h)
-                val sHi = toneColor(24.5, 0.013, h)
+                val sLow = toneColor(18.0, 0.015, h)
+                val sCon = toneColor(21.0, 0.016, h)
+                val sHi = toneColor(24.5, 0.017, h)
                 val botA = if (alpha < 0.92f) alpha + 0.06f else alpha
+                val fgC = clamp(pC * 0.30, 0.032, 0.058)
+                val subC = clamp(pC * 0.45, 0.048, 0.082)
 
                 return MonetPalette(
-                        primary = toneColor(80.0, pC, h),
-                        onPrimary = toneColor(20.0, pC, h),
+                        primary = toneColor(84.0, pC, h),
+                        onPrimary = toneColor(18.0, pC, h),
                         primaryContainer = toneColor(33.0, pC * 0.72, h),
-                        onPrimaryContainer = toneColor(92.0, pC * 0.45, h),
+                        onPrimaryContainer = toneColor(94.0, pC * 0.45, h),
                         secondaryContainer = toneColor(34.0, sC, sH),
-                        onSecondaryContainer = toneColor(91.0, sC * 0.6, sH),
-                        tertiary = toneColor(80.0, tC, tH),
+                        onSecondaryContainer = toneColor(93.0, sC * 0.6, sH),
+                        tertiary = toneColor(84.0, tC, tH),
                         tertiaryContainer = toneColor(34.0, tC * 0.70, tH),
-                        onTertiaryContainer = toneColor(92.0, tC * 0.45, tH),
-                        error = toneColor(80.0, 0.145, 27.0),
-                        onError = toneColor(20.0, 0.120, 27.0),
-                        surface = toneColor(15.0, 0.011, h),
-                        surfaceLowest = toneColor(11.0, 0.011, h),
+                        onTertiaryContainer = toneColor(94.0, tC * 0.45, tH),
+                        error = toneColor(82.0, 0.145, 27.0),
+                        onError = toneColor(18.0, 0.120, 27.0),
+                        surface = toneColor(15.0, 0.015, h),
+                        surfaceLowest = toneColor(11.0, 0.014, h),
                         surfaceLow = sLow,
                         surfaceContainer = sCon,
                         surfaceHigh = sHi,
-                        surfaceHighest = toneColor(28.5, 0.014, h),
-                        onSurface = toneColor(91.0, 0.012, h),
-                        onSurfaceVariant = toneColor(78.0, 0.024, h),
-                        outline = toneColor(60.0, 0.024, h),
-                        outlineVariant = toneColor(36.0, 0.024, h),
+                        surfaceHighest = toneColor(28.5, 0.018, h),
+                        // 深色表面配明亮浅色同色系字符（如深绿底配亮浅薄荷绿字）
+                        onSurface = toneColor(95.0, fgC, h),
+                        onSurfaceVariant = toneColor(88.0, subC, h),
+                        outline = toneColor(64.0, 0.028, h),
+                        outlineVariant = toneColor(38.0, 0.026, h),
                         panelTitlebar = sCon.copy(alpha = alpha),
                         panelList = sLow.copy(alpha = alpha),
                         panelBottom = sHi.copy(alpha = botA),

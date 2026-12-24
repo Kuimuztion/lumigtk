@@ -112,6 +112,12 @@ fun PolarWavyCoverRing(
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
         val coverSize = ringSize - 40.dp
         val touchSize = ringSize + 16.dp
+        val wavePath = remember { Path() }
+        val coverFile = remember(coverPath) {
+                coverPath.takeIf { it.isNotEmpty() }
+                        ?.let(::File)
+                        ?.takeIf { it.isFile }
+        }
 
         Box(
                 contentAlignment = Alignment.Center,
@@ -151,6 +157,7 @@ fun PolarWavyCoverRing(
                                 activeColor = pal.primary,
                                 trackColor = pal.onSurface.copy(alpha = 0.22f),
                                 handleFill = pal.surfaceContainer,
+                                path = wavePath,
                         )
                 }
 
@@ -172,9 +179,9 @@ fun PolarWavyCoverRing(
                                         }
                                 },
                 ) {
-                        if (coverPath.isNotEmpty() && File(coverPath).isFile) {
+                        if (coverFile != null) {
                                 AsyncImage(
-                                        model = File(coverPath),
+                                        model = coverFile,
                                         contentDescription = "点击更换歌曲封面",
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
@@ -357,6 +364,7 @@ private fun DrawScope.drawPolarRing(
         activeColor: Color,
         trackColor: Color,
         handleFill: Color,
+        path: Path,
 ) {
         val cx = size.width * 0.5f
         val cy = size.height * 0.5f
@@ -396,11 +404,11 @@ private fun DrawScope.drawPolarRing(
                 )
         }
 
-        // 极坐标波浪进度弧（12 点钟方向起顺时针生长）
+        // 极坐标波浪进度弧（12 点钟方向起顺时针生长，复用 Path 零每帧分配）
         val sweepRad = (frac * 2.0 * PI).toFloat()
         val steps = (frac * 180f).toInt().coerceIn(16, 180)
         val waveFreq = 12f
-        val path = Path()
+        path.rewind()
         var endX = cx
         var endY = cy - baseR
         for (i in 0..steps) {

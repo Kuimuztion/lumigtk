@@ -317,14 +317,14 @@ class AudioOptimizer(private val context: Context) {
                         return false
                 }
                 val ext = srcFile.extension.lowercase()
-                if (ext != "m4a" && ext != "mp4") {
+                if (ext != "m4a" && ext != "mp4" && ext != "m4s") {
                         return false
                 }
                 val durUs = inFmt.getLongOrDefault(MediaFormat.KEY_DURATION, 0L)
                 if (durUs <= 500_000L) {
                         return false
                 }
-                val maxBps = (targetBitrateKbps.toLong() * 1000L) + 37_000L
+                val maxBps = (targetBitrateKbps.toLong() * 1000L) + 64_000L
                 val avgBps = (srcFile.length() * 8_000_000L) / durUs
                 return avgBps <= maxBps
         }
@@ -425,6 +425,7 @@ class AudioOptimizer(private val context: Context) {
                 }
                 val title = src.nameWithoutExtension
                 val oldSize = src.length()
+                val oldMtime = src.lastModified()
                 val tmpM4a = newTempM4aFile()
                 onProgress(
                         OptProgress(
@@ -459,6 +460,11 @@ class AudioOptimizer(private val context: Context) {
                         }
                         if (src.absolutePath == currentPlayingPath()) {
                                 return TrackOptResult(TrackOutcome.SKIPPED_BUSY)
+                        }
+                        if (!src.isFile || src.length() != oldSize ||
+                                src.lastModified() != oldMtime
+                        ) {
+                                return TrackOptResult(TrackOutcome.KEPT_ORIGINAL)
                         }
                         return finalizeOptimizedTrack(
                                 src = src,
@@ -652,9 +658,19 @@ private class TranscodeSession(
                         if (!preparePipeline()) {
                                 return false
                         }
+                        var idleTicks = 0
                         while (!encoderDone) {
+                                if (Thread.currentThread().isInterrupted) {
+                                        return false
+                                }
                                 val progressed = stepPipeline()
-                                if (!progressed && !encoderDone) {
+                                if (progressed) {
+                                        idleTicks = 0
+                                } else if (!encoderDone) {
+                                        if (++idleTicks > 5000) {
+                                                // 连续 5 秒无任何编解码进展：中止防损坏音频卡死队列
+                                                return false
+                                        }
                                         Thread.sleep(1L)
                                 }
                         }
@@ -1024,7 +1040,7 @@ private fun remuxAudioTrack(
                 val maxInput = inFmt.getIntegerOrDefault(
                         MediaFormat.KEY_MAX_INPUT_SIZE,
                         256 * 1024,
-                ).coerceAtLeast(256 * 1024)
+                ).coerceIn(256 * 1024, 4 * 1024 * 1024)
                 val buf = ByteBuffer.allocate(maxInput)
                 val info = MediaCodec.BufferInfo()
                 var lastReportMs = 0L
@@ -1132,17 +1148,37 @@ private fun isHeavyExt(ext: String): Boolean {
 }
 
 private fun moveReplace(src: File, dst: File): Boolean {
-        if (dst.exists() && !dst.delete()) {
+        // 先写至目标同分区临时文件并校验有效，再原子替换，绝不在复制成功前删除原曲目
+        val parent = dst.parentFile ?: return false
+        val staged = File(
+                parent,
+                ".${dst.name}.${UUID.randomUUID().toString().take(8)}.tmp",
+        )
+        val stagedOk = if (src.renameTo(staged)) {
+                true
+        } else {
+                runCatching {
+                        src.inputStream().use { ins ->
+                                staged.outputStream().use { out ->
+                                        ins.copyTo(out)
+                                }
+                        }
+                        staged.isFile &&
+                                staged.length() >= AudioOptimizer.MIN_VALID_BYTES
+                }.getOrDefault(false)
+        }
+        if (!stagedOk) {
+                staged.delete()
                 return false
         }
-        if (src.renameTo(dst)) {
+        if (staged.renameTo(dst)) {
+                src.delete()
                 return true
         }
-        return runCatching {
-                src.inputStream().use { ins ->
-                        dst.outputStream().use { out -> ins.copyTo(out) }
-                }
+        if (dst.exists() && dst.delete() && staged.renameTo(dst)) {
                 src.delete()
-                dst.isFile && dst.length() >= AudioOptimizer.MIN_VALID_BYTES
-        }.getOrDefault(false)
+                return true
+        }
+        staged.delete()
+        return false
 }

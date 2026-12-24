@@ -166,7 +166,9 @@ class PlaybackService : MediaSessionService() {
                                 session: MediaSession,
                                 controller: MediaSession.ControllerInfo,
                         ): MediaSession.ConnectionResult {
-                                if (controller.packageName == packageName) {
+                                if (controller.uid == android.os.Process.myUid() &&
+                                        controller.packageName == packageName
+                                ) {
                                         return super.onConnect(session, controller)
                                 }
                                 val safePlayerCmds = Player.Commands.Builder()

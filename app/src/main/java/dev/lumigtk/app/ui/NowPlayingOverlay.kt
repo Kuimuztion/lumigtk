@@ -13,7 +13,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -405,6 +407,11 @@ private fun NowPlayingBackdrop(
         pal: MonetPalette,
 ) {
         val imageBmp = remember(blurBitmap) { blurBitmap?.asImageBitmap() }
+        val wpFile = remember(wallpaperPath) {
+                wallpaperPath.takeIf { it.isNotEmpty() }
+                        ?.let(::File)
+                        ?.takeIf { it.isFile }
+        }
         if (useCoverBlur && imageBmp != null) {
                 Image(
                         bitmap = imageBmp,
@@ -412,9 +419,9 @@ private fun NowPlayingBackdrop(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                 )
-        } else if (wallpaperPath.isNotEmpty() && File(wallpaperPath).isFile) {
+        } else if (wpFile != null) {
                 AsyncImage(
-                        model = File(wallpaperPath),
+                        model = wpFile,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
@@ -587,6 +594,9 @@ private fun NowPlayingBottomDeck(
                         Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .horizontalScroll(rememberScrollState()),
                         ) {
                                 NowPlayingModePill(
                                         current = playMode,
@@ -610,6 +620,7 @@ private fun NowPlayingBottomDeck(
                                         onClearLyrics = onClearLyrics,
                                 )
                         }
+                        Spacer(Modifier.width(8.dp))
                         Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),

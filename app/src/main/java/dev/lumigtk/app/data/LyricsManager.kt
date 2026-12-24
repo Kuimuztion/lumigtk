@@ -41,20 +41,38 @@ class LyricsManager(private val context: Context) {
         fun loadLyrics(audioPath: String, trackFileName: String): List<LyricLine> {
                 val managed = managedLrcFile(trackFileName)
                 if (managed != null && managed.isFile) {
-                        val lines = parseLrcText(managed.readText(Charsets.UTF_8))
-                        if (lines.size >= 2) {
-                                return lines
+                        val txt = runCatching {
+                                managed.inputStream().use {
+                                        SafeFileOps.readTextBounded(
+                                                it,
+                                                SafeFileOps.MAX_TEXT_BYTES,
+                                        )
+                                }
+                        }.getOrNull()
+                        if (txt != null) {
+                                val lines = parseLrcText(txt)
+                                if (lines.size >= 2) {
+                                        return lines
+                                }
                         }
                 }
                 if (audioPath.isNotEmpty()) {
                         val af = File(audioPath)
                         val sidecar = File(af.parentFile, "${af.nameWithoutExtension}.lrc")
                         if (sidecar.isFile) {
-                                val lines = parseLrcText(
-                                        sidecar.readText(Charsets.UTF_8),
-                                )
-                                if (lines.size >= 2) {
-                                        return lines
+                                val txt = runCatching {
+                                        sidecar.inputStream().use {
+                                                SafeFileOps.readTextBounded(
+                                                        it,
+                                                        SafeFileOps.MAX_TEXT_BYTES,
+                                                )
+                                        }
+                                }.getOrNull()
+                                if (txt != null) {
+                                        val lines = parseLrcText(txt)
+                                        if (lines.size >= 2) {
+                                                return lines
+                                        }
                                 }
                         }
                 }
@@ -118,9 +136,15 @@ class LyricsManager(private val context: Context) {
                 if (dst.isFile || !srtFile.isFile) {
                         return false
                 }
-                val rawLines = runCatching {
-                        srtFile.readLines(Charsets.UTF_8)
+                val rawText = runCatching {
+                        srtFile.inputStream().use {
+                                SafeFileOps.readTextBounded(
+                                        it,
+                                        SafeFileOps.MAX_TEXT_BYTES,
+                                )
+                        }
                 }.getOrNull() ?: return false
+                val rawLines = rawText.lines()
                 val out = StringBuilder()
                 var curMs = -1L
                 var written = 0
@@ -209,7 +233,7 @@ class LyricsManager(private val context: Context) {
                         conn.readTimeout = 12_000
                         conn.setRequestProperty(
                                 "User-Agent",
-                                "LumiGTK/1.3.1 (https://github.com/Kuimuztion/lumigtk)",
+                                "LumiGTK/1.3.2 (https://github.com/Kuimuztion/lumigtk)",
                         )
                         if (conn.responseCode !in 200..299) {
                                 return null
@@ -286,6 +310,11 @@ class LyricsManager(private val context: Context) {
                                 val s = segs[2].trim().toLongOrNull() ?: return -1L
                                 val ms = segs[3].trim().padEnd(3, '0')
                                         .take(3).toLongOrNull() ?: 0L
+                                if (h !in 0L..999L || m !in 0L..59L ||
+                                        s !in 0L..59L || ms !in 0L..999L
+                                ) {
+                                        return -1L
+                                }
                                 ((h * 3600L + m * 60L + s) * 1000L) + ms
                         }
                         3 -> {
@@ -293,6 +322,11 @@ class LyricsManager(private val context: Context) {
                                 val s = segs[1].trim().toLongOrNull() ?: return -1L
                                 val ms = segs[2].trim().padEnd(3, '0')
                                         .take(3).toLongOrNull() ?: 0L
+                                if (m !in 0L..999L || s !in 0L..59L ||
+                                        ms !in 0L..999L
+                                ) {
+                                        return -1L
+                                }
                                 ((m * 60L + s) * 1000L) + ms
                         }
                         else -> -1L
@@ -323,6 +357,9 @@ class LyricsManager(private val context: Context) {
                                                 ?: continue
                                         val sec = m.groupValues[2].toLongOrNull()
                                                 ?: continue
+                                        if (min !in 0L..99_999L || sec !in 0L..99L) {
+                                                continue
+                                        }
                                         val fracRaw = m.groupValues[3]
                                         val ms = when (fracRaw.length) {
                                                 0 -> 0L

@@ -104,6 +104,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var savedVolume = 1.0f
         private var sleepJob: Job? = null
         private var optJob: Job? = null
+        private var importJob: Job? = null
         private var coverLoadJob: Job? = null
         private var lastSavedPosMs = 0L
         private var restoredLastPlayback = false
@@ -138,37 +139,56 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val cfg = store.load()
                 optimizer.setTargetBitrateKbps(cfg.audioBitrateKbps)
-                val tracks = library.scanTracks(store.loadTrackOrder())
-                val playlists = playlistStore.loadPlaylists()
-                val favorites = playlistStore.loadFavorites()
-                val homeCovers = playlistStore.loadHomeCovers()
-                val trackCovers = coverStore.snapshotMap()
-                nav.updateTracks(tracks)
                 nav.setPlayMode(cfg.playMode)
-                val status = if (tracks.isEmpty()) {
-                        "曲库为空，点击右上角“导入”添加音乐"
-                } else {
-                        "共 ${tracks.size} 首曲目"
-                }
                 _uiState.value = LumiUiState(
                         settings = cfg,
-                        tracks = tracks,
-                        playlists = playlists,
-                        favorites = favorites,
-                        homeCovers = homeCovers,
-                        trackCovers = trackCovers,
                         audioDirPath = library.audioDir().absolutePath,
-                        statusText = status,
+                        statusText = "正在加载曲库…",
                         hasCookies = store.hasCookies(),
                 )
-                connectMediaController()
                 startProgressTicker()
-                refreshTempCacheSize()
-                scanMissingEmbeddedCovers(tracks)
-                if (cfg.optimizeAudio) {
-                        scheduleLibraryOptimization()
+                viewModelScope.launch {
+                        val (tracks, playlists, favorites, homeCovers, trackCovers) =
+                                withContext(Dispatchers.IO) {
+                                        val tr = library.scanTracks(store.loadTrackOrder())
+                                        val pl = playlistStore.loadPlaylists()
+                                        val fv = playlistStore.loadFavorites()
+                                        val hc = playlistStore.loadHomeCovers()
+                                        val tc = coverStore.snapshotMap()
+                                        BootstrapData(tr, pl, fv, hc, tc)
+                                }
+                        nav.updateTracks(tracks)
+                        val status = if (tracks.isEmpty()) {
+                                "曲库为空，点击右上角“导入”添加音乐"
+                        } else {
+                                "共 ${tracks.size} 首曲目"
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        tracks = tracks,
+                                        playlists = playlists,
+                                        favorites = favorites,
+                                        homeCovers = homeCovers,
+                                        trackCovers = trackCovers,
+                                        statusText = status,
+                                )
+                        }
+                        connectMediaController()
+                        refreshTempCacheSize()
+                        scanMissingEmbeddedCovers(tracks)
+                        if (cfg.optimizeAudio) {
+                                scheduleLibraryOptimization()
+                        }
                 }
         }
+
+        private data class BootstrapData(
+                val tracks: List<TrackItem>,
+                val playlists: List<PlaylistItem>,
+                val favorites: List<String>,
+                val homeCovers: Map<HomeCardKind, String>,
+                val trackCovers: Map<String, String>,
+        )
 
         private fun scanMissingEmbeddedCovers(tracks: List<TrackItem>) {
                 if (tracks.isEmpty()) {
@@ -1153,15 +1173,32 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
         }
 
+        private fun scanAudioTmpBytes(deleteFiles: Boolean): Long {
+                val files = library.audioDir().listFiles() ?: return 0L
+                var total = 0L
+                for (f in files) {
+                        if (f.isFile && f.name.endsWith(".tmp")) {
+                                val sz = f.length()
+                                if (!deleteFiles || f.delete()) {
+                                        total += sz
+                                }
+                        }
+                }
+                return total
+        }
+
         /**
          * 异步刷新当前可清理临时缓存与残留孤立封面的真实总字节数。
          */
         fun refreshTempCacheSize() {
                 viewModelScope.launch {
+                        val busy = _uiState.value.importState.importing ||
+                                _uiState.value.optState.running
                         val bytes = withContext(Dispatchers.IO) {
                                 store.getTempCacheBytes() +
                                         coverStore.getOrphanBytes() +
-                                        playlistStore.getOrphanBytes()
+                                        playlistStore.getOrphanBytes() +
+                                        if (!busy) scanAudioTmpBytes(false) else 0L
                         }
                         _uiState.update { st ->
                                 if (st.tempCacheBytes == bytes) {
@@ -1177,14 +1214,21 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
          * 清理临时缓存与孤立封面文件（绝不触碰曲库、壁纸与配置），并真实回读剩余大小。
          */
         fun clearTempCache() {
+                val st = _uiState.value
+                if (st.importState.importing || st.optState.running) {
+                        setStatus("导入或音频优化进行中，请稍后再清理缓存")
+                        return
+                }
                 viewModelScope.launch {
                         val (freed, remain) = withContext(Dispatchers.IO) {
                                 val f = store.clearTempCache() +
                                         coverStore.gcOrphans() +
-                                        playlistStore.gcOrphans()
+                                        playlistStore.gcOrphans() +
+                                        scanAudioTmpBytes(true)
                                 val rem = store.getTempCacheBytes() +
                                         coverStore.getOrphanBytes() +
-                                        playlistStore.getOrphanBytes()
+                                        playlistStore.getOrphanBytes() +
+                                        scanAudioTmpBytes(false)
                                 f to rem
                         }
                         val msg = if (freed <= 0L) {
@@ -1298,28 +1342,52 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 return true
         }
 
+        fun cancelImport() {
+                if (!_uiState.value.importState.importing) {
+                        return
+                }
+                setStatus("正在取消导入…")
+                importer.cancelActive()
+                importJob?.cancel()
+        }
+
         private fun launchVideoImport(
                 url: String,
                 startSec: Double,
                 endSec: Double,
         ) {
                 updateImportProgress(0.02f, "准备解析链接", "开始导入")
-                viewModelScope.launch {
+                importJob?.cancel()
+                importJob = viewModelScope.launch {
                         val cookies = if (store.hasCookies()) {
                                 store.cookiesFile()
                         } else {
                                 null
                         }
-                        val res = importer.importUrl(
-                                rawUrl = url,
-                                audioDir = library.audioDir(),
-                                cookiesFile = cookies,
-                                startSec = startSec,
-                                endSec = endSec,
-                        ) { frac, label ->
-                                updateImportProgress(frac, label, null)
+                        try {
+                                val res = importer.importUrl(
+                                        rawUrl = url,
+                                        audioDir = library.audioDir(),
+                                        cookiesFile = cookies,
+                                        startSec = startSec,
+                                        endSec = endSec,
+                                        targetBitrateKbps = _uiState.value.settings
+                                                .audioBitrateKbps,
+                                ) { frac, label ->
+                                        updateImportProgress(frac, label, null)
+                                }
+                                finishVideoImport(res)
+                        } catch (_: kotlinx.coroutines.CancellationException) {
+                                _uiState.update {
+                                        it.copy(
+                                                importState = ImportUiState(),
+                                                statusText = "已取消导入",
+                                        )
+                                }
+                                refreshTempCacheSize()
+                        } finally {
+                                importJob = null
                         }
-                        finishVideoImport(res)
                 }
         }
 

@@ -380,4 +380,85 @@ class LumiCoreTest {
                 assertEquals(0f, clampPolarWrap(0.05f, 0.98f), 0.001f)
                 assertEquals(0.42f, clampPolarWrap(0.35f, 0.42f), 0.001f)
         }
+
+        @Test
+        fun bilibiliFastPathParsesBvidPagesAndDashAudioStreams() {
+                val ref1 = VideoImporter.parseBilibiliVideoRef(
+                        "https://www.bilibili.com/video/BV1GJ411x7h7?p=3&vd_source=xyz",
+                )
+                assertNotNull(ref1)
+                assertEquals("BV1GJ411x7h7", ref1!!.bvid)
+                assertEquals(3, ref1.page)
+                assertNull(
+                        VideoImporter.parseBilibiliVideoRef(
+                                "https://www.douyin.com/video/123456",
+                        ),
+                )
+
+                val sampleView = """
+                        {"code":0,"data":{"title":"测试\u6b4c\u66f2 \"A\"","pic":"http:\/\/i1.hdslb.com\/a.jpg","cid":1001,
+                        "pages":[{"cid":1001,"page":1},{"cid":2002,"page":2},{"cid":3003,"page":3}]}}
+                """.trimIndent()
+                assertEquals(
+                        "测试歌曲 \"A\"",
+                        VideoImporter.extractJsonString(sampleView, "title"),
+                )
+                assertEquals(
+                        "http://i1.hdslb.com/a.jpg",
+                        VideoImporter.extractJsonString(sampleView, "pic"),
+                )
+                assertEquals(1001L, VideoImporter.extractBiliCid(sampleView, 1))
+                assertEquals(3003L, VideoImporter.extractBiliCid(sampleView, 3))
+
+                val samplePlay = """
+                        {"code":0,"data":{"dash":{"audio":[
+                          {"id":30216,"bandwidth":44000,"baseUrl":"https://cdn.bilivideo.cn/low.m4s","backupUrl":["https://b1.bilivideo.cn/low.m4s"]},
+                          {"id":30232,"bandwidth":103000,"baseUrl":"https://cdn.bilivideo.cn/mid.m4s","backupUrl":["https://b1.bilivideo.cn/mid.m4s"]},
+                          {"id":30280,"bandwidth":204000,"baseUrl":"https://cdn.bilivideo.cn/hi.m4s","backupUrl":[]}
+                        ]}}}
+                """.trimIndent()
+                val streams = VideoImporter.parseBiliDashAudioStreams(samplePlay)
+                assertEquals(3, streams.size)
+                assertEquals(
+                        30232,
+                        VideoImporter.pickBestBiliStream(streams, 128)?.id,
+                )
+                assertEquals(
+                        30280,
+                        VideoImporter.pickBestBiliStream(streams, 192)?.id,
+                )
+                assertEquals(
+                        2,
+                        VideoImporter.pickBestBiliStream(streams, 128)?.urls?.size,
+                )
+        }
+
+        @Test
+        fun monetTextTokensStayTintedAndHighContrast() {
+                // 绿色主题：深色底应生成明亮浅绿字符，浅色底应生成深沉暗绿字符
+                val green = RgbColor(56, 106, 32)
+                val darkPal = MonetEngine.computePalette(
+                        LumiSettings(darkMode = true, seedColor = green),
+                )
+                val lightPal = MonetEngine.computePalette(
+                        LumiSettings(darkMode = false, seedColor = green),
+                )
+                assertTrue(
+                        MonetEngine.contrastRatio(
+                                darkPal.onSurfaceVariant,
+                                darkPal.surfaceContainer,
+                        ) >= 7.0,
+                )
+                assertTrue(
+                        MonetEngine.contrastRatio(
+                                lightPal.onSurfaceVariant,
+                                lightPal.surfaceContainer,
+                        ) >= 7.0,
+                )
+                // 绿色种子下，字符色绿色通道应高于红/蓝通道（保持同色系着色感）
+                assertTrue(darkPal.onSurfaceVariant.green > darkPal.onSurfaceVariant.red)
+                assertTrue(darkPal.onSurfaceVariant.green > darkPal.onSurfaceVariant.blue)
+                assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.red)
+                assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.blue)
+        }
 }

@@ -193,6 +193,18 @@ class SettingsStore(private val context: Context) {
                         dst.delete()
                         return null
                 }
+                // 先校验解码头确认是有效图片且尺寸合理，再替换旧壁纸
+                val checkBounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(dst.absolutePath, checkBounds)
+                if (checkBounds.outWidth <= 0 || checkBounds.outHeight <= 0 ||
+                        checkBounds.outWidth > 16384 ||
+                        checkBounds.outHeight > 16384
+                ) {
+                        dst.delete()
+                        return null
+                }
                 dir.listFiles()?.forEach { old ->
                         if (old.absolutePath != dst.absolutePath) {
                                 old.delete()

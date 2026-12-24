@@ -83,8 +83,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -92,6 +94,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -125,6 +128,7 @@ fun LumiAppScreen(
         state: LumiUiState,
         onReadClipboard: () -> String,
         onImportText: (String, Double, Double) -> Boolean,
+        onCancelImport: () -> Unit,
         onPickLocalAudio: () -> Unit,
         onPickWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
@@ -224,12 +228,8 @@ fun LumiAppScreen(
                                 onOpenSettings = { showSettings = true },
                                 onNavigateBack = onNavigateBack,
                                 onNavigate = onNavigate,
-                                onQuickImport = {
-                                        if (!onImportText(onReadClipboard(), -1.0, -1.0)) {
-                                                showImportDialog = true
-                                        }
-                                },
                                 onOpenImportDialog = { showImportDialog = true },
+                                onCancelImport = onCancelImport,
                                 onOpenHomeCardMenu = { actionHomeCard = it },
                                 onOpenNewPlaylist = { showNewPlaylistDialog = true },
                                 onOpenPlaylistMenu = { actionPlaylist = it },
@@ -498,8 +498,8 @@ private fun LumiMainScaffold(
         onOpenSettings: () -> Unit,
         onNavigateBack: () -> Unit,
         onNavigate: (AppPage, String) -> Unit,
-        onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
+        onCancelImport: () -> Unit,
         onOpenHomeCardMenu: (HomeCardKind) -> Unit,
         onOpenNewPlaylist: () -> Unit,
         onOpenPlaylistMenu: (PlaylistItem) -> Unit,
@@ -537,8 +537,8 @@ private fun LumiMainScaffold(
                                         .drawBehind {
                                                 val a = (1f - alphaProvider())
                                                         .coerceIn(0f, 0.7f)
-                                                val overlayA = (0.58f - a * 0.45f)
-                                                        .coerceIn(0.18f, 0.62f)
+                                                val overlayA = (0.62f - a * 0.42f)
+                                                        .coerceIn(0.28f, 0.70f)
                                                 drawRect(
                                                         pal.surface.copy(
                                                                 alpha = overlayA,
@@ -556,8 +556,8 @@ private fun LumiMainScaffold(
                                 importing = state.importState.importing,
                                 onOpenSettings = onOpenSettings,
                                 onNavigateBack = onNavigateBack,
-                                onQuickImport = onQuickImport,
                                 onOpenImportDialog = onOpenImportDialog,
+                                onCancelImport = onCancelImport,
                         )
 
                         // M3 Shared-Axis 页面平滑切换（首页三大封面入口 / 歌单 / 收藏 / 曲库）
@@ -659,6 +659,7 @@ private fun LumiMainScaffold(
                                 onSeekMute = onSeekMute,
                                 onSeekTo = onSeekTo,
                                 onPlayModeChange = onPlayModeChange,
+                                onCancelImport = onCancelImport,
                         )
                 }
         }
@@ -672,8 +673,8 @@ private fun TopBrandBar(
         importing: Boolean,
         onOpenSettings: () -> Unit,
         onNavigateBack: () -> Unit,
-        onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
+        onCancelImport: () -> Unit,
 ) {
         val backLabel = when (page) {
                 AppPage.PLAYLIST_DETAIL -> "返回歌单"
@@ -731,8 +732,8 @@ private fun TopBrandBar(
                         ImportActionPill(
                                 pal = pal,
                                 importing = importing,
-                                onQuickImport = onQuickImport,
                                 onOpenImportDialog = onOpenImportDialog,
+                                onCancelImport = onCancelImport,
                         )
                 }
         }
@@ -775,25 +776,20 @@ private fun BrandSettingsTrigger(
         }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ImportActionPill(
         pal: MonetPalette,
         importing: Boolean,
-        onQuickImport: () -> Unit,
         onOpenImportDialog: () -> Unit,
+        onCancelImport: () -> Unit,
 ) {
         Surface(
+                onClick = {
+                        if (importing) onCancelImport() else onOpenImportDialog()
+                },
                 shape = CircleShape,
-                color = pal.primary,
-                contentColor = pal.onPrimary,
-                modifier = Modifier
-                        .clip(CircleShape)
-                        .combinedClickable(
-                                enabled = !importing,
-                                onClick = onQuickImport,
-                                onLongClick = onOpenImportDialog,
-                        ),
+                color = if (importing) pal.error else pal.primary,
+                contentColor = if (importing) pal.onError else pal.onPrimary,
         ) {
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -804,12 +800,16 @@ private fun ImportActionPill(
                         ),
                 ) {
                         Icon(
-                                imageVector = Icons.Rounded.Download,
+                                imageVector = if (importing) {
+                                        Icons.Rounded.Close
+                                } else {
+                                        Icons.Rounded.Download
+                                },
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                         )
                         Text(
-                                text = if (importing) "导入中" else "导入",
+                                text = if (importing) "取消" else "导入",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                         )
@@ -1214,18 +1214,22 @@ private fun PlaylistDetailPage(
                                 onClick = onPickCover,
                         )
                         Column(modifier = Modifier.weight(1f)) {
+                                val shadow = wallpaperTextShadow(pal)
                                 Text(
                                         text = playlist.name,
                                         color = pal.onSurface,
                                         fontSize = 18.sp,
                                         fontWeight = FontWeight.Bold,
+                                        style = TextStyle(shadow = shadow),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                         text = "共 ${scopedTracks.size} 首曲目",
                                         color = pal.onSurfaceVariant,
-                                        fontSize = 12.sp,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = TextStyle(shadow = shadow),
                                 )
                         }
                         Box(
@@ -1729,7 +1733,12 @@ private fun TrackRow(
                         fontWeight = if (active) {
                                 FontWeight.SemiBold
                         } else {
-                                FontWeight.Normal
+                                FontWeight.Medium
+                        },
+                        style = if (!active && !isDragged) {
+                                TextStyle(shadow = wallpaperTextShadow(pal))
+                        } else {
+                                TextStyle.Default
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1848,6 +1857,7 @@ private fun FramelessBottomPlayer(
         onSeekMute: (Boolean) -> Unit,
         onSeekTo: (Long) -> Unit,
         onPlayModeChange: (PlayMode) -> Unit,
+        onCancelImport: () -> Unit,
 ) {
         val curTrack = state.tracks.firstOrNull {
                 it.path == state.currentTrackPath
@@ -1906,12 +1916,14 @@ private fun FramelessBottomPlayer(
                                 pal = pal,
                                 onClick = onOpenNowPlaying,
                         )
+                        val shadow = wallpaperTextShadow(pal)
                         Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                         text = curTrack?.title ?: "未播放",
                                         color = pal.onSurface,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.SemiBold,
+                                        style = TextStyle(shadow = shadow),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                 )
@@ -1926,7 +1938,9 @@ private fun FramelessBottomPlayer(
                                         } else {
                                                 pal.onSurfaceVariant
                                         },
-                                        fontSize = 12.sp,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = TextStyle(shadow = shadow),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                 )
@@ -1934,8 +1948,10 @@ private fun FramelessBottomPlayer(
                         Text(
                                 text = "${formatMmSs(pos)} / ${formatMmSs(dur)}",
                                 color = pal.onSurfaceVariant,
-                                fontSize = 11.sp,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
                                 fontFamily = FontFamily.Monospace,
+                                style = TextStyle(shadow = shadow),
                         )
                 }
 
@@ -1975,6 +1991,7 @@ private fun FramelessBottomPlayer(
                                 fraction = state.importState.fraction,
                                 label = state.importState.text,
                                 pal = pal,
+                                onCancel = onCancelImport,
                         )
                 }
         }
@@ -2198,16 +2215,41 @@ private fun ImportProgressStrip(
         fraction: Float,
         label: String,
         pal: MonetPalette,
+        onCancel: () -> Unit,
 ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                        text = label,
-                        color = pal.primary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                ) {
+                        Text(
+                                text = label,
+                                color = pal.primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = TextStyle(shadow = wallpaperTextShadow(pal)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                        )
+                        Surface(
+                                onClick = onCancel,
+                                shape = CircleShape,
+                                color = pal.error.copy(alpha = 0.18f),
+                                contentColor = pal.error,
+                        ) {
+                                Text(
+                                        text = "取消",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(
+                                                horizontal = 10.dp,
+                                                vertical = 3.dp,
+                                        ),
+                                )
+                        }
+                }
                 LinearProgressIndicator(
                         progress = { fraction.coerceIn(0f, 1f) },
                         color = pal.primary,
@@ -2218,6 +2260,15 @@ private fun ImportProgressStrip(
                                 .height(6.dp),
                 )
         }
+}
+
+private fun wallpaperTextShadow(pal: MonetPalette): Shadow {
+        val isDark = (pal.surface.red + pal.surface.green + pal.surface.blue) < 1.5f
+        return Shadow(
+                color = if (isDark) Color(0x9E000000) else Color(0xBAFFFFFF),
+                offset = Offset(0f, 1.5f),
+                blurRadius = 4f,
+        )
 }
 
 private fun modeIcon(mode: PlayMode): ImageVector {

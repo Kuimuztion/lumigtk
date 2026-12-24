@@ -149,6 +149,7 @@ class MainActivity : ComponentActivity() {
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
                                 onImportText = vm::startImportFromText,
+                                onCancelImport = vm::cancelImport,
                                 onPickLocalAudio = ::launchAudioPicker,
                                 onPickWallpaper = ::launchWallpaperPicker,
                                 onClearWallpaper = vm::clearWallpaper,
