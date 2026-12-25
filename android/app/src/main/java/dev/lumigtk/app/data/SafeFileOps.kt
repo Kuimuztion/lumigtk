@@ -63,8 +63,11 @@ internal object SafeFileOps {
                         dst.outputStream().use { out ->
                                 while (true) {
                                         val n = ins.read(buf)
-                                        if (n <= 0) {
+                                        if (n < 0) {
                                                 break
+                                        }
+                                        if (n == 0) {
+                                                continue
                                         }
                                         total += n
                                         if (total > maxBytes) {
@@ -91,8 +94,11 @@ internal object SafeFileOps {
                 return runCatching {
                         while (true) {
                                 val n = ins.read(buf)
-                                if (n <= 0) {
+                                if (n < 0) {
                                         break
+                                }
+                                if (n == 0) {
+                                        continue
                                 }
                                 total += n
                                 if (total > maxBytes) {
@@ -117,8 +123,11 @@ internal object SafeFileOps {
                         file.inputStream().use { ins ->
                                 while (true) {
                                         val n = ins.read(buf)
-                                        if (n <= 0) {
+                                        if (n < 0) {
                                                 break
+                                        }
+                                        if (n == 0) {
+                                                continue
                                         }
                                         md.update(buf, 0, n)
                                 }
@@ -136,29 +145,49 @@ internal object SafeFileOps {
          * 校验主机名解析结果仅指向公网地址，防御 SSRF / 内网探测。
          */
         fun isPublicHost(host: String): Boolean {
-                if (host.isBlank()) {
+                val clean = host.trim().trimEnd('.').lowercase()
+                if (clean.isBlank() || clean == "localhost" ||
+                        clean.endsWith(".local") ||
+                        clean.endsWith(".internal") ||
+                        clean.endsWith(".localhost") ||
+                        clean.endsWith(".arpa")
+                ) {
                         return false
                 }
-                val addrs = runCatching { InetAddress.getAllByName(host) }
+                val addrs = runCatching { InetAddress.getAllByName(clean) }
                         .getOrNull() ?: return false
                 if (addrs.isEmpty()) {
                         return false
                 }
                 return addrs.none { addr ->
                         val b = addr.address
-                        val isIpv4Special = b.size == 4 && (
-                                (b[0].toInt() and 0xFF) == 0 ||
-                                        ((b[0].toInt() and 0xFF) == 100 &&
-                                                (b[1].toInt() and 0xC0) == 64)
-                                )
-                        val isIpv6Ula = b.size == 16 &&
+                        val isIpv4Mapped = b.size == 16 &&
+                                (0 until 10).all { b[it] == 0.toByte() } &&
+                                b[10] == 0xFF.toByte() && b[11] == 0xFF.toByte()
+                        val v4 = when {
+                                b.size == 4 -> b
+                                isIpv4Mapped -> b.copyOfRange(12, 16)
+                                else -> null
+                        }
+                        val isIpv4Blocked = v4 != null && run {
+                                val b0 = v4[0].toInt() and 0xFF
+                                val b1 = v4[1].toInt() and 0xFF
+                                b0 == 0 || b0 == 10 || b0 == 127 ||
+                                        (b0 == 100 && (b1 and 0xC0) == 64) ||
+                                        (b0 == 169 && b1 == 254) ||
+                                        (b0 == 172 && (b1 and 0xF0) == 16) ||
+                                        (b0 == 192 && b1 == 168) ||
+                                        (b0 == 198 && (b1 == 18 || b1 == 19)) ||
+                                        b0 >= 224
+                        }
+                        val isIpv6Ula = b.size == 16 && !isIpv4Mapped &&
                                 (b[0].toInt() and 0xFE) == 0xFC
                         addr.isAnyLocalAddress ||
                                 addr.isLoopbackAddress ||
                                 addr.isLinkLocalAddress ||
                                 addr.isSiteLocalAddress ||
                                 addr.isMulticastAddress ||
-                                isIpv4Special ||
+                                isIpv4Blocked ||
                                 isIpv6Ula
                 }
         }

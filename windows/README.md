@@ -4,13 +4,13 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 面向 Windows 10 / 11 的纯原生本地音乐播放器，使用 C17 + Win32 + Direct2D + DirectWrite + WIC + DWM + Media Foundation 构建，零第三方 GUI DLL。支持导入 B 站、抖音、快手视频链接与多格式本地音频，内置版本化音频体积优化、自定义歌单/收藏体系、全屏沉浸播放页、原生 SMTC 系统媒体控制、自适应高刷渲染与标准 Windows 安装程序（Inno Setup 6）。
 
-> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](../LICENSE)。版权归 linus trevian 所有。
 
-## 分支说明
+## 目录结构（单分支 Monorepo）
 
-- `main`：Linux 端（GTK4 + GStreamer）
-- `windows`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation，当前分支）
-- `android`：Android 端（Kotlin + Jetpack Compose + Media3）
+- `linux/`：Linux 端（GTK4 + GStreamer）
+- `windows/`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation，当前目录）
+- `android/`：Android 端（Kotlin + Jetpack Compose + Media3）
 
 ## 功能特性
 
@@ -48,7 +48,8 @@ mingw32-make DEBUG=1
 # 清理构建产物
 mingw32-make clean
 
-# 使用 Inno Setup 6 编译标准 Windows 安装程序到 dist\installer\
+# 编译并生成标准便携包与 Windows 安装程序到 dist\installer\
+.\build_win.ps1 -Clean -Package
 iscc installer\lumigtk.iss
 ```
 

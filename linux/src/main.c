@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumiGTK Linux v1.3.2 (GTK4 + GStreamer + Cairo)：
+ * LumiGTK Linux v1.4.0 (GTK4 + GStreamer + Cairo)：
  * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ 平滑页面过渡；
  * - 完整歌单体系、我的收藏、每曲圆形封面头像、实时搜索 (Ctrl+F)、纯随机洗牌队列；
  * - 全屏沉浸播放页（自底向上平滑滑入、大圆形唱片旋转封面 + M3 动态极坐标波浪环、
@@ -110,6 +110,7 @@ struct app_state {
 	int			sleep_sel_min;
 	guint			sleep_timer_id;
 	guint			progress_timer_id;
+	GCancellable		*win_cancel;
 	bool			closing;
 	uint64_t		np_visual_req_id;
 	uint64_t		cached_lib_bytes;
@@ -561,7 +562,11 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 
 static void on_player_eos(void *unused)
 {
-	const char *next = queue_next(&app.queue, true);
+	const char *next;
+
+	if (app.closing || !app.window)
+		return;
+	next = queue_next(&app.queue, true);
 
 	if (!next) {
 		player_stop();
@@ -974,7 +979,13 @@ static void on_track_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
 	g_object_unref(src);
-	if (f) {
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		g_free(track_path);
+		return;
+	}
+	{
 		char *img = g_file_get_path(f);
 		char *fn = fname_of_path(track_path);
 
@@ -1004,10 +1015,10 @@ static void pick_track_cover(const char *track_path)
 {
 	GtkFileDialog *fd;
 
-	if (!track_path)
+	if (!track_path || app.closing || !app.window)
 		return;
 	fd = make_file_dialog("选择歌曲封面", "图片", img_suffixes);
-	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), NULL,
+	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 			     on_track_cover_chosen, g_strdup(track_path));
 }
 
@@ -1017,7 +1028,13 @@ static void on_lrc_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
 	g_object_unref(src);
-	if (f) {
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		g_free(track_path);
+		return;
+	}
+	{
 		char *lrc = g_file_get_path(f);
 		char *fn = fname_of_path(track_path);
 
@@ -1041,10 +1058,10 @@ static void pick_lrc_for_track(const char *track_path)
 {
 	GtkFileDialog *fd;
 
-	if (!track_path)
+	if (!track_path || app.closing || !app.window)
 		return;
 	fd = make_file_dialog("导入同步歌词 (.lrc)", "LRC 歌词", lrc_suffixes);
-	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), NULL,
+	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 			     on_lrc_chosen, g_strdup(track_path));
 }
 
@@ -1092,7 +1109,13 @@ static void on_pl_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
 	g_object_unref(src);
-	if (f) {
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		g_free(pl_id);
+		return;
+	}
+	{
 		char *img = g_file_get_path(f);
 		int idx = find_playlist_idx(pl_id);
 
@@ -1110,10 +1133,12 @@ static void on_pl_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 
 static void pick_playlist_cover(const char *pl_id)
 {
-	GtkFileDialog *fd = make_file_dialog("选择歌单封面", "图片",
-					     img_suffixes);
+	GtkFileDialog *fd;
 
-	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), NULL,
+	if (!pl_id || app.closing || !app.window)
+		return;
+	fd = make_file_dialog("选择歌单封面", "图片", img_suffixes);
+	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 			     on_pl_cover_chosen, g_strdup(pl_id));
 }
 
@@ -1123,7 +1148,12 @@ static void on_home_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
 	g_object_unref(src);
-	if (f) {
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		return;
+	}
+	{
 		char *img = g_file_get_path(f);
 
 		if (img && home_cover_set(k, img)) {
@@ -1238,7 +1268,6 @@ out:
 	g_free(dir);
 	g_free(clean);
 	g_free(old_fn);
-	g_free(old_path);
 }
 
 static void do_delete_track_cb(void *p)
@@ -1267,7 +1296,6 @@ static void do_delete_track_cb(void *p)
 		set_status("删除失败");
 	}
 	g_free(fn);
-	g_free(path);
 }
 
 static void on_export_track_chosen(GObject *src, GAsyncResult *res, gpointer p)
@@ -1277,7 +1305,13 @@ static void on_export_track_chosen(GObject *src, GAsyncResult *res, gpointer p)
 						 NULL);
 
 	g_object_unref(src);
-	if (dst) {
+	if (!dst || app.closing || !app.window) {
+		if (dst)
+			g_object_unref(dst);
+		g_free(src_path);
+		return;
+	}
+	{
 		GFile *sf = g_file_new_for_path(src_path);
 		bool ok = g_file_copy(sf, dst, G_FILE_COPY_OVERWRITE,
 				      NULL, NULL, NULL, NULL);
@@ -1326,8 +1360,15 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 	struct track_menu_ctx *c = p;
 	int act = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "act"));
 	GtkWidget *pop = gtk_widget_get_ancestor(btn, GTK_TYPE_POPOVER);
-	char *fn = fname_of_path(c->path);
-	char *title = title_of_path(c->path);
+	/*
+	 * GTK4 中 gtk_popover_popdown() 会同步触发 "closed" -> unparent -> finalize，
+	 * 从而立刻释放挂在 pop 上的 tmenu-ctx；必须在 popdown 之前深拷贝所有所需字段。
+	 */
+	char *path_owned = g_strdup(c->path);
+	char *pl_id_owned = c->pl_id ? g_strdup(c->pl_id) : NULL;
+	int row_idx = c->row_idx;
+	char *fn = fname_of_path(path_owned);
+	char *title = title_of_path(path_owned);
 
 	if (pop)
 		gtk_popover_popdown(GTK_POPOVER(pop));
@@ -1340,7 +1381,7 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 		rebuild_current_view();
 		break;
 	case 2: /* 更换封面 */
-		pick_track_cover(c->path);
+		pick_track_cover(path_owned);
 		break;
 	case 3: /* 恢复默认封面 */
 		if (covers_clear_custom(fn)) {
@@ -1353,14 +1394,14 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 		}
 		break;
 	case 4: /* 导入歌词 */
-		pick_lrc_for_track(c->path);
+		pick_lrc_for_track(path_owned);
 		break;
 	case 5: /* 在线匹配歌词 */
-		fetch_online_lyrics_for(c->path);
+		fetch_online_lyrics_for(path_owned);
 		break;
 	case 6: /* 从当前歌单移除 */
-		if (c->pl_id) {
-			int pidx = find_playlist_idx(c->pl_id);
+		if (pl_id_owned) {
+			int pidx = find_playlist_idx(pl_id_owned);
 
 			if (pidx >= 0 &&
 			    playlists_remove_track(&app.playlists, pidx, fn)) {
@@ -1372,7 +1413,8 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 	case 7: /* 重命名 */
 		lumi_open_name_dialog(GTK_WINDOW(app.window), "重命名曲目",
 				      title, "输入新名称", "确定",
-				      do_rename_track_cb, g_strdup(c->path));
+				      do_rename_track_cb, g_strdup(path_owned),
+				      g_free);
 		break;
 	case 8: /* 导出音频 */
 		{
@@ -1380,26 +1422,31 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 
 			gtk_file_dialog_set_title(fd, "导出音频文件");
 			gtk_file_dialog_set_initial_name(fd, fn);
-			gtk_file_dialog_save(fd, GTK_WINDOW(app.window), NULL,
+			gtk_file_dialog_save(fd, GTK_WINDOW(app.window),
+					     app.win_cancel,
 					     on_export_track_chosen,
-					     g_strdup(c->path));
+					     g_strdup(path_owned));
 		}
 		break;
 	case 9: /* 打开目录 */
-		open_in_file_manager(c->path);
+		open_in_file_manager(path_owned);
 		break;
 	case 10: /* 上移一位 */
 	case 11: /* 下移一位 */
 		{
 			int delta = act == 10 ? -1 : 1;
 
-			if (c->pl_id) {
-				int pidx = find_playlist_idx(c->pl_id);
+			if (pl_id_owned) {
+				int pidx = find_playlist_idx(pl_id_owned);
 
 				if (pidx >= 0 &&
 				    playlists_move_track(&app.playlists, pidx,
-							 c->row_idx,
-							 c->row_idx + delta))
+							 row_idx,
+							 row_idx + delta))
+					rebuild_current_view();
+			} else if (app.page == PAGE_FAVORITES) {
+				if (favorites_move_track(&app.favorites, fn,
+							 delta))
 					rebuild_current_view();
 			} else {
 				/* 按路径反查真实下标，避免搜索过滤态下标错位 */
@@ -1408,7 +1455,7 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 
 				for (k = 0; k < app.tracks->len; ++k) {
 					if (strcmp(g_ptr_array_index(app.tracks, k),
-						   c->path) == 0) {
+						   path_owned) == 0) {
 						real_idx = (int)k;
 						break;
 					}
@@ -1436,7 +1483,7 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 			lumi_open_confirm_delete(GTK_WINDOW(app.window),
 						 "删除曲目", msg,
 						 do_delete_track_cb,
-						 g_strdup(c->path));
+						 g_strdup(path_owned), g_free);
 		}
 		break;
 	default:
@@ -1444,6 +1491,8 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 	}
 	g_free(title);
 	g_free(fn);
+	g_free(pl_id_owned);
+	g_free(path_owned);
 }
 
 static void add_menu_btn(GtkWidget *box, const char *label, int act,
@@ -1599,7 +1648,7 @@ static void on_home_card_menu_act(GtkWidget *btn, gpointer p)
 		GtkFileDialog *fd = make_file_dialog("选择入口封面", "图片",
 						     img_suffixes);
 
-		gtk_file_dialog_open(fd, GTK_WINDOW(app.window), NULL,
+		gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 				     on_home_cover_chosen,
 				     GINT_TO_POINTER((int)k));
 	} else {
@@ -1946,7 +1995,8 @@ static void on_create_pl_ok(const char *name, void *unused)
 static void on_new_playlist_btn(GtkWidget *w, gpointer u)
 {
 	lumi_open_name_dialog(GTK_WINDOW(app.window), "新建歌单", "",
-			      "输入歌单名称", "创建", on_create_pl_ok, NULL);
+			      "输入歌单名称", "创建", on_create_pl_ok,
+			      NULL, NULL);
 }
 
 static void on_rename_pl_ok(const char *name, void *p)
@@ -1958,7 +2008,6 @@ static void on_rename_pl_ok(const char *name, void *p)
 		set_status("已更新歌单名称");
 		rebuild_current_view();
 	}
-	g_free(pl_id);
 }
 
 static void on_delete_pl_ok(void *p)
@@ -1974,29 +2023,32 @@ static void on_delete_pl_ok(void *p)
 		else
 			rebuild_current_view();
 	}
-	g_free(pl_id);
 }
 
 static void on_pl_menu_act(GtkWidget *btn, gpointer p)
 {
-	char *pl_id = p;
+	/* 先深拷贝 pl_id，再 popdown 防止 GTK4 同步 closed -> unparent 释放 pop 数据 */
+	char *pl_id_owned = g_strdup((const char *)p);
 	int act = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "act"));
-	int idx = find_playlist_idx(pl_id);
+	int idx = find_playlist_idx(pl_id_owned);
 	GtkWidget *pop = gtk_widget_get_ancestor(btn, GTK_TYPE_POPOVER);
 
 	if (pop)
 		gtk_popover_popdown(GTK_POPOVER(pop));
-	if (idx < 0)
+	if (idx < 0) {
+		g_free(pl_id_owned);
 		return;
+	}
 	if (act == 1) {
 		struct playlist_item *pl = g_ptr_array_index(app.playlists.items,
 							     idx);
 
 		lumi_open_name_dialog(GTK_WINDOW(app.window), "重命名歌单",
 				      pl->name, "输入新名称", "确定",
-				      on_rename_pl_ok, g_strdup(pl_id));
+				      on_rename_pl_ok, g_strdup(pl_id_owned),
+				      g_free);
 	} else if (act == 2) {
-		pick_playlist_cover(pl_id);
+		pick_playlist_cover(pl_id_owned);
 	} else if (act == 3) {
 		struct playlist_item *pl = g_ptr_array_index(app.playlists.items,
 							     idx);
@@ -2006,8 +2058,10 @@ static void on_pl_menu_act(GtkWidget *btn, gpointer p)
 			   "确定要删除歌单“%s”吗？（不会删除曲库原音频）",
 			   pl->name);
 		lumi_open_confirm_delete(GTK_WINDOW(app.window), "删除歌单",
-					 msg, on_delete_pl_ok, g_strdup(pl_id));
+					 msg, on_delete_pl_ok,
+					 g_strdup(pl_id_owned), g_free);
 	}
+	g_free(pl_id_owned);
 }
 
 static void open_playlist_popover(GtkWidget *anchor, const char *pl_id)
@@ -2190,7 +2244,7 @@ static void on_pl_detail_add_btn(GtkWidget *w, gpointer p)
 		GTK_WINDOW(app.window),
 		g_ptr_array_index(app.playlists.items, pidx),
 		app.tracks, &app.pal, on_pl_add_tracks_cb,
-		(void *)pl_id);
+		g_strdup(pl_id), g_free);
 }
 
 static void on_play_all_scope(GtkWidget *w, gpointer p)
@@ -2616,10 +2670,13 @@ static void on_local_audio_chosen(GObject *src, GAsyncResult *res, gpointer u)
 
 static void pick_local_audio_from(GtkWindow *parent)
 {
-	GtkFileDialog *fd = make_file_dialog("导入本地音频", "音频文件",
-					     audio_suffixes);
+	GtkFileDialog *fd;
 
-	gtk_file_dialog_open(fd, parent, NULL, on_local_audio_chosen, NULL);
+	if (app.closing || !app.window)
+		return;
+	fd = make_file_dialog("导入本地音频", "音频文件", audio_suffixes);
+	gtk_file_dialog_open(fd, parent, app.win_cancel,
+			     on_local_audio_chosen, NULL);
 }
 
 static void on_import_local_from_dlg(void *unused)
@@ -2643,8 +2700,11 @@ static void on_wp_chosen(GObject *src, GAsyncResult *res, gpointer u)
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
 	g_object_unref(src);
-	if (!f)
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
 		return;
+	}
 	{
 		char *p = g_file_get_path(f);
 
@@ -2661,9 +2721,12 @@ static void on_wp_chosen(GObject *src, GAsyncResult *res, gpointer u)
 
 static void cb_pick_wallpaper(GtkWindow *win, void *u)
 {
-	GtkFileDialog *fd = make_file_dialog("选择壁纸", "图片", img_suffixes);
+	GtkFileDialog *fd;
 
-	gtk_file_dialog_open(fd, win, NULL, on_wp_chosen, NULL);
+	if (app.closing || !app.window)
+		return;
+	fd = make_file_dialog("选择壁纸", "图片", img_suffixes);
+	gtk_file_dialog_open(fd, win, app.win_cancel, on_wp_chosen, NULL);
 }
 
 static void cb_clear_wallpaper(void *u)
@@ -2775,7 +2838,8 @@ static gpointer stats_scan_worker(gpointer p)
 			GStatBuf st;
 
 			if (g_hash_table_contains(live_pl, name) ||
-			    strstr(name, ".tmp.") != NULL)
+			    strstr(name, ".tmp.") != NULL ||
+			    g_str_has_suffix(name, ".tmp"))
 				continue;
 			full = g_build_filename(pdir, name, NULL);
 			if (g_lstat(full, &st) == 0 && S_ISREG(st.st_mode))
@@ -2885,10 +2949,12 @@ static void on_cookies_chosen(GObject *src, GAsyncResult *res, gpointer u)
 
 static void cb_import_cookies(GtkWindow *win, void *u)
 {
-	GtkFileDialog *fd = make_file_dialog("选择 cookies.txt", "文本文件",
-					     txt_suffixes);
+	GtkFileDialog *fd;
 
-	gtk_file_dialog_open(fd, win, NULL, on_cookies_chosen, NULL);
+	if (app.closing || !app.window)
+		return;
+	fd = make_file_dialog("选择 cookies.txt", "文本文件", txt_suffixes);
+	gtk_file_dialog_open(fd, win, app.win_cancel, on_cookies_chosen, NULL);
 }
 
 static void cb_clear_cookies(void *u)
@@ -3420,6 +3486,10 @@ static void on_window_destroy(GtkWidget *w, gpointer u)
 	int64_t pos = player_position();
 
 	app.closing = true;
+	if (app.win_cancel) {
+		g_cancellable_cancel(app.win_cancel);
+		g_clear_object(&app.win_cancel);
+	}
 	if (app.progress_timer_id) {
 		g_source_remove(app.progress_timer_id);
 		app.progress_timer_id = 0;
@@ -3430,6 +3500,7 @@ static void on_window_destroy(GtkWidget *w, gpointer u)
 	}
 	if (pos > 0)
 		persist_last_playback((double)pos / 1e9);
+	player_stop();
 	lumi_settings_window_close();
 	importer_cancel();
 	audio_opt_request_stop();
@@ -3507,6 +3578,8 @@ static void on_activate(GtkApplication *gapp, gpointer unused)
 		return;
 	}
 	app.closing = false;
+	g_clear_object(&app.win_cancel);
+	app.win_cancel = g_cancellable_new();
 	g_action_map_add_action_entries(G_ACTION_MAP(gapp), app_actions,
 					G_N_ELEMENTS(app_actions), NULL);
 	settings_init_css();

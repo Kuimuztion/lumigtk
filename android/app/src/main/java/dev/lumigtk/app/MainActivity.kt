@@ -122,7 +122,9 @@ class MainActivity : ComponentActivity() {
                                 .getString(STATE_LYRICS_TRACK)
                 }
                 requestNotificationPermIfNeeded()
-                handleShareIntent(intent)
+                if (savedInstanceState == null) {
+                        handleShareIntent(intent)
+                }
 
                 onBackPressedDispatcher.addCallback(
                         this,
@@ -149,6 +151,7 @@ class MainActivity : ComponentActivity() {
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
                                 onImportText = vm::startImportFromText,
+                                onConsumePendingShare = vm::clearPendingShareText,
                                 onCancelImport = vm::cancelImport,
                                 onPickLocalAudio = ::launchAudioPicker,
                                 onPickWallpaper = ::launchWallpaperPicker,
@@ -304,8 +307,10 @@ class MainActivity : ComponentActivity() {
                         return
                 }
                 val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                // 立即移除已消费的 EXTRA_TEXT，防止配置变更/旋屏重复触发导入
+                intent.removeExtra(Intent.EXTRA_TEXT)
                 if (!shared.isNullOrBlank()) {
-                        vm.startImportFromText(shared)
+                        vm.queueSharedImport(shared)
                 }
         }
 

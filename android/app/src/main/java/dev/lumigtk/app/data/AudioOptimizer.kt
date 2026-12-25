@@ -2,6 +2,7 @@
 package dev.lumigtk.app.data
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -222,9 +223,10 @@ class AudioOptimizer(private val context: Context) {
                 dstM4a: File,
                 startSec: Double = -1.0,
                 endSec: Double = -1.0,
+                isCancelled: () -> Boolean = { false },
                 onTrackProgress: ((Float, Long) -> Unit)? = null,
         ): Boolean {
-                if (!srcFile.isFile || srcFile.length() == 0L) {
+                if (!srcFile.isFile || srcFile.length() == 0L || isCancelled()) {
                         return false
                 }
                 val startUs = if (startSec > 0.0) {
@@ -244,11 +246,16 @@ class AudioOptimizer(private val context: Context) {
                         dstM4a = dstM4a,
                         startUs = startUs,
                         endUs = endUs,
+                        isCancelled = isCancelled,
                         onTrackProgress = onTrackProgress,
                 )
                 if (remuxed) {
                         onTrackProgress?.invoke(1f, dstM4a.length())
                         return true
+                }
+                if (isCancelled()) {
+                        dstM4a.delete()
+                        return false
                 }
                 val ok = TranscodeSession(
                         srcFile = srcFile,
@@ -256,9 +263,10 @@ class AudioOptimizer(private val context: Context) {
                         bitrateBps = bitrateBps,
                         startUs = startUs,
                         endUs = endUs,
+                        isCancelled = isCancelled,
                         onTrackProgress = onTrackProgress,
                 ).run()
-                if (!ok || !isValidOutput(dstM4a)) {
+                if (!ok || isCancelled() || !isValidOutput(dstM4a)) {
                         dstM4a.delete()
                         return false
                 }
@@ -271,6 +279,7 @@ class AudioOptimizer(private val context: Context) {
                 dstM4a: File,
                 startUs: Long,
                 endUs: Long,
+                isCancelled: () -> Boolean,
                 onTrackProgress: ((Float, Long) -> Unit)?,
         ): Boolean {
                 val extractor = MediaExtractor()
@@ -296,9 +305,10 @@ class AudioOptimizer(private val context: Context) {
                                 durUs = durUs,
                                 startUs = startUs,
                                 endUs = endUs,
+                                isCancelled = isCancelled,
                                 onTrackProgress = onTrackProgress,
                         )
-                        if (ok && isValidOutput(dstM4a)) {
+                        if (ok && !isCancelled() && isValidOutput(dstM4a)) {
                                 return true
                         }
                         dstM4a.delete()
@@ -336,6 +346,7 @@ class AudioOptimizer(private val context: Context) {
         fun optimizeLibrary(
                 audioDir: File,
                 currentPlayingPath: () -> String,
+                isCancelled: () -> Boolean = { false },
                 onProgress: (OptProgress) -> Unit,
         ): OptSummary {
                 val queue = ArrayDeque<File>()
@@ -351,7 +362,7 @@ class AudioOptimizer(private val context: Context) {
                 var failed = 0
                 var savedTotal = 0L
 
-                while (queue.isNotEmpty()) {
+                while (queue.isNotEmpty() && !isCancelled()) {
                         val src = queue.removeFirst()
                         val res = optimizeSingleTrack(
                                 src = src,
@@ -360,6 +371,7 @@ class AudioOptimizer(private val context: Context) {
                                 total = totalCount,
                                 savedBefore = savedTotal,
                                 currentPlayingPath = currentPlayingPath,
+                                isCancelled = isCancelled,
                                 onProgress = onProgress,
                         )
                         doneCount++
@@ -418,9 +430,10 @@ class AudioOptimizer(private val context: Context) {
                 total: Int,
                 savedBefore: Long,
                 currentPlayingPath: () -> String,
+                isCancelled: () -> Boolean,
                 onProgress: (OptProgress) -> Unit,
         ): TrackOptResult {
-                if (src.absolutePath == currentPlayingPath()) {
+                if (isCancelled() || src.absolutePath == currentPlayingPath()) {
                         return TrackOptResult(TrackOutcome.SKIPPED_BUSY)
                 }
                 val title = src.nameWithoutExtension
@@ -438,7 +451,11 @@ class AudioOptimizer(private val context: Context) {
                         ),
                 )
                 try {
-                        val ok = optimizeSourceToM4a(src, tmpM4a) { frac, written ->
+                        val ok = optimizeSourceToM4a(
+                                srcFile = src,
+                                dstM4a = tmpM4a,
+                                isCancelled = isCancelled,
+                        ) { frac, written ->
                                 val live = estimateInFlightSavedBytes(
                                         oldSize,
                                         frac,
@@ -456,9 +473,12 @@ class AudioOptimizer(private val context: Context) {
                                 )
                         }
                         if (!ok) {
-                                return TrackOptResult(TrackOutcome.FAILED)
+                                return TrackOptResult(
+                                        if (isCancelled()) TrackOutcome.SKIPPED_BUSY
+                                        else TrackOutcome.FAILED,
+                                )
                         }
-                        if (src.absolutePath == currentPlayingPath()) {
+                        if (isCancelled() || src.absolutePath == currentPlayingPath()) {
                                 return TrackOptResult(TrackOutcome.SKIPPED_BUSY)
                         }
                         if (!src.isFile || src.length() != oldSize ||
@@ -626,6 +646,7 @@ private class TranscodeSession(
         private val bitrateBps: Int,
         private val startUs: Long,
         private val endUs: Long,
+        private val isCancelled: () -> Boolean,
         private val onTrackProgress: ((Float, Long) -> Unit)?,
 ) {
         private val extractor = MediaExtractor()
@@ -637,6 +658,7 @@ private class TranscodeSession(
         private var sampleRate = 44100
         private var srcChannels = 2
         private var outChannels = 2
+        private var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
         private var muxTrack = -1
         private var muxStarted = false
         private var encReady = false
@@ -660,7 +682,9 @@ private class TranscodeSession(
                         }
                         var idleTicks = 0
                         while (!encoderDone) {
-                                if (Thread.currentThread().isInterrupted) {
+                                if (Thread.currentThread().isInterrupted ||
+                                        isCancelled()
+                                ) {
                                         return false
                                 }
                                 val progressed = stepPipeline()
@@ -709,16 +733,25 @@ private class TranscodeSession(
                         MediaFormat.KEY_SAMPLE_RATE,
                         44100,
                 )
+                // 高于 48 kHz 的 Hi-Res 无损若无重采样不可强行改采样率标签，保留原文件防慢放变调
+                if (!isSupportedAacSampleRate(sampleRate)) {
+                        return false
+                }
                 srcChannels = inFmt.getIntegerOrDefault(
                         MediaFormat.KEY_CHANNEL_COUNT,
                         2,
                 )
+                pcmEncoding = inFmt.getIntegerOrDefault(
+                        MediaFormat.KEY_PCM_ENCODING,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                )
                 outChannels = srcChannels.coerceIn(1, 2)
 
+                // 先赋值给成员变量再 configure/start，确保抛异常时 finally 可稳定释放原生编解码器
                 val dec = MediaCodec.createDecoderByType(mime)
+                decoder = dec
                 dec.configure(inFmt, null, null, 0)
                 dec.start()
-                decoder = dec
                 muxer = MediaMuxer(
                         dstM4a.absolutePath,
                         MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
@@ -744,7 +777,16 @@ private class TranscodeSession(
                 if (encReady) {
                         return
                 }
-                sampleRate = normalizeAacSampleRate(sampleRate)
+                if (!isSupportedAacSampleRate(sampleRate)) {
+                        throw IllegalArgumentException(
+                                "Unsupported AAC sample rate: $sampleRate",
+                        )
+                }
+                if (!isSupportedPcmEncoding(pcmEncoding)) {
+                        throw IllegalArgumentException(
+                                "Unsupported PCM encoding: $pcmEncoding",
+                        )
+                }
                 outChannels = srcChannels.coerceIn(1, 2)
                 val encFmt = MediaFormat.createAudioFormat(
                         MediaFormat.MIMETYPE_AUDIO_AAC,
@@ -764,6 +806,7 @@ private class TranscodeSession(
                 val enc = MediaCodec.createEncoderByType(
                         MediaFormat.MIMETYPE_AUDIO_AAC,
                 )
+                encoder = enc
                 enc.configure(
                         encFmt,
                         null,
@@ -771,7 +814,6 @@ private class TranscodeSession(
                         MediaCodec.CONFIGURE_FLAG_ENCODE,
                 )
                 enc.start()
-                encoder = enc
                 encReady = true
         }
 
@@ -833,6 +875,10 @@ private class TranscodeSession(
                         MediaFormat.KEY_CHANNEL_COUNT,
                         srcChannels,
                 )
+                pcmEncoding = ofmt.getIntegerOrDefault(
+                        MediaFormat.KEY_PCM_ENCODING,
+                        pcmEncoding,
+                )
         }
 
         private fun consumeDecodedBuffer(dec: MediaCodec, outIdx: Int) {
@@ -843,7 +889,11 @@ private class TranscodeSession(
                         obuf.limit(decInfo.offset + decInfo.size)
                         val raw = ByteArray(decInfo.size)
                         obuf.get(raw)
-                        val norm = downmixIfNeeded(raw, srcChannels, outChannels)
+                        val pcm16 = convertPcmTo16Bit(raw, pcmEncoding)
+                                ?: throw IllegalStateException(
+                                        "Unsupported PCM encoding: $pcmEncoding",
+                                )
+                        val norm = downmixIfNeeded(pcm16, srcChannels, outChannels)
                         pcmQueue.addLast(PcmChunk(norm))
                 }
                 val eos = (decInfo.flags and
@@ -1020,6 +1070,7 @@ private fun remuxAudioTrack(
         durUs: Long,
         startUs: Long,
         endUs: Long,
+        isCancelled: () -> Boolean,
         onTrackProgress: ((Float, Long) -> Unit)?,
 ): Boolean {
         var muxer: MediaMuxer? = null
@@ -1046,9 +1097,15 @@ private fun remuxAudioTrack(
                 var lastReportMs = 0L
                 var muxedBytes = 0L
                 var basePts = -1L
+                var lastRelPts = -1L
                 val spanUs = if (endUs > startUs) endUs - startUs else durUs
 
                 while (true) {
+                        if (Thread.currentThread().isInterrupted ||
+                                isCancelled()
+                        ) {
+                                return false
+                        }
                         val size = extractor.readSampleData(buf, 0)
                         if (size < 0) {
                                 break
@@ -1060,8 +1117,19 @@ private fun remuxAudioTrack(
                         if (basePts < 0L) {
                                 basePts = rawPts
                         }
-                        val relPts = (rawPts - basePts).coerceAtLeast(0L)
-                        info.set(0, size, relPts, extractor.sampleFlags)
+                        var relPts = (rawPts - basePts).coerceAtLeast(0L)
+                        if (lastRelPts >= 0L && relPts <= lastRelPts) {
+                                relPts = lastRelPts + 1L
+                        }
+                        lastRelPts = relPts
+                        val codecFlags = if ((extractor.sampleFlags and
+                                        MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                        ) {
+                                MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else {
+                                0
+                        }
+                        info.set(0, size, relPts, codecFlags)
                         muxer.writeSampleData(muxTrack, buf, info)
                         muxedBytes += size
                         lastReportMs = maybeReportRemux(
@@ -1126,11 +1194,77 @@ private fun downmixIfNeeded(
         return out
 }
 
-private fun normalizeAacSampleRate(rate: Int): Int {
+internal fun isSupportedAacSampleRate(rate: Int): Boolean {
         return when (rate) {
                 8000, 11025, 12000, 16000, 22050, 24000,
-                32000, 44100, 48000 -> rate
-                else -> 44100
+                32000, 44100, 48000 -> true
+                else -> false
+        }
+}
+
+internal fun isSupportedPcmEncoding(encoding: Int): Boolean {
+        return encoding == AudioFormat.ENCODING_PCM_16BIT ||
+                encoding == AudioFormat.ENCODING_PCM_FLOAT ||
+                encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED ||
+                encoding == AudioFormat.ENCODING_PCM_32BIT
+}
+
+/**
+ * 将非 16-bit PCM（24-bit packed / 32-bit int / 32-bit float）无失真量化为
+ * AAC MediaCodec 要求的 16-bit 小端有符号 PCM；不支持的格式返回 null 以保留原文件。
+ */
+internal fun convertPcmTo16Bit(raw: ByteArray, encoding: Int): ByteArray? {
+        return when (encoding) {
+                AudioFormat.ENCODING_PCM_16BIT -> raw
+                AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                        val samples = raw.size / 3
+                        val out = ByteArray(samples * 2)
+                        var si = 0
+                        var di = 0
+                        while (si + 2 < raw.size) {
+                                // 小端 24-bit 取高 16 位 [byte1, byte2]
+                                out[di] = raw[si + 1]
+                                out[di + 1] = raw[si + 2]
+                                si += 3
+                                di += 2
+                        }
+                        out
+                }
+                AudioFormat.ENCODING_PCM_32BIT -> {
+                        val samples = raw.size / 4
+                        val out = ByteArray(samples * 2)
+                        var si = 0
+                        var di = 0
+                        while (si + 3 < raw.size) {
+                                // 小端 32-bit 取高 16 位 [byte2, byte3]
+                                out[di] = raw[si + 2]
+                                out[di + 1] = raw[si + 3]
+                                si += 4
+                                di += 2
+                        }
+                        out
+                }
+                AudioFormat.ENCODING_PCM_FLOAT -> {
+                        val samples = raw.size / 4
+                        val out = ByteArray(samples * 2)
+                        val inBuf = ByteBuffer.wrap(raw)
+                                .order(ByteOrder.LITTLE_ENDIAN)
+                        val outBuf = ByteBuffer.wrap(out)
+                                .order(ByteOrder.LITTLE_ENDIAN)
+                        for (i in 0 until samples) {
+                                val f = inBuf.getFloat(i * 4)
+                                val clamped = if (f.isNaN()) {
+                                        0f
+                                } else {
+                                        f.coerceIn(-1f, 1f)
+                                }
+                                val s16 = (clamped * 32767f).toInt()
+                                        .coerceIn(-32768, 32767)
+                                outBuf.putShort(i * 2, s16.toShort())
+                        }
+                        out
+                }
+                else -> null
         }
 }
 

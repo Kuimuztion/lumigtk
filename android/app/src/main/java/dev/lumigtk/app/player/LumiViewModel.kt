@@ -74,6 +74,7 @@ data class LumiUiState(
         val updatingYtdl: Boolean = false,
         val sleepRemainingSec: Int = 0,
         val sleepSelectedMinutes: Int = 0,
+        val pendingShareText: String = "",
 )
 
 /**
@@ -424,6 +425,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                         currentPlayingPath = {
                                                 _uiState.value.currentTrackPath
                                         },
+                                        isCancelled = { !isActive },
                                         onProgress = ::handleOptProgress,
                                 )
                         }
@@ -1628,6 +1630,19 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
         }
 
+        fun queueSharedImport(rawText: String) {
+                val url = VideoImporter.extractSupportedUrl(rawText)
+                if (url == null) {
+                        setStatus("未在分享内容中检测到受支持的视频链接")
+                        return
+                }
+                _uiState.update { it.copy(pendingShareText = url) }
+        }
+
+        fun clearPendingShareText() {
+                _uiState.update { it.copy(pendingShareText = "") }
+        }
+
         fun setStatus(msg: String) {
                 _uiState.update { it.copy(statusText = msg) }
         }
@@ -1640,6 +1655,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onCleared() {
                 persistPlaybackCheckpoint()
+                importer.cancelActive()
+                importJob?.cancel()
                 progressJob?.cancel()
                 optJob?.cancel()
                 sleepJob?.cancel()

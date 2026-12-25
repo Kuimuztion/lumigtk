@@ -14,6 +14,8 @@
 #include <wchar.h>
 
 #include "win_audio_opt.h"
+#include "win_covers.h"
+#include "win_lyrics.h"
 #include "win_messages.h"
 
 #define OPT_MIN_VALID_BYTES	1024ULL
@@ -44,6 +46,7 @@ static volatile LONG g_running;
 static volatile LONG g_stop_req;
 static volatile LONG g_rescan_req;
 static volatile LONG g_bitrate_kbps = 128;
+static HANDLE g_worker_thread;
 
 void win_audio_opt_set_bitrate(int kbps)
 {
@@ -270,8 +273,7 @@ static void table_save_locked(const struct opt_table *t)
 			free(u8);
 		}
 	}
-	fclose(fp);
-	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+	win_atomic_fclose_replace(fp, tmp, path);
 }
 
 static bool is_up_to_date(const struct opt_table *t, const wchar_t *fname,
@@ -307,9 +309,12 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 	_snwprintf(br_arg, 16, L"%ldk", (long)br);
 
 	argv[n++] = L"ffmpeg";
+	argv[n++] = L"-nostdin";
 	argv[n++] = L"-hide_banner";
 	argv[n++] = L"-loglevel";
 	argv[n++] = L"error";
+	argv[n++] = L"-protocol_whitelist";
+	argv[n++] = L"file";
 	argv[n++] = L"-threads";
 	argv[n++] = L"2";
 	argv[n++] = L"-y";
@@ -361,8 +366,9 @@ bool win_audio_opt_remux_m4a_cancelable(const wchar_t *src_path,
 					char **err_out)
 {
 	const wchar_t *argv[] = {
-		L"ffmpeg", L"-hide_banner", L"-loglevel", L"error",
-		L"-nostdin", L"-y", L"-i", src_path,
+		L"ffmpeg", L"-nostdin", L"-hide_banner", L"-loglevel", L"error",
+		L"-protocol_whitelist", L"file",
+		L"-y", L"-i", src_path,
 		L"-map", L"0:a:0", L"-vn", L"-c:a", L"copy",
 		L"-movflags", L"+faststart", dst_path, NULL,
 	};
@@ -626,8 +632,11 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 				      WIN_PATH_CAP);
 
 	if (!move_or_copy_replace(tmp_m4a, dst_path)) {
+		DWORD err = GetLastError();
+
 		DeleteFileW(tmp_m4a);
-		if (GetLastError() == ERROR_SHARING_VIOLATION)
+		if (err == ERROR_SHARING_VIOLATION ||
+		    err == ERROR_LOCK_VIOLATION)
 			*out_busy = true;
 		return false;
 	}
@@ -651,8 +660,13 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 		table_free(&t);
 		unlock_state();
 
-		_snwprintf(out_new_fname, out_cap, L"%ls", nfn);
-		out_new_fname[out_cap - 1] = L'\0';
+		/* 在工作线程立即完成线程安全的封面与歌词改名，避免退出时消息丢失造成脱链 */
+		if (!same_path) {
+			win_covers_on_rename(fname, nfn);
+			win_lyrics_on_rename(fname, nfn);
+		}
+
+		win_swprintf(out_new_fname, out_cap, L"%ls", nfn);
 		if (old_sz > new_sz)
 			*out_saved = old_sz - new_sz;
 		return true;
@@ -878,7 +892,13 @@ bool win_audio_opt_start_library(HWND hwnd, const wchar_t *playing_path)
 		InterlockedExchange(&g_running, 0);
 		return false;
 	}
-	CloseHandle(th);
+	lock_state();
+	if (g_worker_thread) {
+		CloseHandle(g_worker_thread);
+		g_worker_thread = NULL;
+	}
+	g_worker_thread = th;
+	unlock_state();
 	return true;
 }
 
@@ -890,4 +910,19 @@ bool win_audio_opt_is_running(void)
 void win_audio_opt_request_stop(void)
 {
 	InterlockedExchange(&g_stop_req, 1);
+}
+
+void win_audio_opt_shutdown_wait(DWORD timeout_ms)
+{
+	HANDLE th = NULL;
+
+	InterlockedExchange(&g_stop_req, 1);
+	lock_state();
+	th = g_worker_thread;
+	g_worker_thread = NULL;
+	unlock_state();
+	if (th) {
+		WaitForSingleObject(th, timeout_ms);
+		CloseHandle(th);
+	}
 }

@@ -1514,14 +1514,17 @@ static void reload_current_track_assets(int idx)
 static void persist_last_playback(void)
 {
 	int cur;
+	int64_t live_pos;
 
 	if (!g_app.cfg.remember_playback)
 		return;
+	live_pos = win_player_position();
+	if (live_pos > 0)
+		g_app.last_pos = live_pos;
 	cur = find_track(g_app.playing);
 	if (cur >= 0) {
-		_snwprintf(g_app.cfg.last_track, WIN_PATH_CAP, L"%ls",
-			   g_app.tracks[cur].fname);
-		g_app.cfg.last_track[WIN_PATH_CAP - 1] = L'\0';
+		win_swprintf(g_app.cfg.last_track, WIN_PATH_CAP, L"%ls",
+			     g_app.tracks[cur].fname);
 		g_app.cfg.last_position_sec = g_app.last_pos > 0
 					      ? (double)g_app.last_pos / 1e9
 					      : 0.0;
@@ -1675,19 +1678,19 @@ static void do_change_cover(int idx)
 	wchar_t img_path[WIN_PATH_CAP] = { 0 };
 	wchar_t fname[WIN_PATH_CAP] = { 0 };
 	wchar_t path[WIN_PATH_CAP] = { 0 };
+	wchar_t title[WIN_PATH_CAP] = { 0 };
 
 	if (idx < 0 || idx >= g_app.track_count)
 		return;
-	_snwprintf(fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
-	fname[WIN_PATH_CAP - 1] = L'\0';
-	_snwprintf(path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
-	path[WIN_PATH_CAP - 1] = L'\0';
+	win_swprintf(fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	win_swprintf(path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	win_swprintf(title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
 
 	if (!win_pick_cover_image(g_app.hwnd, img_path, WIN_PATH_CAP))
 		return;
-	/* 先解绑当前播放曲目的 SMTC 缩略图句柄，确保旧封面文件可立刻删除不被占用 */
+	/* 模态文件选择期间曲库数组可能变更，用先前深拷贝的 title 解绑 SMTC 缩略图 */
 	if (g_app.playing[0] && _wcsicmp(g_app.playing, path) == 0)
-		win_smtc_update_metadata(g_app.tracks[idx].title, NULL);
+		win_smtc_update_metadata(title, NULL);
 	if (!win_covers_set_custom(fname, img_path)) {
 		set_status(L"保存自定义封面失败（请确认图片格式有效）");
 		return;
@@ -2129,8 +2132,9 @@ static void do_rename_track(int idx)
 	}
 	if (!win_audio_dir(b->dir, WIN_PATH_CAP))
 		goto out;
-	_snwprintf(b->new_fname, WIN_PATH_CAP, L"%ls%ls", b->clean, ext_buf);
-	_snwprintf(b->new_path, WIN_PATH_CAP, L"%ls\\%ls", b->dir, b->new_fname);
+	win_swprintf(b->new_fname, WIN_PATH_CAP, L"%ls%ls", b->clean, ext_buf);
+	win_swprintf(b->new_path, WIN_PATH_CAP, L"%ls\\%ls",
+		     b->dir, b->new_fname);
 	if (wcscmp(b->new_path, b->old_path) == 0)
 		goto out;
 
@@ -2150,7 +2154,10 @@ static void do_rename_track(int idx)
 		set_status(L"重命名失败");
 		goto out;
 	}
-	_snwprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls", b->new_fname);
+	idx = find_track(b->old_path);
+	if (idx >= 0)
+		win_swprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls",
+			     b->new_fname);
 	win_audio_opt_rename_record(b->old_fname, b->new_fname);
 	win_covers_on_rename(b->old_fname, b->new_fname);
 	win_lyrics_on_rename(b->old_fname, b->new_fname);
@@ -7307,8 +7314,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	(void)prev;
 	(void)cmdline;
 
-	/* 限制隐式/延迟加载 DLL 仅从 System32 搜索，防止便携目录 DLL 劫持 */
+	/* 限制隐式/延迟加载 DLL 仅从 System32 搜索并启用安全 SearchPath 模式，防 CWD 劫持 */
 	SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+	SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE |
+			  BASE_SEARCH_PATH_PERMANENT);
 
 	SetProcessDpiAwarenessContext(
 		DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -7498,6 +7507,7 @@ exit_loop:
 		g_app.frame_timer = NULL;
 	}
 	apply_keep_screen_on(false);
+	win_audio_opt_shutdown_wait(2500);
 	win_player_shutdown();
 	clear_thumb_cache();
 	win_favorites_free(&g_app.favorites);

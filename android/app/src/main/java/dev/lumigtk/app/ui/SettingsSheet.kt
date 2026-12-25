@@ -157,12 +157,9 @@ fun SettingsSheet(
         val dragOffsetY = remember { Animatable(0f) }
         var showColorPicker by remember { mutableStateOf(false) }
 
-        // 打开设置页期间实时刷新临时缓存大小（每 1.5s 轻量同步磁盘变化）
+        // 打开设置页时刷新一次临时缓存大小（后续清理缓存/换封面均走事件驱动刷新，零周期轮询）
         LaunchedEffect(Unit) {
-                while (isActive) {
-                        onRefreshCacheSize()
-                        delay(1500L)
-                }
+                onRefreshCacheSize()
         }
 
         ModalBottomSheet(
@@ -610,11 +607,17 @@ private fun PanelAlphaSlider(
         onPreview: (Float) -> Unit,
         onCommit: (Float) -> Unit,
 ) {
-        // 自绘 M3 Expressive 滑块：1:1 跟手、零重组抖动，松手后一次落盘持久化
-        var localAlpha by remember(savedAlpha) {
+        // 自绘 M3 Expressive 滑块：1:1 跟手、零重组抖动，松手后一次落盘持久化；
+        // 不用 savedAlpha 作 remember key，避免首次提交后 pointerInput(Unit) 持有过期状态导致滑块冻结
+        var localAlpha by remember {
                 mutableFloatStateOf(savedAlpha.coerceIn(0.30f, 1.00f))
         }
         var dragging by remember { mutableStateOf(false) }
+        LaunchedEffect(savedAlpha) {
+                if (!dragging) {
+                        localAlpha = savedAlpha.coerceIn(0.30f, 1.00f)
+                }
+        }
         val latestPreview by rememberUpdatedState(onPreview)
         val latestCommit by rememberUpdatedState(onCommit)
         val thumbW by animateDpAsState(
@@ -645,29 +648,29 @@ private fun PanelAlphaSlider(
                                 color = pal.onSurfaceVariant,
                         )
                 }
+                val startCb by rememberUpdatedState<(Float) -> Unit>({ v ->
+                        dragging = true
+                        localAlpha = v
+                        latestPreview(v)
+                })
+                val dragCb by rememberUpdatedState<(Float) -> Unit>({ v ->
+                        localAlpha = v
+                        latestPreview(v)
+                })
+                val finishCb by rememberUpdatedState<(Float) -> Unit>({ v ->
+                        dragging = false
+                        localAlpha = v
+                        latestPreview(v)
+                        latestCommit(v)
+                })
                 Canvas(
                         modifier = Modifier
                                 .fillMaxWidth()
                                 .height(36.dp)
                                 .alphaSliderPointer(
-                                        onTap = { v ->
-                                                localAlpha = v
-                                                latestPreview(v)
-                                                latestCommit(v)
-                                        },
-                                        onStart = { v ->
-                                                dragging = true
-                                                localAlpha = v
-                                                latestPreview(v)
-                                        },
-                                        onDrag = { v ->
-                                                localAlpha = v
-                                                latestPreview(v)
-                                        },
-                                        onFinish = {
-                                                dragging = false
-                                                latestCommit(localAlpha)
-                                        },
+                                        onStart = { v -> startCb(v) },
+                                        onDrag = { v -> dragCb(v) },
+                                        onFinish = { v -> finishCb(v) },
                                 ),
                 ) {
                         drawAlphaSliderTrack(
@@ -681,10 +684,9 @@ private fun PanelAlphaSlider(
 }
 
 private fun Modifier.alphaSliderPointer(
-        onTap: (Float) -> Unit,
         onStart: (Float) -> Unit,
         onDrag: (Float) -> Unit,
-        onFinish: () -> Unit,
+        onFinish: (Float) -> Unit,
 ): Modifier {
         return pointerInput(Unit) {
                 val pad = 8.dp.toPx()
@@ -693,7 +695,6 @@ private fun Modifier.alphaSliderPointer(
                         down.consume()
                         val w = size.width.toFloat()
                         var cur = alphaFromX(down.position.x, w, pad)
-                        var moved = false
                         onStart(cur)
                         try {
                                 while (true) {
@@ -711,17 +712,13 @@ private fun Modifier.alphaSliderPointer(
                                                 pad,
                                         )
                                         if (abs(next - cur) > 0.001f) {
-                                                moved = true
                                                 cur = next
                                                 onDrag(cur)
                                         }
                                         ch.consume()
                                 }
                         } finally {
-                                if (!moved) {
-                                        onTap(cur)
-                                }
-                                onFinish()
+                                onFinish(cur)
                         }
                 }
         }

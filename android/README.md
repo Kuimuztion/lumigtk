@@ -4,13 +4,13 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 基于 Kotlin + Jetpack Compose + Material Design 3 Expressive + Media3（ExoPlayer）构建的原生 Android 本地音乐播放器，内置 Android 原生硬件 `MediaCodec` / `MediaMuxer` 音频体积优化（零 FFmpeg 二进制，配合 R8 代码与资源裁剪显著减小 APK 体积）。支持直接粘贴或分享 B 站、抖音、快手视频链接与多格式本地音频。
 
-> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](../LICENSE)。版权归 linus trevian 所有。
 
-## 分支说明
+## 目录结构（单分支 Monorepo）
 
-- `main`：Linux 端（GTK4 + GStreamer）
-- `windows`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
-- `android`：Android 端（Kotlin + Jetpack Compose + Media3，当前分支）
+- `linux/`：Linux 端（GTK4 + GStreamer）
+- `windows/`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
+- `android/`：Android 端（Kotlin + Jetpack Compose + Media3，当前目录）
 
 ## 功能特性
 

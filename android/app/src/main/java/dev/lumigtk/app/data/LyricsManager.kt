@@ -3,6 +3,7 @@ package dev.lumigtk.app.data
 
 import android.content.Context
 import android.net.Uri
+import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.LyricLine
 import org.json.JSONArray
 import org.json.JSONObject
@@ -627,7 +628,11 @@ class LyricsManager(private val context: Context) {
                 val idx = html.indexOf("\"captionTracks\"")
                 if (idx < 0) return false
                 val arrStart = html.indexOf('[', idx)
-                val arrEnd = if (arrStart >= 0) html.indexOf(']', arrStart) else -1
+                val arrEnd = if (arrStart >= 0) {
+                        VideoImporter.findMatchingBracket(html, arrStart, '[', ']')
+                } else {
+                        -1
+                }
                 if (arrEnd <= arrStart) return false
                 val arrJson = html.substring(arrStart, arrEnd + 1)
                 var bestBase: String? = null

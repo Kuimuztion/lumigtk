@@ -123,8 +123,9 @@ bool audio_opt_remux_m4a(const char *src_path, const char *dst_path,
 			 char **err_out)
 {
 	const char *argv[] = {
-		"ffmpeg", "-hide_banner", "-loglevel", "error",
-		"-nostdin", "-y", "-i", src_path,
+		"ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file",
+		"-y", "-i", src_path,
 		"-map", "0:a:0", "-vn", "-c:a", "copy",
 		"-movflags", "+faststart", dst_path, NULL,
 	};
@@ -170,9 +171,12 @@ bool audio_opt_encode_m4a(const char *src_path, const char *dst_path,
 	g_snprintf(br, sizeof(br), "%dk", kbps);
 
 	argv[n++] = "ffmpeg";
+	argv[n++] = "-nostdin";
 	argv[n++] = "-hide_banner";
 	argv[n++] = "-loglevel";
 	argv[n++] = "error";
+	argv[n++] = "-protocol_whitelist";
+	argv[n++] = "file";
 	argv[n++] = "-threads";
 	argv[n++] = "2";
 	argv[n++] = "-y";

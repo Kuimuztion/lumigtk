@@ -128,6 +128,7 @@ fun LumiAppScreen(
         state: LumiUiState,
         onReadClipboard: () -> String,
         onImportText: (String, Double, Double) -> Boolean,
+        onConsumePendingShare: () -> Unit,
         onCancelImport: () -> Unit,
         onPickLocalAudio: () -> Unit,
         onPickWallpaper: () -> Unit,
@@ -203,6 +204,14 @@ fun LumiAppScreen(
 
         var showSettings by remember { mutableStateOf(false) }
         var showImportDialog by remember { mutableStateOf(false) }
+        var pendingImportInitial by remember { mutableStateOf("") }
+        LaunchedEffect(state.pendingShareText) {
+                if (state.pendingShareText.isNotEmpty()) {
+                        pendingImportInitial = state.pendingShareText
+                        showImportDialog = true
+                        onConsumePendingShare()
+                }
+        }
         var showNewPlaylistDialog by remember { mutableStateOf(false) }
         var actionTrack by remember { mutableStateOf<TrackItem?>(null) }
         var pickPlaylistForTrack by remember { mutableStateOf<TrackItem?>(null) }
@@ -325,16 +334,20 @@ fun LumiAppScreen(
 
                 if (showImportDialog) {
                         ImportLinkDialog(
-                                initialText = "",
+                                initialText = pendingImportInitial,
                                 pal = basePal,
                                 onReadClipboard = onReadClipboard,
                                 onConfirmUrl = { txt, st, en ->
                                         if (onImportText(txt, st, en)) {
+                                                pendingImportInitial = ""
                                                 showImportDialog = false
                                         }
                                 },
                                 onPickLocalAudio = onPickLocalAudio,
-                                onDismiss = { showImportDialog = false },
+                                onDismiss = {
+                                        pendingImportInitial = ""
+                                        showImportDialog = false
+                                },
                         )
                 }
 

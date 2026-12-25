@@ -770,9 +770,9 @@ bool win_open_delete_dialog(HWND owner, struct win_gfx *gfx,
 	}
 	st.gfx = gfx;
 	win_palette_compute(cfg, &st.pal);
-	_snwprintf(st.prompt, 600,
-		   L"确定要删除“%ls”吗？此操作无法撤销。",
-		   track_title ? track_title : L"");
+	win_swprintf(st.prompt, 600,
+		     L"确定要删除“%ls”吗？此操作无法撤销。",
+		     track_title ? track_title : L"");
 
 	AdjustWindowRectExForDpi(&wr, style, FALSE, WS_EX_DLGMODALFRAME,
 				 GetDpiForWindow(owner));

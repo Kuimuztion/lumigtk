@@ -7,9 +7,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define WIN_APP_NAME		L"lumigtk"
-#define WIN_APP_VERSION		L"1.3.2"
+#define WIN_APP_VERSION		L"1.4.0"
 #define WIN_PATH_CAP		1024
 
 /*
@@ -162,5 +163,42 @@ bool win_run_streamed(const wchar_t *const *argv, win_line_fn on_line,
 void win_run_cancel_reset(void);
 void win_run_cancel(void);
 bool win_run_is_cancelled(void);
+
+/*
+ * win_swprintf - 强制以 L'\0' 结尾的安全宽字符格式化（消除 _snwprintf 截断越界读）
+ */
+int win_swprintf(wchar_t *dst, size_t cap, const wchar_t *fmt, ...);
+
+/*
+ * win_atomic_fclose_replace - 校验 ferror/fflush/fclose 后原子替换目标文件
+ * 若任一 I/O 步骤失败，删除临时文件且不触碰原目标。
+ */
+bool win_atomic_fclose_replace(FILE *fp, const wchar_t *tmp_path,
+			       const wchar_t *dst_path);
+
+/*
+ * win_host_matches_domain - 去除尾点后按域名标签边界严格匹配主机后缀
+ */
+bool win_host_matches_domain(const wchar_t *host, size_t len,
+			     const wchar_t *domain);
+
+/*
+ * win_extract_public_url_host - 严格解析公网 http(s) URL 权威段主机名
+ * 拒绝控制字符、反斜杠、user:pass@、尾点本地域名、纯 IP 字面量及非法端口。
+ */
+bool win_extract_public_url_host(const wchar_t *url, bool require_https,
+				 const wchar_t **out_host, size_t *out_len);
+
+/*
+ * win_resolve_public_https_redirects - 逐跳安全跟随最多 max_hops 次公网 HTTPS 重定向
+ * 每一跳均用 curl --max-redirs 0 校验 Location 为公网 HTTPS，并按域隔离 Cookie。
+ */
+bool win_resolve_public_https_redirects(const wchar_t *url,
+					const wchar_t *ua,
+					const wchar_t *ref,
+					const wchar_t *cookies,
+					const wchar_t *cookie_domain,
+					int max_hops, bool cancelable,
+					wchar_t *out_url, size_t out_cap);
 
 #endif /* LUMIGTK_WIN_COMMON_H */

@@ -52,6 +52,8 @@ void favorites_free(struct favorites_store *fav);
 bool favorites_save(const struct favorites_store *fav);
 bool favorites_contains(const struct favorites_store *fav, const char *fname);
 bool favorites_toggle(struct favorites_store *fav, const char *fname);
+bool favorites_move_track(struct favorites_store *fav, const char *fname,
+			  int delta);
 void favorites_on_track_rename(struct favorites_store *fav,
 			       const char *old_fname, const char *new_fname);
 void favorites_on_track_delete(struct favorites_store *fav, const char *fname);

@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
+#include <arpa/inet.h>
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <gio/gio.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "common.h"
 
@@ -698,4 +701,352 @@ void run_cancel_active(void)
 	if (active_proc)
 		g_subprocess_force_exit(active_proc);
 	g_mutex_unlock(&active_proc_lock);
+}
+
+static size_t trim_trailing_dots(const char *host, char *buf, size_t cap)
+{
+	size_t len;
+
+	if (!host || !*host || !buf || cap < 2)
+		return 0;
+	len = g_strlcpy(buf, host, cap);
+	if (len >= cap)
+		return 0;
+	while (len > 0 && buf[len - 1] == '.')
+		buf[--len] = '\0';
+	return len;
+}
+
+bool host_matches_domain(const char *host, const char *domain)
+{
+	char hbuf[256];
+	size_t hlen = trim_trailing_dots(host, hbuf, sizeof(hbuf));
+	size_t dlen;
+
+	if (hlen == 0 || !domain || !*domain)
+		return false;
+	dlen = strlen(domain);
+	if (hlen < dlen ||
+	    g_ascii_strncasecmp(hbuf + hlen - dlen, domain, dlen) != 0)
+		return false;
+	return hlen == dlen || hbuf[hlen - dlen - 1] == '.';
+}
+
+bool is_public_hostname_syntax(const char *host)
+{
+	char hbuf[256];
+	size_t len = trim_trailing_dots(host, hbuf, sizeof(hbuf));
+	const unsigned char *p;
+	bool has_alpha = false;
+
+	if (len == 0)
+		return false;
+	if (g_ascii_strcasecmp(hbuf, "localhost") == 0 ||
+	    host_matches_domain(hbuf, "local") ||
+	    host_matches_domain(hbuf, "internal") ||
+	    host_matches_domain(hbuf, "localhost") ||
+	    host_matches_domain(hbuf, "arpa"))
+		return false;
+	for (p = (const unsigned char *)hbuf; *p; ++p) {
+		if (g_ascii_isalpha(*p))
+			has_alpha = true;
+		else if (!g_ascii_isdigit(*p) && *p != '.' && *p != '-')
+			return false;
+	}
+	return has_alpha && strchr(hbuf, '.') != NULL;
+}
+
+static bool is_public_ipv4_bytes(const unsigned char b[4])
+{
+	if (b[0] == 0 || b[0] == 10 || b[0] == 127)
+		return false;
+	if (b[0] == 100 && (b[1] & 0xC0) == 64)
+		return false;
+	if (b[0] == 169 && b[1] == 254)
+		return false;
+	if (b[0] == 172 && (b[1] & 0xF0) == 16)
+		return false;
+	if (b[0] == 192 && b[1] == 168)
+		return false;
+	if (b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2))
+		return false;
+	if (b[0] == 198 && (b[1] == 18 || b[1] == 19))
+		return false;
+	if (b[0] >= 224)
+		return false;
+	return true;
+}
+
+static bool is_public_ipv6_bytes(const unsigned char b[16])
+{
+	static const unsigned char v4map[12] = {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF,
+	};
+	int i;
+	bool all_zero = true;
+
+	if (memcmp(b, v4map, 12) == 0)
+		return is_public_ipv4_bytes(b + 12);
+	for (i = 0; i < 15; ++i) {
+		if (b[i] != 0) {
+			all_zero = false;
+			break;
+		}
+	}
+	if (all_zero && (b[15] == 0 || b[15] == 1))
+		return false;
+	if ((b[0] & 0xFE) == 0xFC)
+		return false;
+	if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80)
+		return false;
+	if (b[0] == 0xFF)
+		return false;
+	return true;
+}
+
+bool is_public_hostname_dns(const char *host)
+{
+	char hbuf[256];
+	struct addrinfo hints;
+	struct addrinfo *res = NULL;
+	struct addrinfo *it;
+	bool saw_any = false;
+	bool ok = true;
+
+	if (!is_public_hostname_syntax(host))
+		return false;
+	if (trim_trailing_dots(host, hbuf, sizeof(hbuf)) == 0)
+		return false;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(hbuf, NULL, &hints, &res) != 0 || !res)
+		return false;
+	for (it = res; it; it = it->ai_next) {
+		if (it->ai_family == AF_INET) {
+			const struct sockaddr_in *sa =
+				(const struct sockaddr_in *)it->ai_addr;
+
+			saw_any = true;
+			if (!is_public_ipv4_bytes(
+				    (const unsigned char *)&sa->sin_addr)) {
+				ok = false;
+				break;
+			}
+		} else if (it->ai_family == AF_INET6) {
+			const struct sockaddr_in6 *sa6 =
+				(const struct sockaddr_in6 *)it->ai_addr;
+
+			saw_any = true;
+			if (!is_public_ipv6_bytes(sa6->sin6_addr.s6_addr)) {
+				ok = false;
+				break;
+			}
+		}
+	}
+	freeaddrinfo(res);
+	return saw_any && ok;
+}
+
+bool is_public_https_url(const char *url, bool check_dns,
+			 char *out_host, size_t host_cap)
+{
+	GUri *uri;
+	const char *scheme;
+	const char *host;
+	const unsigned char *p;
+	bool ok = false;
+
+	if (out_host && host_cap > 0)
+		out_host[0] = '\0';
+	if (!url || !*url || strlen(url) > 2048)
+		return false;
+	for (p = (const unsigned char *)url; *p; ++p) {
+		if (*p <= 0x20 || *p == '\\')
+			return false;
+	}
+	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
+	if (!uri)
+		return false;
+	scheme = g_uri_get_scheme(uri);
+	host = g_uri_get_host(uri);
+	if (!scheme || g_ascii_strcasecmp(scheme, "https") != 0 ||
+	    g_uri_get_userinfo(uri) != NULL || !host || !*host)
+		goto out;
+	ok = check_dns ? is_public_hostname_dns(host)
+		       : is_public_hostname_syntax(host);
+	if (ok && out_host && host_cap > 0)
+		trim_trailing_dots(host, out_host, host_cap);
+out:
+	g_uri_unref(uri);
+	return ok;
+}
+
+bool is_safe_image_file(const char *path)
+{
+	unsigned char hdr[16];
+	FILE *fp;
+	size_t n;
+
+	if (!path || !*path)
+		return false;
+	fp = g_fopen(path, "rb");
+	if (!fp)
+		return false;
+	n = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (n < 4)
+		return false;
+	/* JPEG */
+	if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF)
+		return true;
+	/* PNG */
+	if (n >= 8 && hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' &&
+	    hdr[3] == 'G' && hdr[4] == 0x0D && hdr[5] == 0x0A &&
+	    hdr[6] == 0x1A && hdr[7] == 0x0A)
+		return true;
+	/* WebP: RIFF....WEBP */
+	if (n >= 12 && memcmp(hdr, "RIFF", 4) == 0 &&
+	    memcmp(hdr + 8, "WEBP", 4) == 0)
+		return true;
+	/* GIF */
+	if (n >= 6 && (memcmp(hdr, "GIF87a", 6) == 0 ||
+		       memcmp(hdr, "GIF89a", 6) == 0))
+		return true;
+	/* BMP */
+	if (hdr[0] == 'B' && hdr[1] == 'M')
+		return true;
+	/* AVIF / HEIF / ISO BMFF image */
+	if (n >= 12 && memcmp(hdr + 4, "ftyp", 4) == 0 &&
+	    (memcmp(hdr + 8, "avif", 4) == 0 ||
+	     memcmp(hdr + 8, "avis", 4) == 0 ||
+	     memcmp(hdr + 8, "heic", 4) == 0 ||
+	     memcmp(hdr + 8, "mif1", 4) == 0))
+		return true;
+	return false;
+}
+
+bool resolve_public_https_redirects(const char *url, const char *ua,
+				    const char *ref, const char *cookies,
+				    const char *cookie_domain,
+				    int max_hops, bool cancelable,
+				    char *out_url, size_t out_cap)
+{
+	char cur[2048];
+	char host[256];
+	int hop;
+
+	if (!url || !out_url || out_cap == 0)
+		return false;
+	if (!is_public_https_url(url, true, host, sizeof(host)))
+		return false;
+	if (g_strlcpy(cur, url, sizeof(cur)) >= sizeof(cur))
+		return false;
+	if (max_hops < 0)
+		max_hops = 0;
+
+	for (hop = 0; hop < max_hops; ++hop) {
+		const char *argv[28];
+		char *out = NULL;
+		char *err = NULL;
+		int n = 0;
+		bool send_ck = cookies && *cookies &&
+			       (!cookie_domain || !*cookie_domain ||
+				host_matches_domain(host, cookie_domain));
+		char *nl;
+		int code = 0;
+		const char *loc = NULL;
+		char *resolved = NULL;
+		char next_url[2048];
+
+		argv[n++] = "curl";
+		argv[n++] = "-sS";
+		argv[n++] = "-I";
+		argv[n++] = "--proto";
+		argv[n++] = "=https";
+		argv[n++] = "--max-redirs";
+		argv[n++] = "0";
+		argv[n++] = "--connect-timeout";
+		argv[n++] = "6";
+		argv[n++] = "--max-time";
+		argv[n++] = "10";
+		argv[n++] = "-o";
+		argv[n++] = "/dev/null";
+		argv[n++] = "-w";
+		argv[n++] = "%{http_code}\n%{redirect_url}";
+		if (ua && *ua) {
+			argv[n++] = "-A";
+			argv[n++] = ua;
+		}
+		if (ref && *ref) {
+			argv[n++] = "-e";
+			argv[n++] = ref;
+		}
+		if (send_ck) {
+			argv[n++] = "-b";
+			argv[n++] = cookies;
+		}
+		argv[n++] = "--";
+		argv[n++] = cur;
+		argv[n] = NULL;
+
+		if (cancelable) {
+			if (!run_command_cancelable(argv, &out, &err)) {
+				g_free(out);
+				g_free(err);
+				break;
+			}
+		} else {
+			if (!run_command(argv, &out, &err)) {
+				g_free(out);
+				g_free(err);
+				break;
+			}
+		}
+		g_free(err);
+		if (!out || !*out) {
+			g_free(out);
+			break;
+		}
+		code = atoi(out);
+		nl = strchr(out, '\n');
+		if (nl) {
+			loc = nl + 1;
+			while (*loc == ' ' || *loc == '\t')
+				++loc;
+			g_strchomp((char *)loc);
+		}
+		if (code < 300 || code >= 400 || !loc || !*loc) {
+			g_free(out);
+			break;
+		}
+		if (g_ascii_strncasecmp(loc, "http://", 7) == 0) {
+			resolved = g_strdup_printf("https://%s", loc + 7);
+		} else if (g_str_has_prefix(loc, "//")) {
+			resolved = g_strdup_printf("https:%s", loc);
+		} else {
+			resolved = g_uri_resolve_relative(
+				cur, loc, G_URI_FLAGS_NONE, NULL);
+		}
+		g_free(out);
+		if (!resolved)
+			return false;
+		if (g_ascii_strncasecmp(resolved, "http://", 7) == 0) {
+			char *up = g_strdup_printf("https://%s", resolved + 7);
+
+			g_free(resolved);
+			resolved = up;
+		}
+		if (!is_public_https_url(resolved, true, host, sizeof(host)) ||
+		    g_strlcpy(next_url, resolved, sizeof(next_url)) >=
+			    sizeof(next_url)) {
+			g_free(resolved);
+			return false;
+		}
+		g_free(resolved);
+		g_strlcpy(cur, next_url, sizeof(cur));
+	}
+	if (g_strlcpy(out_url, cur, out_cap) >= out_cap)
+		return false;
+	return true;
 }

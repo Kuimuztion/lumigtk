@@ -219,11 +219,11 @@ static void table_load_locked(struct cover_table *t)
 			r = table_upsert(t, wtrack);
 			if (r) {
 				if (win_is_safe_basename(wauto))
-					_snwprintf(r->auto_file, 256,
-						   L"%ls", wauto);
+					win_swprintf(r->auto_file, 256,
+						     L"%ls", wauto);
 				if (win_is_safe_basename(wcustom))
-					_snwprintf(r->custom_file, 256,
-						   L"%ls", wcustom);
+					win_swprintf(r->custom_file, 256,
+						     L"%ls", wcustom);
 			}
 		}
 		free(wtrack);
@@ -261,8 +261,7 @@ static void table_save_locked(const struct cover_table *t)
 		free(u_au);
 		free(u_cu);
 	}
-	fclose(fp);
-	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+	win_atomic_fclose_replace(fp, tmp, path);
 }
 
 /* 通过 WIC 将任意图片居中裁切为正方形并编码为高质量 JPEG 保存到目标路径 */
@@ -789,32 +788,30 @@ static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
 		return false;
 	}
 
-	/* 基于内容 SHA-256 去重：多首歌共用同一封面图时磁盘仅存一份 */
-	_snwprintf(fname, 256, L"img_%ls.jpg", hex);
-	fname[255] = L'\0';
-	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", cdir, fname);
-	dst[WIN_PATH_CAP - 1] = L'\0';
-
-	if (win_is_regular_file(dst)) {
-		DeleteFileW(tmp_path);
-	} else if (!MoveFileExW(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
-		DeleteFileW(tmp_path);
-		return false;
-	}
+	/* 基于内容 SHA-256 去重：在临界区内落盘并原子登记，防止并发 GC 误删 */
+	win_swprintf(fname, 256, L"img_%ls.jpg", hex);
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", cdir, fname);
 
 	lock_cov();
 	ensure_cache_locked();
+	if (win_is_regular_file(dst)) {
+		DeleteFileW(tmp_path);
+	} else if (!MoveFileExW(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
+		unlock_cov();
+		DeleteFileW(tmp_path);
+		return false;
+	}
 	r = table_upsert(&g_cov_cache, track_fname);
 	if (r) {
 		if (is_custom) {
 			/* 更换自定义封面时同步淘汰旧自定义封面与被遮盖的旧自动封面 */
-			_snwprintf(old_file, 256, L"%ls", r->custom_file);
-			_snwprintf(old_auto, 256, L"%ls", r->auto_file);
-			_snwprintf(r->custom_file, 256, L"%ls", fname);
+			win_swprintf(old_file, 256, L"%ls", r->custom_file);
+			win_swprintf(old_auto, 256, L"%ls", r->auto_file);
+			win_swprintf(r->custom_file, 256, L"%ls", fname);
 			r->auto_file[0] = L'\0';
 		} else {
-			_snwprintf(old_file, 256, L"%ls", r->auto_file);
-			_snwprintf(r->auto_file, 256, L"%ls", fname);
+			win_swprintf(old_file, 256, L"%ls", r->auto_file);
+			win_swprintf(r->auto_file, 256, L"%ls", fname);
 		}
 		table_save_locked(&g_cov_cache);
 		if (old_file[0] && _wcsicmp(old_file, fname) != 0)
@@ -963,7 +960,14 @@ static uint64_t scan_orphan_covers(bool remove_files)
 			uint64_t fsz;
 			wchar_t full[WIN_PATH_CAP];
 
+			size_t fnlen = wcslen(fd.cFileName);
+
 			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			/* 跳过正在写入的临时文件，防并发清缓存误删 */
+			if ((fnlen >= 4 &&
+			     _wcsicmp(fd.cFileName + fnlen - 4, L".tmp") == 0) ||
+			    wcsstr(fd.cFileName, L".tmp.") != NULL)
 				continue;
 			if (file_is_active_cover_locked(&g_cov_cache,
 							fd.cFileName, adir))
@@ -1002,7 +1006,7 @@ bool win_covers_extract_embedded(const wchar_t *audio_path,
 	wchar_t existing[WIN_PATH_CAP];
 	wchar_t wdir[WIN_PATH_CAP];
 	wchar_t tmp_jpg[WIN_PATH_CAP];
-	const wchar_t *argv[16];
+	const wchar_t *argv[20];
 	char *out = NULL;
 	bool ok = false;
 
@@ -1020,19 +1024,23 @@ bool win_covers_extract_embedded(const wchar_t *audio_path,
 	DeleteFileW(tmp_jpg);
 
 	argv[0] = L"ffmpeg";
-	argv[1] = L"-hide_banner";
-	argv[2] = L"-loglevel";
-	argv[3] = L"error";
-	argv[4] = L"-y";
-	argv[5] = L"-i";
-	argv[6] = audio_path;
-	argv[7] = L"-an";
-	argv[8] = L"-map";
-	argv[9] = L"0:v:0";
-	argv[10] = L"-frames:v";
-	argv[11] = L"1";
-	argv[12] = tmp_jpg;
-	argv[13] = NULL;
+	argv[1] = L"-nostdin";
+	argv[2] = L"-hide_banner";
+	argv[3] = L"-loglevel";
+	argv[4] = L"error";
+	argv[5] = L"-protocol_whitelist";
+	argv[6] = L"file";
+	argv[7] = L"-y";
+	argv[8] = L"-i";
+	argv[9] = audio_path;
+	argv[10] = L"-an";
+	argv[11] = L"-sn";
+	argv[12] = L"-map";
+	argv[13] = L"0:v:0";
+	argv[14] = L"-frames:v";
+	argv[15] = L"1";
+	argv[16] = tmp_jpg;
+	argv[17] = NULL;
 
 	if (win_run_command(argv, &out) && win_is_regular_file(tmp_jpg))
 		ok = win_covers_set_auto(track_fname, tmp_jpg);

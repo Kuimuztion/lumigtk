@@ -107,137 +107,175 @@ class PlaylistStore(private val context: Context) {
         }
 
         fun createPlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 rawName: String,
         ): Pair<List<PlaylistItem>, PlaylistItem?> {
-                val name = rawName.trim().take(64)
-                if (name.isEmpty()) {
-                        return Pair(current, null)
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val name = rawName.trim().take(64)
+                        if (name.isEmpty()) {
+                                return Pair(latest, null)
+                        }
+                        val id = UUID.randomUUID().toString()
+                                .replace("-", "").take(12)
+                        val item = PlaylistItem(id = id, name = name)
+                        val updated = latest + item
+                        savePlaylists(updated)
+                        return Pair(updated, item)
                 }
-                val id = UUID.randomUUID().toString().replace("-", "").take(12)
-                val item = PlaylistItem(id = id, name = name)
-                val updated = current + item
-                savePlaylists(updated)
-                return Pair(updated, item)
         }
 
         fun renamePlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 id: String,
                 rawName: String,
         ): List<PlaylistItem>? {
-                val name = rawName.trim().take(64)
-                if (name.isEmpty()) {
-                        return null
+                synchronized(lock) {
+                        val name = rawName.trim().take(64)
+                        if (name.isEmpty()) {
+                                return null
+                        }
+                        val latest = loadPlaylists()
+                        val updated = latest.map {
+                                if (it.id == id) it.copy(name = name) else it
+                        }
+                        savePlaylists(updated)
+                        return updated
                 }
-                val updated = current.map {
-                        if (it.id == id) it.copy(name = name) else it
-                }
-                savePlaylists(updated)
-                return updated
         }
 
         fun deletePlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 id: String,
         ): List<PlaylistItem> {
-                val victim = current.firstOrNull { it.id == id }
-                val updated = current.filterNot { it.id == id }
-                savePlaylists(updated)
-                if (victim != null && victim.coverPath.isNotEmpty()) {
-                        deleteOwnedImageIfUnused(victim.coverPath, updated)
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val victim = latest.firstOrNull { it.id == id }
+                        val updated = latest.filterNot { it.id == id }
+                        savePlaylists(updated)
+                        if (victim != null && victim.coverPath.isNotEmpty()) {
+                                deleteOwnedImageIfUnused(
+                                        victim.coverPath,
+                                        updated,
+                                )
+                        }
+                        return updated
                 }
-                return updated
         }
 
         fun setPlaylistCover(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 id: String,
                 uri: Uri,
         ): List<PlaylistItem>? {
-                val target = current.firstOrNull { it.id == id } ?: return null
                 val dst = saveUriImageDedup(uri, "pl", maxDim = 640)
                         ?: return null
-                val oldPath = target.coverPath
-                val updated = current.map {
-                        if (it.id == id) it.copy(coverPath = dst.absolutePath)
-                        else it
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val target = latest.firstOrNull { it.id == id }
+                        if (target == null) {
+                                deleteOwnedImageIfUnused(
+                                        dst.absolutePath,
+                                        latest,
+                                )
+                                return null
+                        }
+                        val oldPath = target.coverPath
+                        val updated = latest.map {
+                                if (it.id == id) {
+                                        it.copy(coverPath = dst.absolutePath)
+                                } else {
+                                        it
+                                }
+                        }
+                        savePlaylists(updated)
+                        if (oldPath.isNotEmpty() && oldPath != dst.absolutePath) {
+                                deleteOwnedImageIfUnused(oldPath, updated)
+                        }
+                        return updated
                 }
-                savePlaylists(updated)
-                if (oldPath.isNotEmpty() && oldPath != dst.absolutePath) {
-                        deleteOwnedImageIfUnused(oldPath, updated)
-                }
-                return updated
         }
 
         fun addTracksToPlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 playlistId: String,
                 trackNames: List<String>,
         ): Pair<List<PlaylistItem>, Int> {
-                var added = 0
-                val updated = current.map { pl ->
-                        if (pl.id != playlistId) {
-                                pl
-                        } else {
-                                val next = pl.trackNames.toMutableList()
-                                val existing = next.toHashSet()
-                                for (t in trackNames) {
-                                        if (t.isNotEmpty() && existing.add(t)) {
-                                                next.add(t)
-                                                added++
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        var added = 0
+                        val updated = latest.map { pl ->
+                                if (pl.id != playlistId) {
+                                        pl
+                                } else {
+                                        val next = pl.trackNames.toMutableList()
+                                        val existing = next.toHashSet()
+                                        for (t in trackNames) {
+                                                if (t.isNotEmpty() &&
+                                                        existing.add(t)
+                                                ) {
+                                                        next.add(t)
+                                                        added++
+                                                }
                                         }
+                                        pl.copy(trackNames = next)
                                 }
-                                pl.copy(trackNames = next)
                         }
+                        if (added > 0) {
+                                savePlaylists(updated)
+                        }
+                        return Pair(updated, added)
                 }
-                if (added > 0) {
-                        savePlaylists(updated)
-                }
-                return Pair(updated, added)
         }
 
         fun removeTrackFromPlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 playlistId: String,
                 trackName: String,
         ): List<PlaylistItem> {
-                val updated = current.map { pl ->
-                        if (pl.id != playlistId) {
-                                pl
-                        } else {
-                                pl.copy(
-                                        trackNames = pl.trackNames.filterNot {
-                                                it == trackName
-                                        },
-                                )
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val updated = latest.map { pl ->
+                                if (pl.id != playlistId) {
+                                        pl
+                                } else {
+                                        pl.copy(
+                                                trackNames = pl.trackNames
+                                                        .filterNot {
+                                                                it == trackName
+                                                        },
+                                        )
+                                }
                         }
+                        savePlaylists(updated)
+                        return updated
                 }
-                savePlaylists(updated)
-                return updated
         }
 
         fun moveTrackInPlaylist(
-                current: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
                 playlistId: String,
                 fromIndex: Int,
                 toIndex: Int,
         ): List<PlaylistItem> {
-                val updated = current.map { pl ->
-                        if (pl.id != playlistId ||
-                                fromIndex !in pl.trackNames.indices ||
-                                toIndex !in pl.trackNames.indices ||
-                                fromIndex == toIndex
-                        ) {
-                                pl
-                        } else {
-                                val next = pl.trackNames.toMutableList()
-                                next.add(toIndex, next.removeAt(fromIndex))
-                                pl.copy(trackNames = next)
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val updated = latest.map { pl ->
+                                if (pl.id != playlistId ||
+                                        fromIndex !in pl.trackNames.indices ||
+                                        toIndex !in pl.trackNames.indices ||
+                                        fromIndex == toIndex
+                                ) {
+                                        pl
+                                } else {
+                                        val next = pl.trackNames.toMutableList()
+                                        next.add(toIndex, next.removeAt(fromIndex))
+                                        pl.copy(trackNames = next)
+                                }
                         }
+                        savePlaylists(updated)
+                        return updated
                 }
-                savePlaylists(updated)
-                return updated
         }
 
         fun loadFavorites(): List<String> {
@@ -263,20 +301,23 @@ class PlaylistStore(private val context: Context) {
         }
 
         fun toggleFavorite(
-                current: List<String>,
+                @Suppress("UNUSED_PARAMETER") current: List<String>,
                 trackName: String,
         ): Pair<List<String>, Boolean> {
-                if (trackName.isEmpty()) {
-                        return Pair(current, false)
+                synchronized(lock) {
+                        val latest = loadFavorites()
+                        if (trackName.isEmpty()) {
+                                return Pair(latest, false)
+                        }
+                        val added = trackName !in latest
+                        val next = if (added) {
+                                listOf(trackName) + latest
+                        } else {
+                                latest.filterNot { it == trackName }
+                        }
+                        saveFavorites(next)
+                        return Pair(next, added)
                 }
-                val next = if (trackName in current) {
-                        current.filterNot { it == trackName }
-                } else {
-                        listOf(trackName) + current
-                }
-                val added = trackName !in current
-                saveFavorites(next)
-                return Pair(next, added)
         }
 
         fun loadHomeCovers(): Map<HomeCardKind, String> {
@@ -305,32 +346,38 @@ class PlaylistStore(private val context: Context) {
         }
 
         fun setHomeCover(
-                current: Map<HomeCardKind, String>,
+                @Suppress("UNUSED_PARAMETER") current: Map<HomeCardKind, String>,
                 kind: HomeCardKind,
                 uri: Uri,
         ): Map<HomeCardKind, String>? {
                 val dst = saveUriImageDedup(uri, "home", maxDim = 960)
                         ?: return null
-                val old = current[kind].orEmpty()
-                val next = current.toMutableMap()
-                next[kind] = dst.absolutePath
-                saveHomeCovers(next)
-                if (old.isNotEmpty() && old != dst.absolutePath) {
-                        deleteOwnedImageIfUnused(old)
+                synchronized(lock) {
+                        val latest = loadHomeCovers()
+                        val old = latest[kind].orEmpty()
+                        val next = latest.toMutableMap()
+                        next[kind] = dst.absolutePath
+                        saveHomeCovers(next)
+                        if (old.isNotEmpty() && old != dst.absolutePath) {
+                                deleteOwnedImageIfUnused(old)
+                        }
+                        return next
                 }
-                return next
         }
 
         fun clearHomeCover(
-                current: Map<HomeCardKind, String>,
+                @Suppress("UNUSED_PARAMETER") current: Map<HomeCardKind, String>,
                 kind: HomeCardKind,
         ): Pair<Map<HomeCardKind, String>, Boolean> {
-                val old = current[kind] ?: return Pair(current, false)
-                val next = current.toMutableMap()
-                next.remove(kind)
-                saveHomeCovers(next)
-                deleteOwnedImageIfUnused(old)
-                return Pair(next, true)
+                synchronized(lock) {
+                        val latest = loadHomeCovers()
+                        val old = latest[kind] ?: return Pair(latest, false)
+                        val next = latest.toMutableMap()
+                        next.remove(kind)
+                        saveHomeCovers(next)
+                        deleteOwnedImageIfUnused(old)
+                        return Pair(next, true)
+                }
         }
 
         private fun deleteOwnedImageIfUnused(
@@ -371,89 +418,114 @@ class PlaylistStore(private val context: Context) {
         }
 
         fun onTrackRename(
-                playlists: List<PlaylistItem>,
-                favorites: List<String>,
+                @Suppress("UNUSED_PARAMETER") playlists: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") favorites: List<String>,
                 oldName: String,
                 newName: String,
         ): Pair<List<PlaylistItem>, List<String>> {
-                if (oldName.isEmpty() || newName.isEmpty() || oldName == newName) {
-                        return Pair(playlists, favorites)
-                }
-                val nextPl = playlists.map { pl ->
-                        if (oldName in pl.trackNames) {
-                                pl.copy(
-                                        trackNames = pl.trackNames.map {
-                                                if (it == oldName) newName else it
-                                        },
-                                )
-                        } else {
-                                pl
+                synchronized(lock) {
+                        val latestPl = loadPlaylists()
+                        val latestFav = loadFavorites()
+                        if (oldName.isEmpty() || newName.isEmpty() ||
+                                oldName == newName
+                        ) {
+                                return Pair(latestPl, latestFav)
                         }
+                        val nextPl = latestPl.map { pl ->
+                                if (oldName in pl.trackNames) {
+                                        pl.copy(
+                                                trackNames = pl.trackNames.map {
+                                                        if (it == oldName) {
+                                                                newName
+                                                        } else {
+                                                                it
+                                                        }
+                                                },
+                                        )
+                                } else {
+                                        pl
+                                }
+                        }
+                        val nextFav = latestFav.map {
+                                if (it == oldName) newName else it
+                        }
+                        savePlaylists(nextPl)
+                        saveFavorites(nextFav)
+                        return Pair(nextPl, nextFav)
                 }
-                val nextFav = favorites.map { if (it == oldName) newName else it }
-                savePlaylists(nextPl)
-                saveFavorites(nextFav)
-                return Pair(nextPl, nextFav)
         }
 
         fun onTrackDelete(
-                playlists: List<PlaylistItem>,
-                favorites: List<String>,
+                @Suppress("UNUSED_PARAMETER") playlists: List<PlaylistItem>,
+                @Suppress("UNUSED_PARAMETER") favorites: List<String>,
                 trackName: String,
         ): Pair<List<PlaylistItem>, List<String>> {
-                if (trackName.isEmpty()) {
-                        return Pair(playlists, favorites)
-                }
-                val nextPl = playlists.map { pl ->
-                        if (trackName in pl.trackNames) {
-                                pl.copy(
-                                        trackNames = pl.trackNames.filterNot {
-                                                it == trackName
-                                        },
-                                )
-                        } else {
-                                pl
+                synchronized(lock) {
+                        val latestPl = loadPlaylists()
+                        val latestFav = loadFavorites()
+                        if (trackName.isEmpty()) {
+                                return Pair(latestPl, latestFav)
                         }
+                        val nextPl = latestPl.map { pl ->
+                                if (trackName in pl.trackNames) {
+                                        pl.copy(
+                                                trackNames = pl.trackNames
+                                                        .filterNot {
+                                                                it == trackName
+                                                        },
+                                        )
+                                } else {
+                                        pl
+                                }
+                        }
+                        val nextFav = latestFav.filterNot { it == trackName }
+                        savePlaylists(nextPl)
+                        saveFavorites(nextFav)
+                        return Pair(nextPl, nextFav)
                 }
-                val nextFav = favorites.filterNot { it == trackName }
-                savePlaylists(nextPl)
-                saveFavorites(nextFav)
-                return Pair(nextPl, nextFav)
         }
 
         /**
          * 统计 playlists 目录中未被引用的残留封面字节数。
          */
         fun getOrphanBytes(): Long {
-                val dir = playlistsDir()
-                val files = dir.listFiles() ?: return 0L
-                val live = referencedFileNames()
-                var total = 0L
-                for (f in files) {
-                        if (f.isFile && f.name !in live) {
-                                total += f.length()
+                synchronized(lock) {
+                        val dir = playlistsDir()
+                        val files = dir.listFiles() ?: return 0L
+                        val live = referencedFileNames()
+                        var total = 0L
+                        for (f in files) {
+                                if (f.isFile && f.name !in live &&
+                                        !f.name.endsWith(".tmp")
+                                ) {
+                                        total += f.length()
+                                }
                         }
+                        return total
                 }
-                return total
         }
 
         /**
          * 清理 playlists 目录中未被引用的残留封面文件，返回释放字节数。
          */
         fun gcOrphans(): Long {
-                val dir = playlistsDir()
-                val files = dir.listFiles() ?: return 0L
-                val live = referencedFileNames()
-                var freed = 0L
-                for (f in files) {
-                        if (f.isFile && f.name !in live) {
-                                val sz = f.length()
-                                if (f.delete()) {
-                                        freed += sz
+                synchronized(lock) {
+                        val dir = playlistsDir()
+                        val files = dir.listFiles() ?: return 0L
+                        val live = referencedFileNames()
+                        var freed = 0L
+                        for (f in files) {
+                                if (f.isFile && f.name !in live &&
+                                        !f.name.endsWith(".tmp")
+                                ) {
+                                        val sz = f.length()
+                                        if (f.delete()) {
+                                                freed += sz
+                                        }
                                 }
                         }
+                        return freed
                 }
-                return freed
         }
 
         private fun referencedFileNames(): Set<String> {

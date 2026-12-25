@@ -88,12 +88,18 @@ bool player_init(player_eos_fn on_eos, void *data)
 {
 	GstBus *bus;
 	GstElement *tempo;
+	GstElement *vsink;
 
 	eos_fn = on_eos;
 	eos_data = data;
 	playbin = gst_element_factory_make("playbin", "player");
 	if (!playbin)
 		return false;
+
+	/* 禁用内嵌封面触发的视频渲染管线，避免多余显存占用与弹出视频窗口 */
+	vsink = gst_element_factory_make("fakesink", "null-video-sink");
+	if (vsink)
+		g_object_set(playbin, "video-sink", vsink, NULL);
 
 	/* 尝试挂载 scaletempo 以在倍速播放时保持原声调 */
 	tempo = gst_element_factory_make("scaletempo", "tempo");

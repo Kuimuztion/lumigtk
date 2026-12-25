@@ -62,91 +62,13 @@ static bool is_url_wchar(wchar_t c)
 static bool host_matches(const wchar_t *host, size_t len,
 			 const wchar_t *domain)
 {
-	size_t dlen = wcslen(domain);
-
-	if (len < dlen || _wcsnicmp(host + len - dlen, domain, dlen) != 0)
-		return false;
-	return len == dlen || host[len - dlen - 1] == L'.';
+	return win_host_matches_domain(host, len, domain);
 }
 
-static bool is_public_hostname(const wchar_t *host, size_t len)
-{
-	size_t i;
-	bool has_alpha = false;
-
-	if (!host || len == 0)
-		return false;
-	if (host[0] == L'[' || host[len - 1] == L']')
-		return false;
-	if ((len == 9 && _wcsnicmp(host, L"localhost", 9) == 0) ||
-	    (len > 6 && _wcsnicmp(host + len - 6, L".local", 6) == 0) ||
-	    (len > 9 && _wcsnicmp(host + len - 9, L".internal", 9) == 0) ||
-	    (len > 10 && _wcsnicmp(host + len - 10, L".localhost", 10) == 0))
-		return false;
-	for (i = 0; i < len; ++i) {
-		wchar_t c = host[i];
-
-		if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'))
-			has_alpha = true;
-		else if (!((c >= L'0' && c <= L'9') || c == L'.' || c == L'-'))
-			return false;
-	}
-	/* 拒绝纯数字 IP 字面量（防 127.0.0.1 / 10.x / 169.254.x 等 SSRF） */
-	return has_alpha && wmemchr(host, L'.', len) != NULL;
-}
-
-/*
- * 严格解析 http(s) URL 权威段：拒绝控制字符、反斜杠与 userinfo(@)，
- * 彻底封堵 https://bilibili.com:x@127.0.0.1/ 类 SSRF 与 Cookie 泄露绕过。
- */
 static bool extract_url_host(const wchar_t *url, const wchar_t **out_host,
 			     size_t *out_len)
 {
-	const wchar_t *auth;
-	const wchar_t *p;
-	size_t auth_len = 0;
-	size_t host_len = 0;
-	size_t total = 0;
-
-	if (!url || !*url)
-		return false;
-	for (p = url; *p; ++p) {
-		if (*p <= 0x20 || *p == L'\\')
-			return false;
-		if (++total > 2048)
-			return false;
-	}
-	if (_wcsnicmp(url, L"https://", 8) == 0)
-		auth = url + 8;
-	else if (_wcsnicmp(url, L"http://", 7) == 0)
-		auth = url + 7;
-	else
-		return false;
-
-	while (auth[auth_len] && !wcschr(L"/?#", auth[auth_len])) {
-		if (auth[auth_len] == L'@')
-			return false;
-		++auth_len;
-	}
-	if (auth_len == 0)
-		return false;
-	while (host_len < auth_len && auth[host_len] != L':')
-		++host_len;
-	if (host_len == 0)
-		return false;
-	if (host_len < auth_len) {
-		size_t k;
-
-		for (k = host_len + 1; k < auth_len; ++k) {
-			if (auth[k] < L'0' || auth[k] > L'9')
-				return false;
-		}
-	}
-	if (!is_public_hostname(auth, host_len))
-		return false;
-	*out_host = auth;
-	*out_len = host_len;
-	return true;
+	return win_extract_public_url_host(url, false, out_host, out_len);
 }
 
 static bool host_supported(const wchar_t *url)
@@ -225,7 +147,7 @@ static void post_progress(struct import_job *job, double frac,
 		return;
 	}
 	ev->fraction = frac;
-	_snwprintf(ev->text, 128, L"%ls", text);
+	win_swprintf(ev->text, 128, L"%ls", text ? text : L"");
 	if (!PostMessageW(job->hwnd, WM_APP_IMPORT_PROGRESS, 0, (LPARAM)ev))
 		free(ev);
 }
@@ -236,10 +158,10 @@ static void set_job_error(struct import_job *job, const wchar_t *prefix,
 	wchar_t *msg = win_error_msg(prefix, err);
 
 	if (msg) {
-		_snwprintf(job->message, 512, L"%ls", msg);
+		win_swprintf(job->message, 512, L"%ls", msg);
 		free(msg);
 	} else {
-		_snwprintf(job->message, 512, L"%ls", prefix);
+		win_swprintf(job->message, 512, L"%ls", prefix);
 	}
 }
 
@@ -357,6 +279,30 @@ static const char *decode_json_str(const char *q, char *out, size_t cap)
 								 (b << 8) |
 								 (c << 4) | d);
 
+				if (cp >= 0xD800 && cp <= 0xDBFF &&
+				    p[5] == '\\' && p[6] == 'u' &&
+				    p[7] && p[8] && p[9] && p[10]) {
+					int a2 = hex_val(p[7]);
+					int b2 = hex_val(p[8]);
+					int c2 = hex_val(p[9]);
+					int d2 = hex_val(p[10]);
+
+					if (a2 >= 0 && b2 >= 0 &&
+					    c2 >= 0 && d2 >= 0) {
+						unsigned int lo = (unsigned int)(
+							(a2 << 12) | (b2 << 8) |
+							(c2 << 4) | d2);
+
+						if (lo >= 0xDC00 &&
+						    lo <= 0xDFFF) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+				}
 				if (cp < 0xD800 || cp > 0xDFFF)
 					n = append_utf8_cp(out, n, cap, cp);
 			}
@@ -499,21 +445,24 @@ static bool curl_fetch_text(const wchar_t *url, const wchar_t *ua,
 			    char **out_text)
 {
 	const wchar_t *argv[28];
+	wchar_t final_url[2048];
 	const wchar_t *host = NULL;
 	size_t hlen = 0;
 	int n = 0;
 
-	if (!extract_url_host(url, &host, &hlen))
+	if (!win_resolve_public_https_redirects(url, ua ? ua : BILI_UA_W, ref,
+						cookies, L"bilibili.com",
+						4, true, final_url, 2048))
+		return false;
+	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
 		return false;
 	argv[n++] = L"curl";
-	argv[n++] = L"-sSL";
+	argv[n++] = L"-sS";
 	argv[n++] = L"--compressed";
 	argv[n++] = L"--proto";
 	argv[n++] = L"=https";
-	argv[n++] = L"--proto-redir";
-	argv[n++] = L"=https";
 	argv[n++] = L"--max-redirs";
-	argv[n++] = L"4";
+	argv[n++] = L"0";
 	argv[n++] = L"--connect-timeout";
 	argv[n++] = L"8";
 	argv[n++] = L"--max-time";
@@ -526,12 +475,13 @@ static bool curl_fetch_text(const wchar_t *url, const wchar_t *ua,
 		argv[n++] = L"-e";
 		argv[n++] = ref;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies &&
+	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
 		argv[n++] = L"-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = L"--";
-	argv[n++] = url;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 	return win_run_command_cancelable(argv, out_text) && *out_text &&
 	       **out_text;
@@ -582,24 +532,26 @@ static bool curl_download_stream(struct import_job *job, const wchar_t *url,
 				 const wchar_t *ref, const wchar_t *cookies)
 {
 	const wchar_t *argv[32];
+	wchar_t final_url[2048];
 	const wchar_t *host = NULL;
 	size_t hlen = 0;
 	char *tail = NULL;
 	int n = 0;
 	bool ok;
 
-	if (!extract_url_host(url, &host, &hlen))
+	if (!win_resolve_public_https_redirects(url, ua ? ua : BILI_UA_W, ref,
+						cookies, L"bilibili.com",
+						5, true, final_url, 2048))
+		return false;
+	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
 		return false;
 	argv[n++] = L"curl";
 	argv[n++] = L"-#";
-	argv[n++] = L"-L";
 	argv[n++] = L"--fail";
 	argv[n++] = L"--proto";
 	argv[n++] = L"=https";
-	argv[n++] = L"--proto-redir";
-	argv[n++] = L"=https";
 	argv[n++] = L"--max-redirs";
-	argv[n++] = L"5";
+	argv[n++] = L"0";
 	argv[n++] = L"--connect-timeout";
 	argv[n++] = L"10";
 	argv[n++] = L"--max-time";
@@ -610,14 +562,15 @@ static bool curl_download_stream(struct import_job *job, const wchar_t *url,
 		argv[n++] = L"-e";
 		argv[n++] = ref;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies &&
+	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
 		argv[n++] = L"-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = L"-o";
 	argv[n++] = dst_path;
 	argv[n++] = L"--";
-	argv[n++] = url;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 
 	ok = win_run_streamed(argv, on_curl_prog_line, job, &tail) &&
@@ -634,6 +587,7 @@ static void download_cover_best_effort(const char *raw_url,
 				       wchar_t *out_cover, size_t ccap)
 {
 	wchar_t pic_url[2048] = { 0 };
+	wchar_t final_url[2048] = { 0 };
 	wchar_t cpath[WIN_PATH_CAP];
 	const wchar_t *cargv[26];
 	char *cout = NULL;
@@ -641,18 +595,19 @@ static void download_cover_best_effort(const char *raw_url,
 
 	if (!raw_url || !*raw_url || !safe_https_url(raw_url, pic_url, 2048))
 		return;
-	_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls_%08lx_cov.img",
-		   vdir, prefix, (unsigned long)GetTickCount());
-	cpath[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_resolve_public_https_redirects(pic_url, ua ? ua : BILI_UA_W,
+						ref, NULL, NULL, 3, true,
+						final_url, 2048))
+		return;
+	win_swprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls_%08lx_cov.img",
+		     vdir, prefix, (unsigned long)GetTickCount());
 	cargv[n++] = L"curl";
-	cargv[n++] = L"-sSL";
+	cargv[n++] = L"-sS";
 	cargv[n++] = L"--fail";
 	cargv[n++] = L"--proto";
 	cargv[n++] = L"=https";
-	cargv[n++] = L"--proto-redir";
-	cargv[n++] = L"=https";
 	cargv[n++] = L"--max-redirs";
-	cargv[n++] = L"3";
+	cargv[n++] = L"0";
 	cargv[n++] = L"--max-time";
 	cargv[n++] = L"8";
 	cargv[n++] = L"--max-filesize";
@@ -666,13 +621,12 @@ static void download_cover_best_effort(const char *raw_url,
 	cargv[n++] = L"-o";
 	cargv[n++] = cpath;
 	cargv[n++] = L"--";
-	cargv[n++] = pic_url;
+	cargv[n++] = final_url;
 	cargv[n] = NULL;
 
 	if (win_run_command_cancelable(cargv, &cout) &&
 	    win_is_regular_file(cpath)) {
-		_snwprintf(out_cover, ccap, L"%ls", cpath);
-		out_cover[ccap - 1] = L'\0';
+		win_swprintf(out_cover, ccap, L"%ls", cpath);
 	} else {
 		DeleteFileW(cpath);
 	}
@@ -1673,7 +1627,7 @@ static bool run_import(struct import_job *job)
 	free(bili_sub_json);
 	DeleteFileW(video);
 	win_audio_opt_mark_current(job->audio_path);
-	_snwprintf(job->message, 512, L"已导入: %ls", name);
+	win_swprintf(job->message, 512, L"已导入: %ls", name);
 	return true;
 }
 
@@ -1690,10 +1644,10 @@ static DWORD WINAPI import_worker(LPVOID p)
 		post_progress(job, 1.0, L"导入完成");
 	if (res && job->hwnd) {
 		res->ok = ok;
-		_snwprintf(res->message, 512, L"%ls",
-			   job->message[0] ? job->message : L"导入失败");
-		_snwprintf(res->audio_path, WIN_PATH_CAP, L"%ls",
-			   job->audio_path);
+		win_swprintf(res->message, 512, L"%ls",
+			     job->message[0] ? job->message : L"导入失败");
+		win_swprintf(res->audio_path, WIN_PATH_CAP, L"%ls",
+			     job->audio_path);
 		if (!PostMessageW(job->hwnd, WM_APP_IMPORT_DONE, 0,
 				  (LPARAM)res))
 			free(res);

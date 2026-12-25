@@ -402,6 +402,9 @@ void win_player_seek(int64_t ns)
 		ns = 0;
 	if (duration_ns > 0 && ns > duration_ns)
 		ns = duration_ns;
+	/* 若处于暂停恢复后的待定位态，同步更新 pending_seek_ns 防止下次 Play 覆写回旧位置 */
+	if (pending_seek_ns >= 0)
+		pending_seek_ns = ns;
 	PropVariantInit(&pv);
 	pv.vt = VT_I8;
 	pv.hVal.QuadPart = ns / HNS_TO_NS;

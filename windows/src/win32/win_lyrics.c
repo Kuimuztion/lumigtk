@@ -233,12 +233,7 @@ static bool src_table_save_locked(const struct source_table *t)
 		free(uf);
 		free(uu);
 	}
-	fclose(fp);
-	if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
-		DeleteFileW(tmp);
-		return false;
-	}
-	return true;
+	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
 bool win_lyrics_set_source(const wchar_t *track_fname,
@@ -660,25 +655,50 @@ void win_lyrics_on_delete(const wchar_t *track_fname)
 
 /* ---------- SRT / VTT 视频字幕转 LRC（完整保留多行字幕） ---------- */
 
+static bool parse_frac_ms(const char *p, int *out_ms)
+{
+	int scale = 100;
+	int ms = 0;
+	int digits = 0;
+
+	while (*p >= '0' && *p <= '9') {
+		if (scale > 0) {
+			ms += (*p - '0') * scale;
+			scale /= 10;
+		}
+		++digits;
+		++p;
+	}
+	if (digits == 0)
+		return false;
+	*out_ms = ms;
+	return true;
+}
+
 static bool parse_srt_timestamp(const char *s, int64_t *out_ms)
 {
 	int a = 0;
 	int b = 0;
 	int c = 0;
 	int ms = 0;
+	int consumed = 0;
 
-	if (sscanf(s, "%d:%d:%d,%d", &a, &b, &c, &ms) == 4 ||
-	    sscanf(s, "%d:%d:%d.%d", &a, &b, &c, &ms) == 4) {
-		if (a < 0 || b < 0 || c < 0 || ms < 0 || a > 999 || b > 59 ||
-		    c > 59 || ms > 999)
+	if ((sscanf(s, "%d:%d:%d,%n", &a, &b, &c, &consumed) == 3 &&
+	     consumed > 0) ||
+	    (sscanf(s, "%d:%d:%d.%n", &a, &b, &c, &consumed) == 3 &&
+	     consumed > 0)) {
+		if (a < 0 || b < 0 || c < 0 || a > 999 || b > 59 || c > 59 ||
+		    !parse_frac_ms(s + consumed, &ms))
 			return false;
 		*out_ms = ((int64_t)a * 3600LL + (int64_t)b * 60LL + c) *
 			  1000LL + ms;
 		return true;
 	}
-	if (sscanf(s, "%d:%d.%d", &b, &c, &ms) == 3 ||
-	    sscanf(s, "%d:%d,%d", &b, &c, &ms) == 3) {
-		if (b < 0 || c < 0 || ms < 0 || b > 999 || c > 59 || ms > 999)
+	consumed = 0;
+	if ((sscanf(s, "%d:%d.%n", &b, &c, &consumed) == 2 && consumed > 0) ||
+	    (sscanf(s, "%d:%d,%n", &b, &c, &consumed) == 2 && consumed > 0)) {
+		if (b < 0 || c < 0 || b > 999 || c > 59 ||
+		    !parse_frac_ms(s + consumed, &ms))
 			return false;
 		*out_ms = ((int64_t)b * 60LL + c) * 1000LL + ms;
 		return true;
@@ -915,6 +935,30 @@ static const char *decode_json_str_dyn(const char *q, char **out_buf)
 								 (b << 8) |
 								 (c << 4) | d);
 
+				if (cp >= 0xD800 && cp <= 0xDBFF &&
+				    p[5] == '\\' && p[6] == 'u' &&
+				    p[7] && p[8] && p[9] && p[10]) {
+					int a2 = hex_val(p[7]);
+					int b2 = hex_val(p[8]);
+					int c2 = hex_val(p[9]);
+					int d2 = hex_val(p[10]);
+
+					if (a2 >= 0 && b2 >= 0 &&
+					    c2 >= 0 && d2 >= 0) {
+						unsigned int lo = (unsigned int)(
+							(a2 << 12) | (b2 << 8) |
+							(c2 << 4) | d2);
+
+						if (lo >= 0xDC00 &&
+						    lo <= 0xDFFF) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+				}
 				if (cp < 0xD800 || cp > 0xDFFF)
 					len = append_utf8_cp(buf, len, cap, cp);
 			}
@@ -1171,44 +1215,25 @@ static void url_encode_utf8(const char *s, wchar_t *out, size_t cap)
 
 static bool is_safe_public_https(const wchar_t *url)
 {
-	const wchar_t *auth;
-	const wchar_t *p;
-	size_t len = 0;
-	bool all_ip = true;
-
-	if (!url || _wcsnicmp(url, L"https://", 8) != 0)
-		return false;
-	for (p = url; *p; ++p) {
-		if (*p <= 0x20 || *p == L'\\')
-			return false;
-	}
-	auth = url + 8;
-	while (auth[len] && !wcschr(L"/?#:", auth[len])) {
-		if (auth[len] == L'@')
-			return false;
-		if (!((auth[len] >= L'0' && auth[len] <= L'9') ||
-		      auth[len] == L'.' || auth[len] == L'[' ||
-		      auth[len] == L']'))
-			all_ip = false;
-		++len;
-	}
-	if (len == 0 || all_ip)
-		return false;
-	if ((len == 9 && _wcsnicmp(auth, L"localhost", 9) == 0) ||
-	    (len > 6 && _wcsnicmp(auth + len - 6, L".local", 6) == 0) ||
-	    (len > 9 && _wcsnicmp(auth + len - 9, L".internal", 9) == 0))
-		return false;
-	return true;
+	return win_extract_public_url_host(url, true, NULL, NULL);
 }
 
 static char *curl_https_get(const wchar_t *url, const wchar_t *referer,
 			    const wchar_t *cookies)
 {
 	const wchar_t *argv[28];
+	wchar_t final_url[2048];
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
 	char *out = NULL;
 	int n = 0;
 
-	if (!is_safe_public_https(url))
+	if (!win_resolve_public_https_redirects(url, LYRICS_UA_W, referer,
+						cookies, L"bilibili.com",
+						3, false,
+						final_url, 2048))
+		return NULL;
+	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
 		return NULL;
 	argv[n++] = L"curl";
 	argv[n++] = L"-sS";
@@ -1216,10 +1241,8 @@ static char *curl_https_get(const wchar_t *url, const wchar_t *referer,
 	argv[n++] = L"--compressed";
 	argv[n++] = L"--proto";
 	argv[n++] = L"=https";
-	argv[n++] = L"--proto-redir";
-	argv[n++] = L"=https";
 	argv[n++] = L"--max-redirs";
-	argv[n++] = L"3";
+	argv[n++] = L"0";
 	argv[n++] = L"--connect-timeout";
 	argv[n++] = L"8";
 	argv[n++] = L"--max-time";
@@ -1232,12 +1255,13 @@ static char *curl_https_get(const wchar_t *url, const wchar_t *referer,
 		argv[n++] = L"-e";
 		argv[n++] = referer;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies &&
+	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
 		argv[n++] = L"-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = L"--";
-	argv[n++] = url;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 	if (!win_run_command(argv, &out) || !out || !*out) {
 		free(out);
@@ -1495,9 +1519,9 @@ static bool try_fetch_bili_sub_by_search(const wchar_t *query,
 					    out_needs_cookie)) {
 					wchar_t src_u[128];
 
-					_snwprintf(src_u, 128,
-						   L"https://www.bilibili.com"
-						   L"/video/%ls", wb);
+					win_swprintf(src_u, 128,
+						     L"https://www.bilibili.com"
+						     L"/video/%ls", wb);
 					win_lyrics_set_source(track_fname,
 							      src_u);
 					free(wb);
@@ -1529,18 +1553,22 @@ static bool try_fetch_yt_sub_by_url(const wchar_t *src_url,
 	bool has_cookies = win_cookies_path(cookies, WIN_PATH_CAP);
 	bool ok = false;
 
-	if (!src_url || (!wcsstr(src_url, L"youtube.com") &&
-			 !wcsstr(src_url, L"youtu.be")))
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+
+	if (!src_url ||
+	    !win_extract_public_url_host(src_url, true, &host, &hlen) ||
+	    (!win_host_matches_domain(host, hlen, L"youtube.com") &&
+	     !win_host_matches_domain(host, hlen, L"youtu.be")))
 		return false;
 	if (!win_tmp_work_dir(wdir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(sub_dir, WIN_PATH_CAP, L"%ls\\sub_%08lx_%08lx", wdir,
-		   (unsigned long)GetCurrentProcessId(),
-		   (unsigned long)GetTickCount());
-	sub_dir[WIN_PATH_CAP - 1] = L'\0';
+	win_swprintf(sub_dir, WIN_PATH_CAP, L"%ls\\sub_%08lx_%08lx", wdir,
+		     (unsigned long)GetCurrentProcessId(),
+		     (unsigned long)GetTickCount());
 	if (!win_ensure_dir(sub_dir))
 		return false;
-	_snwprintf(tmpl, WIN_PATH_CAP, L"%ls\\sub.%%(ext)s", sub_dir);
+	win_swprintf(tmpl, WIN_PATH_CAP, L"%ls\\sub.%%(ext)s", sub_dir);
 
 	argv[n++] = L"yt-dlp";
 	argv[n++] = L"--no-playlist";

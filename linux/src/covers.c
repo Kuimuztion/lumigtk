@@ -299,21 +299,29 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 	/*
 	 * 解码前先探查图片头尺寸，防御超高分辨率图片解压炸弹 OOM；
 	 * 若系统缺少 webp-pixbuf-loader 等导致 gdk-pixbuf 无法识别（如抖音 WebP 封面），
-	 * 自动通过 ffmpeg 单帧转为临时 JPEG 后再缩放落盘。
+	 * 仅在魔数确认为受支持图片后，使用受限白名单协议的 ffmpeg 单帧转为临时 JPEG。
 	 */
 	if (!gdk_pixbuf_get_file_info(load_path, &iw, &ih) ||
 	    iw <= 0 || ih <= 0) {
-		char *wdir = tmp_work_dir();
+		char *wdir;
 		char *out = NULL;
 		char *err = NULL;
 
+		if (!is_safe_image_file(src_path))
+			return false;
+		wdir = tmp_work_dir();
 		fallback_jpg = g_strdup_printf("%s/cov_fb_%08x.jpg", wdir,
 					       g_random_int());
 		g_free(wdir);
 		{
 			const char *argv[] = {
-				"ffmpeg", "-hide_banner", "-loglevel", "error",
-				"-y", "-i", src_path, "-vframes", "1",
+				"ffmpeg", "-nostdin", "-hide_banner",
+				"-loglevel", "error",
+				"-protocol_whitelist", "file",
+				"-y", "-i", src_path, "-an", "-sn",
+				"-frames:v", "1",
+				"-vf", "scale='min(1280,iw)':'min(1280,ih)':"
+				       "force_original_aspect_ratio=decrease",
 				"-q:v", "3", fallback_jpg, NULL,
 			};
 
@@ -488,13 +496,17 @@ static bool store_cover(const char *track_fname, const char *src_image,
 		g_free(dir);
 		return false;
 	}
-	/* 基于内容 SHA-256 去重：多首歌共用同一封面图仅存一份 */
+	/* 基于内容 SHA-256 去重：在锁内移动落盘并原子登记，避免并发 GC 误删 */
 	new_name = g_strdup_printf("img_%s.jpg", hex);
 	g_free(hex);
 	dst_path = g_build_filename(dir, new_name, NULL);
+
+	g_mutex_lock(&cover_lock);
+	ensure_loaded_locked();
 	if (g_file_test(dst_path, G_FILE_TEST_IS_REGULAR)) {
 		g_unlink(tmp_path);
 	} else if (!move_or_copy_replace(tmp_path, dst_path)) {
+		g_mutex_unlock(&cover_lock);
 		g_unlink(tmp_path);
 		g_free(tmp_path);
 		g_free(dst_path);
@@ -504,8 +516,6 @@ static bool store_cover(const char *track_fname, const char *src_image,
 	}
 	g_free(tmp_path);
 
-	g_mutex_lock(&cover_lock);
-	ensure_loaded_locked();
 	r = g_hash_table_lookup(cover_cache, track_fname);
 	if (!r) {
 		r = g_new0(struct cover_rec, 1);
@@ -592,17 +602,21 @@ bool covers_extract_embedded(const char *audio_path, const char *track_fname)
 	wdir = tmp_work_dir();
 	tmp = g_strdup_printf("%s/emb_%08x.jpg", wdir, g_random_int());
 	argv[0] = "ffmpeg";
-	argv[1] = "-hide_banner";
-	argv[2] = "-loglevel";
-	argv[3] = "error";
-	argv[4] = "-y";
-	argv[5] = "-i";
-	argv[6] = audio_path;
-	argv[7] = "-an";
-	argv[8] = "-vframes";
-	argv[9] = "1";
-	argv[10] = tmp;
-	argv[11] = NULL;
+	argv[1] = "-nostdin";
+	argv[2] = "-hide_banner";
+	argv[3] = "-loglevel";
+	argv[4] = "error";
+	argv[5] = "-protocol_whitelist";
+	argv[6] = "file";
+	argv[7] = "-y";
+	argv[8] = "-i";
+	argv[9] = audio_path;
+	argv[10] = "-an";
+	argv[11] = "-sn";
+	argv[12] = "-frames:v";
+	argv[13] = "1";
+	argv[14] = tmp;
+	argv[15] = NULL;
 	if (run_command(argv, &out, &err) &&
 	    g_file_test(tmp, G_FILE_TEST_IS_REGULAR))
 		ok = covers_set_auto(track_fname, tmp);
@@ -709,9 +723,10 @@ static uint64_t scan_orphans(bool do_delete)
 		char *full;
 		GStatBuf st;
 
-		/* 跳过活跃封面及正在写入的临时文件，防止误判误删 */
+		/* 跳过活跃封面及正在写入的临时文件（含 .cov_*.tmp 与 *.tmp.*），防止误判误删 */
 		if (is_file_active_locked(name, adir) ||
-		    strstr(name, ".tmp.") != NULL)
+		    strstr(name, ".tmp.") != NULL ||
+		    g_str_has_suffix(name, ".tmp"))
 			continue;
 		full = g_build_filename(dir, name, NULL);
 		if (g_lstat(full, &st) == 0 && S_ISREG(st.st_mode)) {

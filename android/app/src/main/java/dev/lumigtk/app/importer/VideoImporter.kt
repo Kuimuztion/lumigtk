@@ -1415,7 +1415,7 @@ class VideoImporter(
                         return out
                 }
 
-                private fun findMatchingBracket(
+                internal fun findMatchingBracket(
                         s: String,
                         openPos: Int,
                         openCh: Char,
@@ -1507,7 +1507,7 @@ class VideoImporter(
                 }
 
                 private fun hostMatches(host: String, domain: String): Boolean {
-                        val low = host.lowercase()
+                        val low = host.trimEnd('.').lowercase()
                         return low == domain || low.endsWith(".$domain")
                 }
 

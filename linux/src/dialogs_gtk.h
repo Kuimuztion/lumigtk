@@ -21,11 +21,11 @@ typedef void (*add_tracks_cb)(GPtrArray *selected_fnames, void *data);
 void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 			   const char *initial, const char *placeholder,
 			   const char *confirm_label, name_dialog_cb on_ok,
-			   void *data);
+			   void *data, GDestroyNotify destroy_data);
 
 void lumi_open_confirm_delete(GtkWindow *parent, const char *title,
 			      const char *message, confirm_dialog_cb on_ok,
-			      void *data);
+			      void *data, GDestroyNotify destroy_data);
 
 void lumi_open_import_dialog(GtkWindow *parent, import_dialog_cb on_url,
 			     confirm_dialog_cb on_pick_local, void *data);
@@ -34,7 +34,8 @@ void lumi_open_add_tracks_dialog(GtkWindow *parent,
 				 const struct playlist_item *pl,
 				 GPtrArray *all_track_paths,
 				 const struct monet_palette *pal,
-				 add_tracks_cb on_add, void *data);
+				 add_tracks_cb on_add, void *data,
+				 GDestroyNotify destroy_data);
 
 /* ---------- 5 卡片可滚动 M3 设置窗口 ---------- */
 

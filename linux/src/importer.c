@@ -68,33 +68,8 @@ static bool url_char(unsigned char c)
 
 static bool host_matches(const char *host, size_t len, const char *domain)
 {
-	size_t dlen = strlen(domain);
-
-	if (len < dlen ||
-	    g_ascii_strncasecmp(host + len - dlen, domain, dlen) != 0)
-		return false;
-	return len == dlen || host[len - dlen - 1] == '.';
-}
-
-static bool is_public_hostname(const char *host)
-{
-	const unsigned char *p;
-	bool has_alpha = false;
-
-	if (!host || !*host)
-		return false;
-	if (g_ascii_strcasecmp(host, "localhost") == 0 ||
-	    g_str_has_suffix(host, ".local") ||
-	    g_str_has_suffix(host, ".internal") ||
-	    g_str_has_suffix(host, ".localhost"))
-		return false;
-	for (p = (const unsigned char *)host; *p; ++p) {
-		if (g_ascii_isalpha(*p))
-			has_alpha = true;
-		else if (!g_ascii_isdigit(*p) && *p != '.' && *p != '-')
-			return false;
-	}
-	return has_alpha && strchr(host, '.') != NULL;
+	(void)len;
+	return host_matches_domain(host, domain);
 }
 
 static bool host_supported(const char *url)
@@ -103,7 +78,6 @@ static bool host_supported(const char *url)
 	const char *scheme;
 	const char *host;
 	const unsigned char *p;
-	size_t len;
 	size_t i;
 	bool ok = false;
 
@@ -122,11 +96,10 @@ static bool host_supported(const char *url)
 	    (g_ascii_strcasecmp(scheme, "https") != 0 &&
 	     g_ascii_strcasecmp(scheme, "http") != 0))
 		goto out;
-	if (g_uri_get_userinfo(uri) != NULL || !is_public_hostname(host))
+	if (g_uri_get_userinfo(uri) != NULL || !is_public_hostname_syntax(host))
 		goto out;
-	len = strlen(host);
 	for (i = 0; supported_hosts[i]; ++i) {
-		if (host_matches(host, len, supported_hosts[i])) {
+		if (host_matches_domain(host, supported_hosts[i])) {
 			ok = true;
 			break;
 		}
@@ -317,6 +290,30 @@ static const char *decode_json_str(const char *q, char *out, size_t cap)
 				gunichar cp = (gunichar)((a << 12) | (b << 8) |
 							 (c << 4) | d);
 
+				if (cp >= 0xD800 && cp <= 0xDBFF &&
+				    p[5] == '\\' && p[6] == 'u' &&
+				    p[7] && p[8] && p[9] && p[10]) {
+					int a2 = hex_val(p[7]);
+					int b2 = hex_val(p[8]);
+					int c2 = hex_val(p[9]);
+					int d2 = hex_val(p[10]);
+
+					if (a2 >= 0 && b2 >= 0 &&
+					    c2 >= 0 && d2 >= 0) {
+						gunichar lo = (gunichar)(
+							(a2 << 12) | (b2 << 8) |
+							(c2 << 4) | d2);
+
+						if (lo >= 0xDC00 &&
+						    lo <= 0xDFFF) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+				}
 				if (g_unichar_validate(cp))
 					g_string_append_unichar(g, cp);
 			}
@@ -424,31 +421,11 @@ static const char *find_matching_bracket(const char *open_pos, char open_ch,
 static bool safe_https_url(const char *raw, char *out, size_t cap)
 {
 	char *norm = normalize_https(raw);
-	GUri *uri = NULL;
-	const char *scheme;
-	const char *host;
-	const unsigned char *p;
 	bool ok = false;
 
-	if (!norm || !*norm || strlen(norm) > 2048)
-		goto out;
-	for (p = (const unsigned char *)norm; *p; ++p) {
-		if (*p <= 0x20 || *p == '\\')
-			goto out;
-	}
-	uri = g_uri_parse(norm, G_URI_FLAGS_NONE, NULL);
-	if (!uri)
-		goto out;
-	scheme = g_uri_get_scheme(uri);
-	host = g_uri_get_host(uri);
-	if (!scheme || g_ascii_strcasecmp(scheme, "https") != 0 ||
-	    g_uri_get_userinfo(uri) != NULL || !is_public_hostname(host))
-		goto out;
-	g_strlcpy(out, norm, cap);
-	ok = true;
-out:
-	if (uri)
-		g_uri_unref(uri);
+	if (norm && is_public_https_url(norm, true, NULL, 0) &&
+	    g_strlcpy(out, norm, cap) < cap)
+		ok = true;
 	g_free(norm);
 	return ok;
 }
@@ -459,20 +436,26 @@ static bool curl_fetch_text(const char *url, const char *ua, const char *ref,
 	const char *argv[28];
 	char *err = NULL;
 	char safe[2048];
+	char final_url[2048];
+	char host[256];
 	int n = 0;
 	bool ok;
 
 	if (!safe_https_url(url, safe, sizeof(safe)))
 		return false;
+	if (!resolve_public_https_redirects(safe, ua ? ua : BILI_UA, ref,
+					    cookies, "bilibili.com", 4, true,
+					    final_url, sizeof(final_url)))
+		return false;
+	if (!is_public_https_url(final_url, true, host, sizeof(host)))
+		return false;
 	argv[n++] = "curl";
-	argv[n++] = "-sSL";
+	argv[n++] = "-sS";
 	argv[n++] = "--compressed";
 	argv[n++] = "--proto";
 	argv[n++] = "=https";
-	argv[n++] = "--proto-redir";
-	argv[n++] = "=https";
 	argv[n++] = "--max-redirs";
-	argv[n++] = "4";
+	argv[n++] = "0";
 	argv[n++] = "--connect-timeout";
 	argv[n++] = "8";
 	argv[n++] = "--max-time";
@@ -485,12 +468,12 @@ static bool curl_fetch_text(const char *url, const char *ua, const char *ref,
 		argv[n++] = "-e";
 		argv[n++] = ref;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies && host_matches_domain(host, "bilibili.com")) {
 		argv[n++] = "-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = "--";
-	argv[n++] = safe;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 
 	ok = run_command_cancelable(argv, out_text, &err) && *out_text &&
@@ -532,21 +515,26 @@ static bool curl_download_stream(struct import_job *job, const char *url,
 	const char *argv[32];
 	char *tail = NULL;
 	char safe[2048];
+	char final_url[2048];
+	char host[256];
 	int n = 0;
 	bool ok;
 
 	if (!safe_https_url(url, safe, sizeof(safe)))
 		return false;
+	if (!resolve_public_https_redirects(safe, ua ? ua : BILI_UA, ref,
+					    cookies, "bilibili.com", 5, true,
+					    final_url, sizeof(final_url)))
+		return false;
+	if (!is_public_https_url(final_url, true, host, sizeof(host)))
+		return false;
 	argv[n++] = "curl";
 	argv[n++] = "-#";
-	argv[n++] = "-L";
 	argv[n++] = "--fail";
 	argv[n++] = "--proto";
 	argv[n++] = "=https";
-	argv[n++] = "--proto-redir";
-	argv[n++] = "=https";
 	argv[n++] = "--max-redirs";
-	argv[n++] = "5";
+	argv[n++] = "0";
 	argv[n++] = "--connect-timeout";
 	argv[n++] = "10";
 	argv[n++] = "--max-time";
@@ -557,14 +545,14 @@ static bool curl_download_stream(struct import_job *job, const char *url,
 		argv[n++] = "-e";
 		argv[n++] = ref;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies && host_matches_domain(host, "bilibili.com")) {
 		argv[n++] = "-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = "-o";
 	argv[n++] = dst_path;
 	argv[n++] = "--";
-	argv[n++] = safe;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 
 	ok = run_streamed(argv, on_curl_prog_line, job, &tail) &&
@@ -578,6 +566,7 @@ static void download_cover_best_effort(const char *raw_url,
 				       const char *ua, const char *ref)
 {
 	char pic_url[2048] = { 0 };
+	char final_url[2048] = { 0 };
 	char *cpath;
 	const char *cargv[26];
 	char *co = NULL, *ce = NULL;
@@ -586,16 +575,18 @@ static void download_cover_best_effort(const char *raw_url,
 	if (!raw_url || !*raw_url ||
 	    !safe_https_url(raw_url, pic_url, sizeof(pic_url)))
 		return;
+	if (!resolve_public_https_redirects(pic_url, ua ? ua : BILI_UA, ref,
+					    NULL, NULL, 3, true,
+					    final_url, sizeof(final_url)))
+		return;
 	cpath = g_build_filename(job_dir, "cover.jpg", NULL);
 	cargv[n++] = "curl";
-	cargv[n++] = "-sSL";
+	cargv[n++] = "-sS";
 	cargv[n++] = "--fail";
 	cargv[n++] = "--proto";
 	cargv[n++] = "=https";
-	cargv[n++] = "--proto-redir";
-	cargv[n++] = "=https";
 	cargv[n++] = "--max-redirs";
-	cargv[n++] = "3";
+	cargv[n++] = "0";
 	cargv[n++] = "--max-time";
 	cargv[n++] = "8";
 	cargv[n++] = "--max-filesize";
@@ -609,10 +600,11 @@ static void download_cover_best_effort(const char *raw_url,
 	cargv[n++] = "-o";
 	cargv[n++] = cpath;
 	cargv[n++] = "--";
-	cargv[n++] = pic_url;
+	cargv[n++] = final_url;
 	cargv[n] = NULL;
 
-	if (!run_command_cancelable(cargv, &co, &ce))
+	if (!run_command_cancelable(cargv, &co, &ce) ||
+	    !is_safe_image_file(cpath))
 		g_unlink(cpath);
 	g_free(co);
 	g_free(ce);
@@ -635,7 +627,7 @@ static bool extract_bvid_and_page(const char *url, char bvid[16], int *page_out)
 		return false;
 	host = g_uri_get_host(uri);
 	path = g_uri_get_path(uri);
-	if (!host || !path || !host_matches(host, strlen(host), "bilibili.com"))
+	if (!host || !path || !host_matches_domain(host, "bilibili.com"))
 		goto out;
 	v = strstr(path, "/video/BV");
 	if (!v)

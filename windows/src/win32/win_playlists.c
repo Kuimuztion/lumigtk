@@ -142,7 +142,8 @@ void win_playlists_load(struct win_playlist_store *store)
 {
 	wchar_t path[WIN_PATH_CAP];
 	FILE *fp;
-	char line[2048];
+	size_t line_cap = WIN_PATH_CAP * 4 + 512;
+	char *line;
 
 	if (!store)
 		return;
@@ -152,7 +153,12 @@ void win_playlists_load(struct win_playlist_store *store)
 	fp = _wfopen(path, L"rb");
 	if (!fp)
 		return;
-	while (fgets(line, sizeof(line), fp)) {
+	line = malloc(line_cap);
+	if (!line) {
+		fclose(fp);
+		return;
+	}
+	while (fgets(line, (int)line_cap, fp)) {
 		char *p = line;
 		size_t len;
 
@@ -223,6 +229,7 @@ void win_playlists_load(struct win_playlist_store *store)
 			free(wtr);
 		}
 	}
+	free(line);
 	fclose(fp);
 }
 
@@ -264,8 +271,7 @@ bool win_playlists_save(const struct win_playlist_store *store)
 		free(uname);
 		free(ucov);
 	}
-	fclose(fp);
-	return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != FALSE;
+	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
 static void delete_cover_if_unused(const struct win_playlist_store *store,
@@ -597,7 +603,8 @@ void win_favorites_load(struct win_favorites_store *fav)
 {
 	wchar_t path[WIN_PATH_CAP];
 	FILE *fp;
-	char line[2048];
+	size_t line_cap = WIN_PATH_CAP * 4 + 256;
+	char *line;
 
 	if (!fav)
 		return;
@@ -607,7 +614,12 @@ void win_favorites_load(struct win_favorites_store *fav)
 	fp = _wfopen(path, L"rb");
 	if (!fp)
 		return;
-	while (fgets(line, sizeof(line), fp)) {
+	line = malloc(line_cap);
+	if (!line) {
+		fclose(fp);
+		return;
+	}
+	while (fgets(line, (int)line_cap, fp)) {
 		char *p = line;
 		size_t len;
 		wchar_t *wtr;
@@ -626,6 +638,7 @@ void win_favorites_load(struct win_favorites_store *fav)
 			fav_append(fav, wtr);
 		free(wtr);
 	}
+	free(line);
 	fclose(fp);
 }
 
@@ -638,8 +651,7 @@ bool win_favorites_save(const struct win_favorites_store *fav)
 
 	if (!fav || !favorites_tsv_path(path, WIN_PATH_CAP))
 		return false;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
-	tmp[WIN_PATH_CAP - 1] = L'\0';
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
 		return false;
@@ -652,8 +664,7 @@ bool win_favorites_save(const struct win_favorites_store *fav)
 			free(u);
 		}
 	}
-	fclose(fp);
-	return MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != FALSE;
+	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
 bool win_favorites_contains(const struct win_favorites_store *fav,

@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME	"lumigtk"
-#define APP_VERSION	"1.3.2"
+#define APP_VERSION	"1.4.0"
 
 /*
  * config_dir - 获取并确保创建应用配置目录（~/.config/lumigtk）
@@ -173,5 +173,40 @@ bool run_is_cancelled(void);
  * run_cancel_active - 强制中止当前正在运行的 run_streamed() 子进程
  */
 void run_cancel_active(void);
+
+/*
+ * host_matches_domain - 去除尾点后按域名标签边界严格匹配主机后缀
+ */
+bool host_matches_domain(const char *host, const char *domain);
+
+/*
+ * is_public_hostname_syntax - 语法级公网域名校验（去尾点、拒绝内网/本地/纯 IP）
+ */
+bool is_public_hostname_syntax(const char *host);
+
+/*
+ * is_public_hostname_dns - 解析 DNS 并验证全部 A/AAAA 地址均为公网单播 IP
+ */
+bool is_public_hostname_dns(const char *host);
+
+/*
+ * is_public_https_url - 校验公网 HTTPS URL（防 user:pass@、尾点及内网 SSRF）
+ */
+bool is_public_https_url(const char *url, bool check_dns,
+			 char *out_host, size_t host_cap);
+
+/*
+ * is_safe_image_file - 校验文件头魔数是否为常见图片格式（防御伪装播放列表/非图片）
+ */
+bool is_safe_image_file(const char *path);
+
+/*
+ * resolve_public_https_redirects - 逐跳安全跟随最多 max_hops 次公网 HTTPS 重定向
+ */
+bool resolve_public_https_redirects(const char *url, const char *ua,
+				    const char *ref, const char *cookies,
+				    const char *cookie_domain,
+				    int max_hops, bool cancelable,
+				    char *out_url, size_t out_cap);
 
 #endif /* LUMIGTK_COMMON_H */

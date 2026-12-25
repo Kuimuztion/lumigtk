@@ -37,6 +37,9 @@ jobs:
       - name: Build release
         run: make clean && make -j$(nproc)
 
+      - name: Build debug (strict warnings + stack limit)
+        run: make clean && make DEBUG=1 -j$(nproc)
+
   windows:
     name: Windows (Win32 + Direct2D)
     runs-on: windows-latest
@@ -97,5 +100,8 @@ jobs:
       - name: Unit tests
         run: ./gradlew --no-daemon testDebugUnitTest --stacktrace
 
-      - name: Assemble debug APK
-        run: ./gradlew --no-daemon assembleDebug --stacktrace
+      - name: Lint debug
+        run: ./gradlew --no-daemon lintDebug --stacktrace
+
+      - name: Assemble debug & release APKs
+        run: ./gradlew --no-daemon assembleDebug assembleRelease --stacktrace

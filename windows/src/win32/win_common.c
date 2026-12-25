@@ -3,6 +3,7 @@
 #include <knownfolders.h>
 #include <winioctl.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -751,12 +752,23 @@ static bool resolve_executable(const wchar_t *cmd, const wchar_t *fresh_path,
 	out[0] = L'\0';
 	if (wcschr(cmd, L'\\') || wcschr(cmd, L'/')) {
 		if (win_is_regular_file(cmd)) {
-			_snwprintf(out, cap, L"%ls", cmd);
-			out[cap - 1] = L'\0';
+			win_swprintf(out, cap, L"%ls", cmd);
 			deref_symlink_path(out, cap);
 			return true;
 		}
 		return false;
+	}
+	/* 系统内置 curl 直取 System32，避免便携目录/CWD 劫持 */
+	if (_wcsicmp(cmd, L"curl") == 0 || _wcsicmp(cmd, L"curl.exe") == 0) {
+		wchar_t sysdir[WIN_PATH_CAP];
+		UINT slen = GetSystemDirectoryW(sysdir, WIN_PATH_CAP);
+
+		if (slen > 0 && slen < WIN_PATH_CAP) {
+			win_swprintf(out, cap, L"%ls\\curl.exe", sysdir);
+			if (win_is_regular_file(out))
+				return true;
+			out[0] = L'\0';
+		}
 	}
 	if (fresh_path && *fresh_path) {
 		n = SearchPathW(fresh_path, cmd, L".exe", (DWORD)cap,
@@ -780,34 +792,40 @@ static wchar_t *build_utf8_env(const wchar_t *fresh_path)
 	LPWCH cur = GetEnvironmentStringsW();
 	const wchar_t *p;
 	struct wbuf b = { 0 };
+	bool ok = true;
 
 	if (!cur)
 		return NULL;
 	p = cur;
-	while (*p) {
+	while (*p && ok) {
 		size_t n = wcslen(p);
 		bool skip = _wcsnicmp(p, L"PATH=", 5) == 0 ||
 			    _wcsnicmp(p, L"PYTHONUTF8=", 11) == 0 ||
 			    _wcsnicmp(p, L"PYTHONIOENCODING=", 17) == 0;
 
 		if (!skip) {
-			wbuf_append_str(&b, p);
-			wbuf_push(&b, L'\0');
+			ok = wbuf_append_str(&b, p) && wbuf_push(&b, L'\0');
 		}
 		p += n + 1;
 	}
 	FreeEnvironmentStringsW(cur);
 
-	if (fresh_path && *fresh_path) {
-		wbuf_append_str(&b, L"PATH=");
-		wbuf_append_str(&b, fresh_path);
-		wbuf_push(&b, L'\0');
+	if (ok && fresh_path && *fresh_path) {
+		ok = wbuf_append_str(&b, L"PATH=") &&
+		     wbuf_append_str(&b, fresh_path) &&
+		     wbuf_push(&b, L'\0');
 	}
-	wbuf_append_str(&b, L"PYTHONUTF8=1");
-	wbuf_push(&b, L'\0');
-	wbuf_append_str(&b, L"PYTHONIOENCODING=utf-8");
-	wbuf_push(&b, L'\0');
-	wbuf_push(&b, L'\0');
+	if (ok) {
+		ok = wbuf_append_str(&b, L"PYTHONUTF8=1") &&
+		     wbuf_push(&b, L'\0') &&
+		     wbuf_append_str(&b, L"PYTHONIOENCODING=utf-8") &&
+		     wbuf_push(&b, L'\0') &&
+		     wbuf_push(&b, L'\0');
+	}
+	if (!ok) {
+		free(b.data);
+		return NULL;
+	}
 	return b.data;
 }
 
@@ -1335,4 +1353,289 @@ uint64_t win_clear_temp_cache(void)
 	if (win_audio_dir(aud, WIN_PATH_CAP))
 		freed += scan_dir_tmp_files(aud, true);
 	return freed;
+}
+
+int win_swprintf(wchar_t *dst, size_t cap, const wchar_t *fmt, ...)
+{
+	va_list ap;
+	int r;
+
+	if (!dst || cap == 0)
+		return -1;
+	va_start(ap, fmt);
+	r = _vsnwprintf(dst, cap, fmt, ap);
+	va_end(ap);
+	dst[cap - 1] = L'\0';
+	return r;
+}
+
+bool win_atomic_fclose_replace(FILE *fp, const wchar_t *tmp_path,
+			       const wchar_t *dst_path)
+{
+	bool io_ok;
+
+	if (!fp)
+		return false;
+	io_ok = !ferror(fp) && fflush(fp) == 0;
+	if (fclose(fp) != 0)
+		io_ok = false;
+	if (!io_ok || !tmp_path || !dst_path) {
+		if (tmp_path)
+			DeleteFileW(tmp_path);
+		return false;
+	}
+	if (!MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp_path);
+		return false;
+	}
+	return true;
+}
+
+static size_t trim_host_trailing_dots_w(const wchar_t *host, size_t len)
+{
+	while (len > 0 && host[len - 1] == L'.')
+		--len;
+	return len;
+}
+
+bool win_host_matches_domain(const wchar_t *host, size_t len,
+			     const wchar_t *domain)
+{
+	size_t dlen;
+
+	if (!host || !domain || !*domain)
+		return false;
+	len = trim_host_trailing_dots_w(host, len);
+	dlen = wcslen(domain);
+	if (len < dlen || _wcsnicmp(host + len - dlen, domain, dlen) != 0)
+		return false;
+	return len == dlen || host[len - dlen - 1] == L'.';
+}
+
+static bool is_public_hostname_w(const wchar_t *host, size_t len)
+{
+	size_t i;
+	bool has_alpha = false;
+	bool has_dot = false;
+
+	if (!host)
+		return false;
+	len = trim_host_trailing_dots_w(host, len);
+	if (len == 0)
+		return false;
+	if ((len == 9 && _wcsnicmp(host, L"localhost", 9) == 0) ||
+	    win_host_matches_domain(host, len, L"local") ||
+	    win_host_matches_domain(host, len, L"internal") ||
+	    win_host_matches_domain(host, len, L"localhost") ||
+	    win_host_matches_domain(host, len, L"arpa"))
+		return false;
+	for (i = 0; i < len; ++i) {
+		wchar_t c = host[i];
+
+		if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'))
+			has_alpha = true;
+		else if (c == L'.')
+			has_dot = true;
+		else if (!((c >= L'0' && c <= L'9') || c == L'-'))
+			return false;
+	}
+	return has_alpha && has_dot;
+}
+
+bool win_extract_public_url_host(const wchar_t *url, bool require_https,
+				 const wchar_t **out_host, size_t *out_len)
+{
+	const wchar_t *auth;
+	const wchar_t *p;
+	size_t auth_len = 0;
+	size_t host_len = 0;
+	size_t total = 0;
+
+	if (!url || !*url)
+		return false;
+	for (p = url; *p; ++p) {
+		if (*p <= 0x20 || *p == L'\\')
+			return false;
+		if (++total > 2048)
+			return false;
+	}
+	if (_wcsnicmp(url, L"https://", 8) == 0)
+		auth = url + 8;
+	else if (!require_https && _wcsnicmp(url, L"http://", 7) == 0)
+		auth = url + 7;
+	else
+		return false;
+
+	while (auth[auth_len] && !wcschr(L"/?#", auth[auth_len])) {
+		if (auth[auth_len] == L'@')
+			return false;
+		++auth_len;
+	}
+	if (auth_len == 0)
+		return false;
+	while (host_len < auth_len && auth[host_len] != L':')
+		++host_len;
+	if (host_len == 0)
+		return false;
+	if (host_len < auth_len) {
+		size_t k;
+
+		if (host_len + 1 >= auth_len)
+			return false;
+		for (k = host_len + 1; k < auth_len; ++k) {
+			if (auth[k] < L'0' || auth[k] > L'9')
+				return false;
+		}
+	}
+	host_len = trim_host_trailing_dots_w(auth, host_len);
+	if (!is_public_hostname_w(auth, host_len))
+		return false;
+	if (out_host)
+		*out_host = auth;
+	if (out_len)
+		*out_len = host_len;
+	return true;
+}
+
+bool win_resolve_public_https_redirects(const wchar_t *url,
+					const wchar_t *ua,
+					const wchar_t *ref,
+					const wchar_t *cookies,
+					const wchar_t *cookie_domain,
+					int max_hops, bool cancelable,
+					wchar_t *out_url, size_t out_cap)
+{
+	wchar_t cur[2048];
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+	int hop;
+
+	if (!url || !out_url || out_cap == 0)
+		return false;
+	if (!win_extract_public_url_host(url, true, &host, &hlen))
+		return false;
+	if (wcslen(url) >= 2048)
+		return false;
+	win_swprintf(cur, 2048, L"%ls", url);
+	if (max_hops < 0)
+		max_hops = 0;
+
+	for (hop = 0; hop < max_hops; ++hop) {
+		const wchar_t *argv[28];
+		char *out = NULL;
+		int n = 0;
+		bool send_ck;
+		char *nl;
+		int code;
+		char *loc = NULL;
+		wchar_t *wloc = NULL;
+		wchar_t next_url[2048];
+
+		if (!win_extract_public_url_host(cur, true, &host, &hlen))
+			return false;
+		send_ck = cookies && *cookies &&
+			  (!cookie_domain || !*cookie_domain ||
+			   win_host_matches_domain(host, hlen, cookie_domain));
+
+		argv[n++] = L"curl";
+		argv[n++] = L"-sS";
+		argv[n++] = L"-I";
+		argv[n++] = L"--proto";
+		argv[n++] = L"=https";
+		argv[n++] = L"--max-redirs";
+		argv[n++] = L"0";
+		argv[n++] = L"--connect-timeout";
+		argv[n++] = L"6";
+		argv[n++] = L"--max-time";
+		argv[n++] = L"10";
+		argv[n++] = L"-o";
+		argv[n++] = L"NUL";
+		argv[n++] = L"-w";
+		argv[n++] = L"%{http_code}\n%{redirect_url}";
+		if (ua && *ua) {
+			argv[n++] = L"-A";
+			argv[n++] = ua;
+		}
+		if (ref && *ref) {
+			argv[n++] = L"-e";
+			argv[n++] = ref;
+		}
+		if (send_ck) {
+			argv[n++] = L"-b";
+			argv[n++] = cookies;
+		}
+		argv[n++] = L"--";
+		argv[n++] = cur;
+		argv[n] = NULL;
+
+		if (!(cancelable ? win_run_command_cancelable(argv, &out)
+				 : win_run_command(argv, &out))) {
+			free(out);
+			break;
+		}
+		if (!out || !*out) {
+			free(out);
+			break;
+		}
+		code = atoi(out);
+		nl = strchr(out, '\n');
+		if (nl) {
+			size_t ll;
+
+			loc = nl + 1;
+			while (*loc == ' ' || *loc == '\t')
+				++loc;
+			ll = strlen(loc);
+			while (ll > 0 && (loc[ll - 1] == '\r' ||
+					  loc[ll - 1] == '\n' ||
+					  loc[ll - 1] == ' '))
+				loc[--ll] = '\0';
+		}
+		if (code < 300 || code >= 400 || !loc || !*loc) {
+			free(out);
+			break;
+		}
+		if (_strnicmp(loc, "http://", 7) == 0) {
+			char up[2048];
+
+			snprintf(up, sizeof(up), "https://%s", loc + 7);
+			wloc = win_utf8_to_wide(up);
+		} else if (strncmp(loc, "//", 2) == 0) {
+			char up[2048];
+
+			snprintf(up, sizeof(up), "https:%s", loc);
+			wloc = win_utf8_to_wide(up);
+		} else if (loc[0] == '/') {
+			/* 相对根路径重定向：拼接当前 https://authority */
+			const wchar_t *auth_end = cur + 8;
+			size_t prefix_len;
+			wchar_t *wrel = win_utf8_to_wide(loc);
+
+			while (*auth_end && !wcschr(L"/?#", *auth_end))
+				++auth_end;
+			prefix_len = (size_t)(auth_end - cur);
+			if (wrel && prefix_len + wcslen(wrel) < 2048) {
+				wmemcpy(next_url, cur, prefix_len);
+				next_url[prefix_len] = L'\0';
+				win_swprintf(next_url + prefix_len,
+					     2048 - prefix_len, L"%ls", wrel);
+				wloc = _wcsdup(next_url);
+			}
+			free(wrel);
+		} else {
+			wloc = win_utf8_to_wide(loc);
+		}
+		free(out);
+		if (!wloc || wcslen(wloc) >= 2048 ||
+		    !win_extract_public_url_host(wloc, true, NULL, NULL)) {
+			free(wloc);
+			return false;
+		}
+		win_swprintf(cur, 2048, L"%ls", wloc);
+		free(wloc);
+	}
+	if (wcslen(cur) >= out_cap)
+		return false;
+	win_swprintf(out_url, out_cap, L"%ls", cur);
+	return true;
 }

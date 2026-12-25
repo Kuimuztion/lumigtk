@@ -4,13 +4,13 @@ LUMIGTK: Unique Music & Internet GTK Tracker for Kernels
 
 基于 GTK4、Cairo 与 GStreamer 的原生 Linux 本地音乐播放器，遵循 Material Design 3 Expressive 设计规范，零多余外框模版，原生自适应显示器刷新率。支持导入 B 站、抖音、快手视频链接与多格式本地音频，内置版本化音频体积优化、自定义歌单/收藏体系、全屏沉浸播放页与轻量同步歌词。
 
-> 许可证：`GPL-3.0-only`，详见 [LICENSE](LICENSE)。版权归 linus trevian 所有。
+> 许可证：`GPL-3.0-only`，详见 [LICENSE](../LICENSE)。版权归 linus trevian 所有。
 
-## 分支说明
+## 目录结构（单分支 Monorepo）
 
-- `main`：Linux 端（GTK4 + GStreamer，当前分支）
-- `windows`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
-- `android`：Android 端（Kotlin + Jetpack Compose + Media3）
+- `linux/`：Linux 端（GTK4 + GStreamer，当前目录）
+- `windows/`：Windows 10/11 原生端（Win32 + Direct2D + Media Foundation）
+- `android/`：Android 端（Kotlin + Jetpack Compose + Media3）
 
 ## 功能特性
 

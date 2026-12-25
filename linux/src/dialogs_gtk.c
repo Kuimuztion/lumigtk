@@ -25,7 +25,17 @@ struct name_dlg_ctx {
 	GtkWidget	*entry;
 	name_dialog_cb	cb;
 	void		*data;
+	GDestroyNotify	destroy_data;
 };
+
+static void name_dlg_ctx_free(gpointer p)
+{
+	struct name_dlg_ctx *c = p;
+
+	if (c->destroy_data && c->data)
+		c->destroy_data(c->data);
+	g_free(c);
+}
 
 static void on_name_ok(GtkWidget *w, gpointer p)
 {
@@ -40,7 +50,7 @@ static void on_name_ok(GtkWidget *w, gpointer p)
 void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 			   const char *initial, const char *placeholder,
 			   const char *confirm_label, name_dialog_cb on_ok,
-			   void *data)
+			   void *data, GDestroyNotify destroy_data)
 {
 	struct name_dlg_ctx *c = g_new0(struct name_dlg_ctx, 1);
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
@@ -53,6 +63,7 @@ void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 	c->entry = gtk_entry_new();
 	c->cb = on_ok;
 	c->data = data;
+	c->destroy_data = destroy_data;
 
 	gtk_window_set_title(GTK_WINDOW(c->dlg), title ? title : "输入名称");
 	gtk_window_set_transient_for(GTK_WINDOW(c->dlg), parent);
@@ -81,7 +92,8 @@ void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 	gtk_box_append(GTK_BOX(box), btns);
 	gtk_window_set_child(GTK_WINDOW(c->dlg), box);
 
-	g_object_set_data_full(G_OBJECT(c->dlg), "name-ctx", c, g_free);
+	g_object_set_data_full(G_OBJECT(c->dlg), "name-ctx", c,
+			       name_dlg_ctx_free);
 	g_signal_connect(c->entry, "activate", G_CALLBACK(on_name_ok), c);
 	g_signal_connect(ok, "clicked", G_CALLBACK(on_name_ok), c);
 	g_signal_connect_swapped(cancel, "clicked",
@@ -96,7 +108,17 @@ struct del_dlg_ctx {
 	GtkWidget		*dlg;
 	confirm_dialog_cb	cb;
 	void			*data;
+	GDestroyNotify		destroy_data;
 };
+
+static void del_dlg_ctx_free(gpointer p)
+{
+	struct del_dlg_ctx *c = p;
+
+	if (c->destroy_data && c->data)
+		c->destroy_data(c->data);
+	g_free(c);
+}
 
 static void on_del_ok(GtkWidget *w, gpointer p)
 {
@@ -109,7 +131,7 @@ static void on_del_ok(GtkWidget *w, gpointer p)
 
 void lumi_open_confirm_delete(GtkWindow *parent, const char *title,
 			      const char *message, confirm_dialog_cb on_ok,
-			      void *data)
+			      void *data, GDestroyNotify destroy_data)
 {
 	struct del_dlg_ctx *c = g_new0(struct del_dlg_ctx, 1);
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
@@ -121,6 +143,7 @@ void lumi_open_confirm_delete(GtkWindow *parent, const char *title,
 	c->dlg = gtk_window_new();
 	c->cb = on_ok;
 	c->data = data;
+	c->destroy_data = destroy_data;
 
 	gtk_window_set_title(GTK_WINDOW(c->dlg), title ? title : "确认删除");
 	gtk_window_set_transient_for(GTK_WINDOW(c->dlg), parent);
@@ -145,7 +168,8 @@ void lumi_open_confirm_delete(GtkWindow *parent, const char *title,
 	gtk_box_append(GTK_BOX(box), btns);
 	gtk_window_set_child(GTK_WINDOW(c->dlg), box);
 
-	g_object_set_data_full(G_OBJECT(c->dlg), "del-ctx", c, g_free);
+	g_object_set_data_full(G_OBJECT(c->dlg), "del-ctx", c,
+			       del_dlg_ctx_free);
 	g_signal_connect(ok, "clicked", G_CALLBACK(on_del_ok), c);
 	g_signal_connect_swapped(cancel, "clicked",
 				 G_CALLBACK(gtk_window_destroy), c->dlg);
@@ -333,6 +357,7 @@ struct add_trk_ctx {
 	struct monet_palette	pal;
 	add_tracks_cb		cb;
 	void			*data;
+	GDestroyNotify		destroy_data;
 };
 
 static void add_trk_ctx_free(gpointer p)
@@ -341,6 +366,8 @@ static void add_trk_ctx_free(gpointer p)
 
 	g_ptr_array_unref(c->candidates);
 	g_hash_table_unref(c->selected);
+	if (c->destroy_data && c->data)
+		c->destroy_data(c->data);
 	g_free(c);
 }
 
@@ -443,7 +470,8 @@ void lumi_open_add_tracks_dialog(GtkWindow *parent,
 				 const struct playlist_item *pl,
 				 GPtrArray *all_track_paths,
 				 const struct monet_palette *pal,
-				 add_tracks_cb on_add, void *data)
+				 add_tracks_cb on_add, void *data,
+				 GDestroyNotify destroy_data)
 {
 	struct add_trk_ctx *c = g_new0(struct add_trk_ctx, 1);
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
@@ -463,6 +491,7 @@ void lumi_open_add_tracks_dialog(GtkWindow *parent,
 	c->pal = *pal;
 	c->cb = on_add;
 	c->data = data;
+	c->destroy_data = destroy_data;
 
 	for (i = 0; all_track_paths && i < all_track_paths->len; ++i) {
 		char *fn = g_path_get_basename(
@@ -527,6 +556,7 @@ struct settings_win_state {
 	void				*user_data;
 	bool				refreshing;
 	guint				timer_id;
+	guint				alpha_debounce_id;
 
 	GtkWidget *btn_light;
 	GtkWidget *btn_dark;
@@ -834,12 +864,29 @@ static void on_set_dark(GtkWidget *b, gpointer u)
 	if (g_swin) { g_swin->cfg->mode = THEME_DARK; swin_notify(); }
 }
 
+static gboolean on_alpha_debounce_fire(gpointer unused)
+{
+	if (!g_swin)
+		return G_SOURCE_REMOVE;
+	g_swin->alpha_debounce_id = 0;
+	swin_notify();
+	return G_SOURCE_REMOVE;
+}
+
 static void on_alpha_val(GtkRange *r, gpointer u)
 {
+	char buf[32];
+
 	if (!g_swin || g_swin->refreshing)
 		return;
 	g_swin->cfg->panel_alpha = gtk_range_get_value(r);
-	swin_notify();
+	g_snprintf(buf, sizeof(buf), "%d%%",
+		   (int)llround(g_swin->cfg->panel_alpha * 100.0));
+	gtk_label_set_text(GTK_LABEL(g_swin->alpha_lbl), buf);
+	if (g_swin->alpha_debounce_id)
+		g_source_remove(g_swin->alpha_debounce_id);
+	g_swin->alpha_debounce_id = g_timeout_add(
+		150, on_alpha_debounce_fire, NULL);
 }
 
 static gboolean on_sw_cover_monet(GtkSwitch *s, gboolean v, gpointer u)
@@ -986,6 +1033,11 @@ static void on_swin_destroy(GtkWidget *w, gpointer u)
 {
 	if (!g_swin)
 		return;
+	if (g_swin->alpha_debounce_id) {
+		g_source_remove(g_swin->alpha_debounce_id);
+		g_swin->alpha_debounce_id = 0;
+		swin_notify();
+	}
 	if (g_swin->timer_id)
 		g_source_remove(g_swin->timer_id);
 	g_free(g_swin);

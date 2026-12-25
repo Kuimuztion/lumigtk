@@ -459,21 +459,46 @@ void lyrics_on_delete(const char *track_fname)
 
 /* ---------- SRT / VTT 视频字幕转 LRC（完整保留多行字幕） ---------- */
 
+static bool parse_frac_ms(const char *p, int *out_ms)
+{
+	int scale = 100;
+	int ms = 0;
+	int digits = 0;
+
+	while (g_ascii_isdigit(*p)) {
+		if (scale > 0) {
+			ms += (*p - '0') * scale;
+			scale /= 10;
+		}
+		++digits;
+		++p;
+	}
+	if (digits == 0)
+		return false;
+	*out_ms = ms;
+	return true;
+}
+
 static bool parse_srt_ts(const char *s, int64_t *out_ms)
 {
 	int a = 0, b = 0, c = 0, ms = 0;
+	int consumed = 0;
 
-	if (sscanf(s, "%d:%d:%d,%d", &a, &b, &c, &ms) == 4 ||
-	    sscanf(s, "%d:%d:%d.%d", &a, &b, &c, &ms) == 4) {
-		if (a < 0 || b < 0 || c < 0 || ms < 0 || a > 999 || b > 59 ||
-		    c > 59 || ms > 999)
+	if ((sscanf(s, "%d:%d:%d,%n", &a, &b, &c, &consumed) == 3 &&
+	     consumed > 0) ||
+	    (sscanf(s, "%d:%d:%d.%n", &a, &b, &c, &consumed) == 3 &&
+	     consumed > 0)) {
+		if (a < 0 || b < 0 || c < 0 || a > 999 || b > 59 || c > 59 ||
+		    !parse_frac_ms(s + consumed, &ms))
 			return false;
 		*out_ms = ((int64_t)a * 3600LL + b * 60LL + c) * 1000LL + ms;
 		return true;
 	}
-	if (sscanf(s, "%d:%d.%d", &b, &c, &ms) == 3 ||
-	    sscanf(s, "%d:%d,%d", &b, &c, &ms) == 3) {
-		if (b < 0 || c < 0 || ms < 0 || b > 999 || c > 59 || ms > 999)
+	consumed = 0;
+	if ((sscanf(s, "%d:%d.%n", &b, &c, &consumed) == 2 && consumed > 0) ||
+	    (sscanf(s, "%d:%d,%n", &b, &c, &consumed) == 2 && consumed > 0)) {
+		if (b < 0 || c < 0 || b > 999 || c > 59 ||
+		    !parse_frac_ms(s + consumed, &ms))
 			return false;
 		*out_ms = ((int64_t)b * 60LL + c) * 1000LL + ms;
 		return true;
@@ -646,6 +671,30 @@ static const char *decode_json_str_dyn(const char *q, char **out_buf)
 				gunichar cp = (gunichar)((a << 12) | (b << 8) |
 							 (c << 4) | d);
 
+				if (cp >= 0xD800 && cp <= 0xDBFF &&
+				    p[5] == '\\' && p[6] == 'u' &&
+				    p[7] && p[8] && p[9] && p[10]) {
+					int a2 = hex_val(p[7]);
+					int b2 = hex_val(p[8]);
+					int c2 = hex_val(p[9]);
+					int d2 = hex_val(p[10]);
+
+					if (a2 >= 0 && b2 >= 0 &&
+					    c2 >= 0 && d2 >= 0) {
+						gunichar lo = (gunichar)(
+							(a2 << 12) | (b2 << 8) |
+							(c2 << 4) | d2);
+
+						if (lo >= 0xDC00 &&
+						    lo <= 0xDFFF) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+				}
 				if (g_unichar_validate(cp))
 					g_string_append_unichar(g, cp);
 			}
@@ -876,63 +925,32 @@ static char *clean_title_query(const char *raw)
 
 static bool is_safe_public_https(const char *url)
 {
-	GUri *uri;
-	const char *scheme;
-	const char *host;
-	const unsigned char *p;
-	bool has_alpha = false;
-	bool ok = false;
-
-	if (!url || !*url || strlen(url) > 2048)
-		return false;
-	for (p = (const unsigned char *)url; *p; ++p) {
-		if (*p <= 0x20 || *p == '\\')
-			return false;
-	}
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-	if (!uri)
-		return false;
-	scheme = g_uri_get_scheme(uri);
-	host = g_uri_get_host(uri);
-	if (!scheme || g_ascii_strcasecmp(scheme, "https") != 0 ||
-	    g_uri_get_userinfo(uri) != NULL || !host || !*host)
-		goto out;
-	if (g_ascii_strcasecmp(host, "localhost") == 0 ||
-	    g_str_has_suffix(host, ".local") ||
-	    g_str_has_suffix(host, ".internal") ||
-	    g_str_has_suffix(host, ".localhost"))
-		goto out;
-	for (p = (const unsigned char *)host; *p; ++p) {
-		if (g_ascii_isalpha(*p))
-			has_alpha = true;
-		else if (!g_ascii_isdigit(*p) && *p != '.' && *p != '-')
-			goto out;
-	}
-	ok = has_alpha && strchr(host, '.') != NULL;
-out:
-	g_uri_unref(uri);
-	return ok;
+	return is_public_https_url(url, true, NULL, 0);
 }
 
 static char *curl_https_get(const char *url, const char *referer,
 			    const char *cookies)
 {
 	const char *argv[28];
+	char final_url[2048];
+	char host[256];
 	char *out = NULL;
 	char *err = NULL;
 	int n = 0;
 
-	if (!is_safe_public_https(url))
+	if (!resolve_public_https_redirects(url, LYRICS_UA, referer,
+					    cookies, "bilibili.com", 3, false,
+					    final_url, sizeof(final_url)))
+		return NULL;
+	if (!is_public_https_url(final_url, true, host, sizeof(host)))
 		return NULL;
 	argv[n++] = "curl";
 	argv[n++] = "-fsS";
 	argv[n++] = "--compressed";
 	argv[n++] = "--proto";
 	argv[n++] = "=https";
-	argv[n++] = "--proto-redir";
-	argv[n++] = "=https";
 	argv[n++] = "--max-redirs";
-	argv[n++] = "3";
+	argv[n++] = "0";
 	argv[n++] = "--connect-timeout";
 	argv[n++] = "8";
 	argv[n++] = "--max-time";
@@ -945,12 +963,12 @@ static char *curl_https_get(const char *url, const char *referer,
 		argv[n++] = "-e";
 		argv[n++] = referer;
 	}
-	if (cookies && *cookies) {
+	if (cookies && *cookies && host_matches_domain(host, "bilibili.com")) {
 		argv[n++] = "-b";
 		argv[n++] = cookies;
 	}
 	argv[n++] = "--";
-	argv[n++] = url;
+	argv[n++] = final_url;
 	argv[n] = NULL;
 	if (!run_command(argv, &out, &err) || !out || !*out) {
 		g_free(out);
@@ -1204,8 +1222,11 @@ static bool try_fetch_yt_sub_by_url(const char *src_url,
 	int n = 0;
 	bool ok = false;
 
-	if (!src_url || (!strstr(src_url, "youtube.com") &&
-			 !strstr(src_url, "youtu.be")))
+	char host[256];
+
+	if (!src_url || !is_public_https_url(src_url, true, host, sizeof(host)) ||
+	    (!host_matches_domain(host, "youtube.com") &&
+	     !host_matches_domain(host, "youtu.be")))
 		return false;
 	wdir = tmp_work_dir();
 	tmpl_dir = g_build_filename(wdir, "sub_XXXXXX", NULL);

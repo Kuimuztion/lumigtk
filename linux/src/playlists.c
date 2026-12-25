@@ -492,6 +492,29 @@ bool favorites_toggle(struct favorites_store *fav, const char *fname)
 	return true;
 }
 
+bool favorites_move_track(struct favorites_store *fav, const char *fname,
+			  int delta)
+{
+	guint i;
+	int target;
+	gpointer tmp;
+
+	if (!fav || !fav->tracks || !fname || delta == 0)
+		return false;
+	for (i = 0; i < fav->tracks->len; ++i) {
+		if (strcmp(g_ptr_array_index(fav->tracks, i), fname) != 0)
+			continue;
+		target = (int)i + delta;
+		if (target < 0 || target >= (int)fav->tracks->len)
+			return false;
+		tmp = fav->tracks->pdata[i];
+		fav->tracks->pdata[i] = fav->tracks->pdata[target];
+		fav->tracks->pdata[target] = tmp;
+		return favorites_save(fav);
+	}
+	return false;
+}
+
 void favorites_on_track_rename(struct favorites_store *fav,
 			       const char *old_fname, const char *new_fname)
 {
@@ -702,7 +725,9 @@ static uint64_t scan_pl_orphans(const struct playlist_store *st, bool do_del)
 			char *full;
 			GStatBuf stbuf;
 
-			if (g_hash_table_contains(live, name))
+			if (g_hash_table_contains(live, name) ||
+			    strstr(name, ".tmp.") != NULL ||
+			    g_str_has_suffix(name, ".tmp"))
 				continue;
 			full = g_build_filename(dir, name, NULL);
 			if (g_lstat(full, &stbuf) == 0 && S_ISREG(stbuf.st_mode)) {

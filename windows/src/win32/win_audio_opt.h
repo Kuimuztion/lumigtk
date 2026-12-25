@@ -147,4 +147,9 @@ bool win_audio_opt_is_running(void);
  */
 void win_audio_opt_request_stop(void);
 
+/*
+ * win_audio_opt_shutdown_wait - 请求停止并有界等待后台优化线程完成当前落盘
+ */
+void win_audio_opt_shutdown_wait(DWORD timeout_ms);
+
 #endif /* LUMIGTK_WIN_AUDIO_OPT_H */

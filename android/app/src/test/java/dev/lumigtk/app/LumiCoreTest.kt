@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app
 
+import android.media.AudioFormat
 import androidx.compose.ui.geometry.Offset
 import dev.lumigtk.app.data.AudioOptimizer
 import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.data.TrackLibrary
+import dev.lumigtk.app.data.convertPcmTo16Bit
+import dev.lumigtk.app.data.isSupportedAacSampleRate
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.LumiSettings
 import dev.lumigtk.app.model.PlayMode
@@ -511,5 +514,70 @@ class LumiCoreTest {
                                 """{"data":{"subtitle":{"subtitles":[{"lan":"zh-CN","subtitle_url":"//aisubtitle.hdslb.com/bfs/subtitle/abc.json"}]}}}""",
                         ),
                 )
+        }
+
+        @Test
+        fun hiResPcmConversionAndSampleRateGuardPreventAudioCorruption() {
+                assertTrue(isSupportedAacSampleRate(44100))
+                assertTrue(isSupportedAacSampleRate(48000))
+                assertFalse(isSupportedAacSampleRate(88200))
+                assertFalse(isSupportedAacSampleRate(96000))
+                assertFalse(isSupportedAacSampleRate(192000))
+
+                val pcm24 = byteArrayOf(0x12, 0x34, 0x56, 0x00, 0x00, 0x80.toByte())
+                val out24 = convertPcmTo16Bit(pcm24, AudioFormat.ENCODING_PCM_24BIT_PACKED)
+                assertNotNull(out24)
+                assertEquals(4, out24!!.size)
+                assertEquals(0x34.toByte(), out24[0])
+                assertEquals(0x56.toByte(), out24[1])
+                assertEquals(0x00.toByte(), out24[2])
+                assertEquals(0x80.toByte(), out24[3])
+
+                val pcm32 = byteArrayOf(0x01, 0x02, 0x7F, 0x7F)
+                val out32 = convertPcmTo16Bit(pcm32, AudioFormat.ENCODING_PCM_32BIT)
+                assertNotNull(out32)
+                assertEquals(2, out32!!.size)
+                assertEquals(0x7F.toByte(), out32[0])
+                assertEquals(0x7F.toByte(), out32[1])
+
+                val fBuf = java.nio.ByteBuffer.allocate(8)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        .putFloat(1.0f)
+                        .putFloat(Float.NaN)
+                        .array()
+                val outF = convertPcmTo16Bit(fBuf, AudioFormat.ENCODING_PCM_FLOAT)
+                assertNotNull(outF)
+                val sBuf = java.nio.ByteBuffer.wrap(outF!!)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                assertEquals(32767.toShort(), sBuf.getShort(0))
+                assertEquals(0.toShort(), sBuf.getShort(2))
+
+                assertNull(convertPcmTo16Bit(byteArrayOf(0, 0), 9999))
+        }
+
+        @Test
+        fun youtubeNestedCaptionTracksBracketMatchingWorks() {
+                val html = """{"captions":{"captionTracks":[{"baseUrl":"https://www.youtube.com/api/timedtext?v=abc","name":{"runs":[{"text":"English"}]},"languageCode":"en"}]}}"""
+                val idx = html.indexOf("\"captionTracks\"")
+                val start = html.indexOf('[', idx)
+                val end = VideoImporter.findMatchingBracket(html, start, '[', ']')
+                assertTrue(end > start)
+                val slice = html.substring(start, end + 1)
+                assertTrue(slice.contains("\"languageCode\":\"en\""))
+                assertTrue(slice.endsWith("]"))
+        }
+
+        @Test
+        fun publicHostGuardBlocksTrailingDotLoopbackAndPrivateIps() {
+                assertFalse(SafeFileOps.isPublicHost("localhost"))
+                assertFalse(SafeFileOps.isPublicHost("localhost."))
+                assertFalse(SafeFileOps.isPublicHost("printer.local."))
+                assertFalse(SafeFileOps.isPublicHost("api.internal"))
+                assertFalse(SafeFileOps.isPublicHost("127.0.0.1"))
+                assertFalse(SafeFileOps.isPublicHost("10.0.0.1"))
+                assertFalse(SafeFileOps.isPublicHost("100.64.0.1"))
+                assertFalse(SafeFileOps.isPublicHost("169.254.169.254"))
+                assertFalse(SafeFileOps.isPublicHost("::1"))
+                assertFalse(SafeFileOps.isPublicHost("::ffff:127.0.0.1"))
         }
 }

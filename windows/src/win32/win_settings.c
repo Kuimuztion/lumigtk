@@ -355,8 +355,7 @@ void win_settings_save(const struct win_settings *s)
 	for (i = 0; i < 3; ++i)
 		fprintf(fp, "color%d=#%02x%02x%02x\n", i + 1,
 			s->colors[i][0], s->colors[i][1], s->colors[i][2]);
-	fclose(fp);
-	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+	win_atomic_fclose_replace(fp, tmp, path);
 }
 
 /* ---------- 自定义曲目顺序持久化 ---------- */
@@ -442,8 +441,7 @@ void win_track_order_save(const wchar_t *const *names, int count)
 			free(u8);
 		}
 	}
-	fclose(fp);
-	MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING);
+	win_atomic_fclose_replace(fp, tmp, path);
 }
 
 void win_track_order_free(wchar_t **names, int count)

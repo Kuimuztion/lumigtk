@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import dev.lumigtk.app.model.TrackItem
 import java.io.File
+import java.nio.file.Files
 
 /**
  * 本地音频曲库管理（扫描、安全命名、重命名、删除、导入本地音频）。
@@ -68,14 +69,18 @@ class TrackLibrary(private val context: Context) {
                 if (newFile.absolutePath == oldFile.absolutePath) {
                         return Result.success(track)
                 }
-                val sameIgnoreCase = newFile.absolutePath.equals(
-                        oldFile.absolutePath,
-                        ignoreCase = true,
-                )
-                if (!sameIgnoreCase && newFile.exists()) {
-                        return Result.failure(
-                                IllegalStateException("已存在同名歌曲"),
-                        )
+                if (newFile.exists()) {
+                        val sameFile = runCatching {
+                                Files.isSameFile(
+                                        oldFile.toPath(),
+                                        newFile.toPath(),
+                                )
+                        }.getOrDefault(false)
+                        if (!sameFile) {
+                                return Result.failure(
+                                        IllegalStateException("已存在同名歌曲"),
+                                )
+                        }
                 }
                 if (!oldFile.renameTo(newFile)) {
                         return Result.failure(

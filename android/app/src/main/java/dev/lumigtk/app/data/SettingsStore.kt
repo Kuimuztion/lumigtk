@@ -125,11 +125,6 @@ class SettingsStore(private val context: Context) {
                         .putBoolean(KEY_COVER_VINYL_SPIN, cfg.coverVinylSpin)
                         .putBoolean(KEY_WAVY_RING, cfg.wavyRingEnabled)
                         .putBoolean(KEY_REMEMBER_PLAYBACK, cfg.rememberPlayback)
-                        .putString(KEY_LAST_TRACK, cfg.lastTrackName)
-                        .putLong(
-                                KEY_LAST_POS_MS,
-                                cfg.lastPositionMs.coerceAtLeast(0L),
-                        )
                         .apply()
         }
 
