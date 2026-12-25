@@ -288,21 +288,65 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 	GdkPixbuf *raw;
 	GdkPixbuf *work = NULL;
 	GdkPixbuf *scaled = NULL;
+	char *fallback_jpg = NULL;
+	const char *load_path = src_path;
 	int iw = 0, ih = 0;
 	int w, h;
 	bool ok;
 
 	if (!src_path || !dst_path || max_dim < 16)
 		return false;
-	/* 解码前先探查图片头尺寸，防御超高分辨率图片解压炸弹 OOM */
-	if (!gdk_pixbuf_get_file_info(src_path, &iw, &ih) ||
-	    iw <= 0 || ih <= 0 || iw > 16384 || ih > 16384)
+	/*
+	 * 解码前先探查图片头尺寸，防御超高分辨率图片解压炸弹 OOM；
+	 * 若系统缺少 webp-pixbuf-loader 等导致 gdk-pixbuf 无法识别（如抖音 WebP 封面），
+	 * 自动通过 ffmpeg 单帧转为临时 JPEG 后再缩放落盘。
+	 */
+	if (!gdk_pixbuf_get_file_info(load_path, &iw, &ih) ||
+	    iw <= 0 || ih <= 0) {
+		char *wdir = tmp_work_dir();
+		char *out = NULL;
+		char *err = NULL;
+
+		fallback_jpg = g_strdup_printf("%s/cov_fb_%08x.jpg", wdir,
+					       g_random_int());
+		g_free(wdir);
+		{
+			const char *argv[] = {
+				"ffmpeg", "-hide_banner", "-loglevel", "error",
+				"-y", "-i", src_path, "-vframes", "1",
+				"-q:v", "3", fallback_jpg, NULL,
+			};
+
+			if (!run_command(argv, &out, &err) ||
+			    !gdk_pixbuf_get_file_info(fallback_jpg, &iw, &ih) ||
+			    iw <= 0 || ih <= 0) {
+				g_free(out);
+				g_free(err);
+				g_unlink(fallback_jpg);
+				g_free(fallback_jpg);
+				return false;
+			}
+			g_free(out);
+			g_free(err);
+			load_path = fallback_jpg;
+		}
+	}
+	if (iw > 16384 || ih > 16384) {
+		if (fallback_jpg) {
+			g_unlink(fallback_jpg);
+			g_free(fallback_jpg);
+		}
 		return false;
+	}
 	if (iw > max_dim * 4 || ih > max_dim * 4)
 		raw = gdk_pixbuf_new_from_file_at_scale(
-			src_path, max_dim * 2, max_dim * 2, TRUE, NULL);
+			load_path, max_dim * 2, max_dim * 2, TRUE, NULL);
 	else
-		raw = gdk_pixbuf_new_from_file(src_path, NULL);
+		raw = gdk_pixbuf_new_from_file(load_path, NULL);
+	if (fallback_jpg) {
+		g_unlink(fallback_jpg);
+		g_free(fallback_jpg);
+	}
 	if (!raw)
 		return false;
 	w = gdk_pixbuf_get_width(raw);

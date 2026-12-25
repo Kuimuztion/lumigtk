@@ -659,11 +659,11 @@ static void deref_symlink_path(wchar_t *path, size_t cap)
 				 FILE_FLAG_BACKUP_SEMANTICS,
 			 NULL);
 	if (hf != INVALID_HANDLE_VALUE) {
-		unsigned char buf[16384];
+		unsigned char *buf = malloc(16384);
 		DWORD ret = 0;
 
-		if (DeviceIoControl(hf, FSCTL_GET_REPARSE_POINT, NULL, 0,
-				    buf, sizeof(buf), &ret, NULL) &&
+		if (buf && DeviceIoControl(hf, FSCTL_GET_REPARSE_POINT, NULL, 0,
+					   buf, 16384, &ret, NULL) &&
 		    ret >= 20) {
 			DWORD tag;
 			USHORT sub_off, sub_len, prt_off, prt_len;
@@ -713,11 +713,13 @@ static void deref_symlink_path(wchar_t *path, size_t cap)
 				    win_is_regular_file(target)) {
 					_snwprintf(path, cap, L"%ls", target);
 					path[cap - 1] = L'\0';
+					free(buf);
 					CloseHandle(hf);
 					return;
 				}
 			}
 		}
+		free(buf);
 		CloseHandle(hf);
 	}
 

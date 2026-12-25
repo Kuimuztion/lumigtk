@@ -656,7 +656,9 @@ class VideoImporter(
                                                 setRequestProperty("User-Agent", userAgent)
                                                 setRequestProperty("Referer", referer)
                                                 setRequestProperty("Accept-Encoding", "gzip")
-                                                if (!cookieHeader.isNullOrBlank()) {
+                                                if (!cookieHeader.isNullOrBlank() &&
+                                                        hostMatches(host.lowercase(), "bilibili.com")
+                                                ) {
                                                         setRequestProperty("Cookie", cookieHeader)
                                                 }
                                         }
@@ -743,7 +745,9 @@ class VideoImporter(
                                                         userAgent,
                                                 )
                                                 setRequestProperty("Referer", referer)
-                                                if (!cookieHeader.isNullOrBlank()) {
+                                                if (!cookieHeader.isNullOrBlank() &&
+                                                        hostMatches(host.lowercase(), "bilibili.com")
+                                                ) {
                                                         setRequestProperty(
                                                                 "Cookie",
                                                                 cookieHeader,

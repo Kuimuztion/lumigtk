@@ -248,12 +248,15 @@ static bool cp_ensure_rt(struct cp_state *st)
 /* 按当前色相生成 2D 饱和度/明度位图（BGRA 预乘，仅在色相变化时刷新） */
 static void cp_update_sv_bitmap(struct cp_state *st)
 {
-	uint8_t pixels[SV_BMP_W * SV_BMP_H * 4];
+	uint8_t *pixels;
 	D2D1_SIZE_U sz = { SV_BMP_W, SV_BMP_H };
 	D2D1_BITMAP_PROPERTIES bp = { 0 };
 	int x, y;
 
 	if (st->sv_bmp && fabsf(st->sv_bmp_hue - st->hue) < 0.05f)
+		return;
+	pixels = malloc((size_t)SV_BMP_W * SV_BMP_H * 4);
+	if (!pixels)
 		return;
 	for (y = 0; y < SV_BMP_H; ++y) {
 		float v = 1.0f - (float)y / (float)(SV_BMP_H - 1);
@@ -282,6 +285,7 @@ static void cp_update_sv_bitmap(struct cp_state *st)
 						   SV_BMP_W * 4, &bp,
 						   &st->sv_bmp);
 	}
+	free(pixels);
 	st->sv_bmp_hue = st->hue;
 }
 

@@ -2079,14 +2079,16 @@ static void do_move_visible_track(int from_vis, int to_vis)
 
 static void do_rename_track(int idx)
 {
-	wchar_t input[WIN_PATH_CAP] = { 0 };
-	wchar_t clean[WIN_PATH_CAP] = { 0 };
-	wchar_t dir[WIN_PATH_CAP] = { 0 };
-	wchar_t new_fname[WIN_PATH_CAP] = { 0 };
-	wchar_t new_path[WIN_PATH_CAP] = { 0 };
-	wchar_t old_path[WIN_PATH_CAP] = { 0 };
-	wchar_t old_fname[WIN_PATH_CAP] = { 0 };
-	wchar_t old_title[WIN_PATH_CAP] = { 0 };
+	struct rename_bufs {
+		wchar_t	input[WIN_PATH_CAP];
+		wchar_t	clean[WIN_PATH_CAP];
+		wchar_t	dir[WIN_PATH_CAP];
+		wchar_t	new_fname[WIN_PATH_CAP];
+		wchar_t	new_path[WIN_PATH_CAP];
+		wchar_t	old_path[WIN_PATH_CAP];
+		wchar_t	old_fname[WIN_PATH_CAP];
+		wchar_t	old_title[WIN_PATH_CAP];
+	} *b;
 	const wchar_t *ext_dot;
 	wchar_t ext_buf[32] = L".m4a";
 	bool same_entry;
@@ -2095,66 +2097,73 @@ static void do_rename_track(int idx)
 
 	if (idx < 0 || idx >= g_app.track_count)
 		return;
-	_snwprintf(old_path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
-	_snwprintf(old_fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
-	_snwprintf(old_title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
+	b = calloc(1, sizeof(*b));
+	if (!b)
+		return;
+	_snwprintf(b->old_path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	_snwprintf(b->old_fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	_snwprintf(b->old_title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
 	if (!win_open_rename_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
-				    old_title, input, WIN_PATH_CAP))
-		return;
-	idx = find_track(old_path);
+				    b->old_title, b->input, WIN_PATH_CAP))
+		goto out;
+	idx = find_track(b->old_path);
 	if (idx < 0)
-		return;
+		goto out;
 
-	ext_dot = wcsrchr(old_fname, L'.');
+	ext_dot = wcsrchr(b->old_fname, L'.');
 	if (ext_dot && wcslen(ext_dot) < 30) {
 		_snwprintf(ext_buf, 32, L"%ls", ext_dot);
 		ext_buf[31] = L'\0';
 	}
 
-	in_len = wcslen(input);
+	in_len = wcslen(b->input);
 	ext_len = wcslen(ext_buf);
 	if (in_len > ext_len &&
-	    _wcsicmp(input + in_len - ext_len, ext_buf) == 0)
-		input[in_len - ext_len] = L'\0';
+	    _wcsicmp(b->input + in_len - ext_len, ext_buf) == 0)
+		b->input[in_len - ext_len] = L'\0';
 
-	win_sanitize_filename(input, clean, WIN_PATH_CAP);
-	if (!clean[0]) {
+	win_sanitize_filename(b->input, b->clean, WIN_PATH_CAP);
+	if (!b->clean[0]) {
 		set_status(L"名称不能为空");
-		return;
+		goto out;
 	}
-	if (!win_audio_dir(dir, WIN_PATH_CAP))
-		return;
-	_snwprintf(new_fname, WIN_PATH_CAP, L"%ls%ls", clean, ext_buf);
-	_snwprintf(new_path, WIN_PATH_CAP, L"%ls\\%ls", dir, new_fname);
-	if (wcscmp(new_path, old_path) == 0)
-		return;
+	if (!win_audio_dir(b->dir, WIN_PATH_CAP))
+		goto out;
+	_snwprintf(b->new_fname, WIN_PATH_CAP, L"%ls%ls", b->clean, ext_buf);
+	_snwprintf(b->new_path, WIN_PATH_CAP, L"%ls\\%ls", b->dir, b->new_fname);
+	if (wcscmp(b->new_path, b->old_path) == 0)
+		goto out;
 
-	same_entry = _wcsicmp(new_path, old_path) == 0;
-	if (!same_entry && win_file_exists(new_path)) {
+	same_entry = _wcsicmp(b->new_path, b->old_path) == 0;
+	if (!same_entry && win_file_exists(b->new_path)) {
 		set_status(L"已存在同名歌曲");
-		return;
+		goto out;
 	}
 	was_playing = g_app.playing[0] &&
-		      _wcsicmp(g_app.playing, old_path) == 0;
+		      _wcsicmp(g_app.playing, b->old_path) == 0;
 	if (was_playing) {
 		win_player_stop();
 		clear_playback_state();
 		sync_anim_timer();
 	}
-	if (!MoveFileW(old_path, new_path)) {
+	if (!MoveFileW(b->old_path, b->new_path)) {
 		set_status(L"重命名失败");
-		return;
+		goto out;
 	}
-	_snwprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls", new_fname);
-	win_audio_opt_rename_record(old_fname, new_fname);
-	win_covers_on_rename(old_fname, new_fname);
-	win_lyrics_on_rename(old_fname, new_fname);
-	win_playlists_on_track_rename(&g_app.playlists, old_fname, new_fname);
-	win_favorites_on_track_rename(&g_app.favorites, old_fname, new_fname);
+	_snwprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls", b->new_fname);
+	win_audio_opt_rename_record(b->old_fname, b->new_fname);
+	win_covers_on_rename(b->old_fname, b->new_fname);
+	win_lyrics_on_rename(b->old_fname, b->new_fname);
+	win_playlists_on_track_rename(&g_app.playlists, b->old_fname,
+				      b->new_fname);
+	win_favorites_on_track_rename(&g_app.favorites, b->old_fname,
+				      b->new_fname);
 	clear_thumb_cache();
 	save_current_track_order();
 	scan_library();
 	set_status(L"已重命名（封面、歌词与歌单已同步跟随）");
+out:
+	free(b);
 }
 
 static void do_export_track(int idx)
