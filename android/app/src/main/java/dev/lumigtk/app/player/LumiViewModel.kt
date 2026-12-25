@@ -106,6 +106,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var optJob: Job? = null
         private var importJob: Job? = null
         private var coverLoadJob: Job? = null
+        private var progressJob: Job? = null
         private var lastSavedPosMs = 0L
         private var restoredLastPlayback = false
         private var suppressingTransitionPersist = false
@@ -116,7 +117,9 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private val playerListener = object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                         _uiState.update { it.copy(isPlaying = isPlaying) }
+                        syncProgressTicker(isPlaying)
                         if (!isPlaying) {
+                                pollPlayerProgress()
                                 persistPlaybackCheckpoint()
                         }
                 }
@@ -146,7 +149,6 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         statusText = "正在加载曲库…",
                         hasCookies = store.hasCookies(),
                 )
-                startProgressTicker()
                 viewModelScope.launch {
                         val (tracks, playlists, favorites, homeCovers, trackCovers) =
                                 withContext(Dispatchers.IO) {
@@ -582,6 +584,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 durationMs = mc.duration.coerceAtLeast(0L),
                         )
                 }
+                syncProgressTicker(mc.isPlaying)
                 refreshCurrentTrackVisualsAndLyrics(curPath)
                 return true
         }
@@ -624,11 +627,19 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 refreshCurrentTrackVisualsAndLyrics(track.path)
         }
 
-        private fun startProgressTicker() {
-                viewModelScope.launch {
+        private fun syncProgressTicker(playing: Boolean) {
+                if (!playing) {
+                        progressJob?.cancel()
+                        progressJob = null
+                        return
+                }
+                if (progressJob?.isActive == true) {
+                        return
+                }
+                progressJob = viewModelScope.launch {
                         while (isActive) {
                                 pollPlayerProgress()
-                                delay(120L)
+                                delay(200L)
                         }
                 }
         }
@@ -691,6 +702,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 statusText = "正在播放",
                         )
                 }
+                syncProgressTicker(true)
                 refreshCurrentTrackVisualsAndLyrics(track.path)
                 persistPlaybackCheckpoint(0L)
                 if (retryOptAfterPlay) {
@@ -1599,6 +1611,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         private fun stopPlayback() {
+                syncProgressTicker(false)
                 controller?.stop()
                 controller?.clearMediaItems()
                 _uiState.update {
@@ -1627,6 +1640,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
 
         override fun onCleared() {
                 persistPlaybackCheckpoint()
+                progressJob?.cancel()
                 optJob?.cancel()
                 sleepJob?.cancel()
                 coverLoadJob?.cancel()

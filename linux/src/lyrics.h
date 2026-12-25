@@ -29,7 +29,14 @@ bool lyrics_clear(const char *track_fname);
 void lyrics_on_rename(const char *old_fname, const char *new_fname);
 void lyrics_on_delete(const char *track_fname);
 
+bool lyrics_set_source(const char *track_fname, const char *source_url);
+char *lyrics_get_source(const char *track_fname);
+
 bool lyrics_convert_srt_to_lrc(const char *srt_path, const char *track_fname);
+bool lyrics_convert_srt_to_lrc_ex(const char *srt_path, const char *track_fname,
+				  bool overwrite);
+bool lyrics_convert_bili_json_to_lrc(const char *json_text,
+				     const char *track_fname, bool overwrite);
 bool lyrics_fetch_online_async(const char *track_fname, const char *title,
 			       lyrics_fetch_done_fn done, void *data);
 

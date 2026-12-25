@@ -1,5 +1,30 @@
+# Build artifacts
 *.o
 *.res
-/lumigtk.exe
-/build/
-/dist/
+*.exe
+*.apk
+*.aab
+*.deb
+*.rpm
+*.tar.gz
+linux/lumigtk
+windows/lumigtk.exe
+windows/build/
+windows/dist/
+
+# Android / Gradle / IDE
+android/.gradle/
+android/.kotlin/
+android/.idea/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
+*.iml
+
+# Local scratch & OS
+.DS_Store
+Thumbs.db
+windows_v2/

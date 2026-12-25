@@ -146,6 +146,11 @@ char *last_line(const char *s);
  */
 bool run_command(const char **argv, char **out, char **err);
 
+/*
+ * run_command_cancelable - 支持被 run_cancel_active() 即时中止的同步命令执行
+ */
+bool run_command_cancelable(const char **argv, char **out, char **err);
+
 /* 逐行读取子进程输出时的回调函数类型（在调用线程中同步执行） */
 typedef void (*line_fn)(const char *line, void *data);
 

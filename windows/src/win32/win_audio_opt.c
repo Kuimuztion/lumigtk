@@ -310,6 +310,8 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 	argv[n++] = L"-hide_banner";
 	argv[n++] = L"-loglevel";
 	argv[n++] = L"error";
+	argv[n++] = L"-threads";
+	argv[n++] = L"2";
 	argv[n++] = L"-y";
 	argv[n++] = L"-i";
 	argv[n++] = src_path;

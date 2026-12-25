@@ -4,6 +4,8 @@ package dev.lumigtk.app.data
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.net.InetAddress
+import java.security.MessageDigest
 
 /**
  * 统一文件安全边界与有界流复制工具：
@@ -100,5 +102,64 @@ internal object SafeFileOps {
                         }
                         out.toString(Charsets.UTF_8.name())
                 }.getOrNull()
+        }
+
+        /**
+         * 计算文件内容 SHA-256 前 16 字节十六进制摘要（32 字符），用于封面内容寻址去重。
+         */
+        fun sha256ShortHex(file: File, maxBytes: Long = 64L * 1024L * 1024L): String? {
+                if (!file.isFile || file.length() <= 0L || file.length() > maxBytes) {
+                        return null
+                }
+                return runCatching {
+                        val md = MessageDigest.getInstance("SHA-256")
+                        val buf = ByteArray(8192)
+                        file.inputStream().use { ins ->
+                                while (true) {
+                                        val n = ins.read(buf)
+                                        if (n <= 0) {
+                                                break
+                                        }
+                                        md.update(buf, 0, n)
+                                }
+                        }
+                        val dig = md.digest()
+                        val sb = StringBuilder(32)
+                        for (i in 0 until 16) {
+                                sb.append("%02x".format(dig[i]))
+                        }
+                        sb.toString()
+                }.getOrNull()
+        }
+
+        /**
+         * 校验主机名解析结果仅指向公网地址，防御 SSRF / 内网探测。
+         */
+        fun isPublicHost(host: String): Boolean {
+                if (host.isBlank()) {
+                        return false
+                }
+                val addrs = runCatching { InetAddress.getAllByName(host) }
+                        .getOrNull() ?: return false
+                if (addrs.isEmpty()) {
+                        return false
+                }
+                return addrs.none { addr ->
+                        val b = addr.address
+                        val isIpv4Special = b.size == 4 && (
+                                (b[0].toInt() and 0xFF) == 0 ||
+                                        ((b[0].toInt() and 0xFF) == 100 &&
+                                                (b[1].toInt() and 0xC0) == 64)
+                                )
+                        val isIpv6Ula = b.size == 16 &&
+                                (b[0].toInt() and 0xFE) == 0xFC
+                        addr.isAnyLocalAddress ||
+                                addr.isLoopbackAddress ||
+                                addr.isLinkLocalAddress ||
+                                addr.isSiteLocalAddress ||
+                                addr.isMulticastAddress ||
+                                isIpv4Special ||
+                                isIpv6Ula
+                }
         }
 }

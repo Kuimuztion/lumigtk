@@ -461,4 +461,55 @@ class LumiCoreTest {
                 assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.red)
                 assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.blue)
         }
+
+        @Test
+        fun multiPlatformUrlAndIdExtractionWorksAndRejectsSsrf() {
+                val dyShare = "1.23 复制打开抖音，看看【示例作者】示例标题 " +
+                        "https://v.douyin.com/AbCdEf12345/ EhB:/"
+                assertEquals(
+                        "https://v.douyin.com/AbCdEf12345/",
+                        VideoImporter.extractSupportedUrl(dyShare),
+                )
+                assertEquals(
+                        "7000000000000000001",
+                        VideoImporter.parseDouyinVideoId(
+                                "https://www.douyin.com/video/7000000000000000001?foo=1",
+                        ),
+                )
+                assertEquals(
+                        "3xSamplePhoto01",
+                        VideoImporter.parseKuaishouPhotoId(
+                                "https://www.kuaishou.com/short-video/3xSamplePhoto01",
+                        ),
+                )
+                assertEquals(
+                        "3xSamplePhoto01",
+                        VideoImporter.parseKuaishouPhotoId(
+                                "https://m.gifshow.com/fw/photo/3xSamplePhoto01",
+                        ),
+                )
+                assertEquals(
+                        "https://youtu.be/dQw4w9WgXcQ?si=sampleToken",
+                        VideoImporter.extractSupportedUrl(
+                                "check https://youtu.be/dQw4w9WgXcQ?si=sampleToken",
+                        ),
+                )
+                assertEquals(
+                        "https://www.tiktok.com/@exampleuser/video/7000000000000000002",
+                        VideoImporter.extractSupportedUrl(
+                                "https://www.tiktok.com/@exampleuser/video/7000000000000000002",
+                        ),
+                )
+                assertNull(
+                        VideoImporter.extractSupportedUrl(
+                                "https://bilibili.com:x@127.0.0.1/video/BV1234567890",
+                        ),
+                )
+                assertEquals(
+                        "https://aisubtitle.hdslb.com/bfs/subtitle/abc.json",
+                        VideoImporter.extractFirstBiliSubUrl(
+                                """{"data":{"subtitle":{"subtitles":[{"lan":"zh-CN","subtitle_url":"//aisubtitle.hdslb.com/bfs/subtitle/abc.json"}]}}}""",
+                        ),
+                )
+        }
 }

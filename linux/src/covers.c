@@ -44,6 +44,148 @@ static char *index_path(void)
 	return p;
 }
 
+char *covers_sha256_file_hex(const char *path)
+{
+	char *data = NULL;
+	size_t len = 0;
+	char *full;
+	char *short_hex;
+
+	if (!path || !read_file_bounded(path, 64U * 1024U * 1024U, &data, &len) ||
+	    len == 0) {
+		g_free(data);
+		return NULL;
+	}
+	full = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+					   (const guchar *)data, (gssize)len);
+	g_free(data);
+	if (!full || strlen(full) < 32) {
+		g_free(full);
+		return NULL;
+	}
+	short_hex = g_strndup(full, 32);
+	g_free(full);
+	return short_hex;
+}
+
+static void save_index_locked(void);
+static void delete_cover_if_unused_locked(const char *file_name);
+
+static void dedup_and_prune_locked(bool prune_missing_audio)
+{
+	char *dir = covers_dir();
+	char *adir = prune_missing_audio ? audio_dir() : NULL;
+	GPtrArray *keys = g_ptr_array_new_with_free_func(g_free);
+	GHashTableIter it;
+	gpointer k, v;
+	bool dirty = false;
+	guint i;
+
+	g_hash_table_iter_init(&it, cover_cache);
+	while (g_hash_table_iter_next(&it, &k, &v))
+		g_ptr_array_add(keys, g_strdup(k));
+
+	for (i = 0; i < keys->len; ++i) {
+		const char *fname = g_ptr_array_index(keys, i);
+		struct cover_rec *r = g_hash_table_lookup(cover_cache, fname);
+		char **slot;
+		char *old_full;
+		char *hex;
+		char *canon;
+		char *canon_full;
+		char *old_name;
+
+		if (!r)
+			continue;
+		if (adir) {
+			char *afull = g_build_filename(adir, fname, NULL);
+			bool exists = g_file_test(afull, G_FILE_TEST_IS_REGULAR);
+
+			g_free(afull);
+			if (!exists) {
+				char *oc = g_strdup(r->custom_file);
+				char *oa = g_strdup(r->auto_file);
+
+				g_hash_table_remove(cover_cache, fname);
+				delete_cover_if_unused_locked(oc);
+				delete_cover_if_unused_locked(oa);
+				g_free(oc);
+				g_free(oa);
+				dirty = true;
+				continue;
+			}
+		}
+
+		if (r->custom_file && *r->custom_file &&
+		    r->auto_file && *r->auto_file) {
+			char *oa = r->auto_file;
+
+			r->auto_file = NULL;
+			delete_cover_if_unused_locked(oa);
+			g_free(oa);
+			dirty = true;
+		}
+
+		slot = (r->custom_file && *r->custom_file)
+		       ? &r->custom_file : &r->auto_file;
+		if (!*slot || !**slot || !is_safe_basename(*slot))
+			continue;
+		if (g_str_has_prefix(*slot, "img_") && strlen(*slot) == 40)
+			continue;
+
+		old_full = g_build_filename(dir, *slot, NULL);
+		hex = covers_sha256_file_hex(old_full);
+		if (!hex) {
+			g_free(old_full);
+			continue;
+		}
+		canon = g_strdup_printf("img_%s.jpg", hex);
+		canon_full = g_build_filename(dir, canon, NULL);
+		if (!g_file_test(canon_full, G_FILE_TEST_IS_REGULAR)) {
+			if (!move_or_copy_replace(old_full, canon_full)) {
+				g_free(canon_full);
+				g_free(canon);
+				g_free(hex);
+				g_free(old_full);
+				continue;
+			}
+		}
+		old_name = *slot;
+		*slot = canon;
+		dirty = true;
+		if (strcmp(old_name, canon) != 0) {
+			GHashTableIter it2;
+			gpointer k2, v2;
+
+			g_hash_table_iter_init(&it2, cover_cache);
+			while (g_hash_table_iter_next(&it2, &k2, &v2)) {
+				struct cover_rec *r2 = v2;
+
+				if (r2->custom_file &&
+				    strcmp(r2->custom_file, old_name) == 0) {
+					g_free(r2->custom_file);
+					r2->custom_file = g_strdup(canon);
+				}
+				if (r2->auto_file &&
+				    strcmp(r2->auto_file, old_name) == 0) {
+					g_free(r2->auto_file);
+					r2->auto_file = g_strdup(canon);
+				}
+			}
+			delete_cover_if_unused_locked(old_name);
+		}
+		g_free(old_name);
+		g_free(canon_full);
+		g_free(hex);
+		g_free(old_full);
+	}
+	if (dirty)
+		save_index_locked();
+	g_ptr_array_unref(keys);
+	g_free(adir);
+	g_free(dir);
+}
+
 static void ensure_loaded_locked(void)
 {
 	char *p;
@@ -80,6 +222,7 @@ static void ensure_loaded_locked(void)
 		g_free(content);
 	}
 	g_free(p);
+	dedup_and_prune_locked(false);
 }
 
 static void save_index_locked(void)
@@ -283,17 +426,39 @@ static bool store_cover(const char *track_fname, const char *src_image,
 		g_mutex_unlock(&cover_lock);
 	}
 
-	new_name = g_strdup_printf("%s_%08x%04x.jpg",
-				   is_custom ? "cus" : "auto",
-				   g_random_int(), g_random_int() & 0xFFFF);
+	char *tmp_name = g_strdup_printf(".cov_%08x.tmp", g_random_int());
+	char *tmp_path = g_build_filename(dir, tmp_name, NULL);
+	char *hex;
+
+	g_free(tmp_name);
+	if (!covers_save_scaled_jpeg(src_image, tmp_path, COVER_MAX_DIM, true)) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
+		g_free(dir);
+		return false;
+	}
+	hex = covers_sha256_file_hex(tmp_path);
+	if (!hex) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
+		g_free(dir);
+		return false;
+	}
+	/* 基于内容 SHA-256 去重：多首歌共用同一封面图仅存一份 */
+	new_name = g_strdup_printf("img_%s.jpg", hex);
+	g_free(hex);
 	dst_path = g_build_filename(dir, new_name, NULL);
-	if (!covers_save_scaled_jpeg(src_image, dst_path, COVER_MAX_DIM, true)) {
-		g_unlink(dst_path);
+	if (g_file_test(dst_path, G_FILE_TEST_IS_REGULAR)) {
+		g_unlink(tmp_path);
+	} else if (!move_or_copy_replace(tmp_path, dst_path)) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
 		g_free(dst_path);
 		g_free(new_name);
 		g_free(dir);
 		return false;
 	}
+	g_free(tmp_path);
 
 	g_mutex_lock(&cover_lock);
 	ensure_loaded_locked();
@@ -313,11 +478,13 @@ static bool store_cover(const char *track_fname, const char *src_image,
 	}
 	save_index_locked();
 	if (old_custom) {
-		delete_cover_if_unused_locked(old_custom);
+		if (strcmp(old_custom, new_name) != 0)
+			delete_cover_if_unused_locked(old_custom);
 		g_free(old_custom);
 	}
 	if (old_auto) {
-		delete_cover_if_unused_locked(old_auto);
+		if (strcmp(old_auto, new_name) != 0)
+			delete_cover_if_unused_locked(old_auto);
 		g_free(old_auto);
 	}
 	g_mutex_unlock(&cover_lock);
@@ -448,7 +615,7 @@ void covers_on_delete(const char *track_fname)
 	g_free(oa);
 }
 
-static bool is_file_active_locked(const char *file_name)
+static bool is_file_active_locked(const char *file_name, const char *adir)
 {
 	GHashTableIter it;
 	gpointer k, v;
@@ -457,12 +624,22 @@ static bool is_file_active_locked(const char *file_name)
 		return false;
 	g_hash_table_iter_init(&it, cover_cache);
 	while (g_hash_table_iter_next(&it, &k, &v)) {
+		const char *track = k;
 		const struct cover_rec *r = v;
 		const char *act = (r->custom_file && *r->custom_file)
 				  ? r->custom_file : r->auto_file;
 
-		if (act && strcmp(act, file_name) == 0)
-			return true;
+		if (!act || strcmp(act, file_name) != 0)
+			continue;
+		if (adir && *adir) {
+			char *af = g_build_filename(adir, track, NULL);
+			bool exists = g_file_test(af, G_FILE_TEST_IS_REGULAR);
+
+			g_free(af);
+			if (!exists)
+				continue;
+		}
+		return true;
 	}
 	return false;
 }
@@ -470,40 +647,26 @@ static bool is_file_active_locked(const char *file_name)
 static uint64_t scan_orphans(bool do_delete)
 {
 	char *dir = covers_dir();
+	char *adir = audio_dir();
 	GDir *d = g_dir_open(dir, 0, NULL);
 	const char *name;
 	uint64_t total = 0;
 
 	if (!d) {
+		g_free(adir);
 		g_free(dir);
 		return 0;
 	}
 	g_mutex_lock(&cover_lock);
 	ensure_loaded_locked();
-	if (do_delete) {
-		GHashTableIter it;
-		gpointer k, v;
-		bool dirty = false;
-
-		g_hash_table_iter_init(&it, cover_cache);
-		while (g_hash_table_iter_next(&it, &k, &v)) {
-			struct cover_rec *r = v;
-
-			if (r->custom_file && *r->custom_file &&
-			    r->auto_file && *r->auto_file) {
-				g_clear_pointer(&r->auto_file, g_free);
-				dirty = true;
-			}
-		}
-		if (dirty)
-			save_index_locked();
-	}
+	if (do_delete)
+		dedup_and_prune_locked(true);
 	while ((name = g_dir_read_name(d))) {
 		char *full;
 		GStatBuf st;
 
 		/* 跳过活跃封面及正在写入的临时文件，防止误判误删 */
-		if (is_file_active_locked(name) ||
+		if (is_file_active_locked(name, adir) ||
 		    strstr(name, ".tmp.") != NULL)
 			continue;
 		full = g_build_filename(dir, name, NULL);
@@ -515,6 +678,7 @@ static uint64_t scan_orphans(bool do_delete)
 	}
 	g_mutex_unlock(&cover_lock);
 	g_dir_close(d);
+	g_free(adir);
 	g_free(dir);
 	return total;
 }

@@ -46,6 +46,13 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 			     int max_dim, bool square_crop);
 
 /*
+ * covers_sha256_file_hex - 计算文件内容的 SHA-256 前 16 字节十六进制摘要（32 字符）
+ *
+ * 返回值: 新分配字符串（须 g_free()），失败返回 NULL。
+ */
+char *covers_sha256_file_hex(const char *path);
+
+/*
  * covers_make_blurred_surface - 生成用于全屏播放页的柔和多通盒式模糊 Cairo 表面
  *
  * 返回值: 新创建的 cairo_surface_t*，调用者须 cairo_surface_destroy()。

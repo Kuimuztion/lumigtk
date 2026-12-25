@@ -92,6 +92,7 @@ struct app_state {
 	struct favorites_store	favorites;
 	struct lyrics_doc	lyrics;
 	int			last_lyric_idx;
+	int			last_bot_lyric_idx;
 	bool			show_lyrics;
 	bool			fetching_lyrics;
 
@@ -137,6 +138,8 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused);
 static void open_settings_dialog(void);
 static void on_open_import_clicked(GtkWidget *w, gpointer u);
 static void trigger_stats_scan_async(bool force);
+static gboolean on_progress_tick(gpointer unused);
+static void sync_progress_timer(void);
 
 static char *title_of_path(const char *path)
 {
@@ -483,6 +486,7 @@ static void update_play_buttons(void)
 
 	lumi_vector_icon_set_kind(app.bot_play_ic, k);
 	lumi_vector_icon_set_kind(app.np_play_ic, k);
+	sync_progress_timer();
 }
 
 static void update_mode_buttons(void)
@@ -541,6 +545,8 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	g_free(cov);
 
 	lyrics_load(app.playing, fn, &app.lyrics);
+	app.last_lyric_idx = -2;
+	app.last_bot_lyric_idx = -2;
 	rebuild_lyrics_clickable();
 	g_free(fn);
 
@@ -633,6 +639,9 @@ static void on_scrubber_drag(bool dragging, double frac, void *unused)
 	app.dragging_seek = dragging;
 	app.drag_frac = frac;
 	player_set_drag_mute(dragging);
+	sync_progress_timer();
+	if (dragging)
+		on_progress_tick(NULL);
 }
 
 static void on_scrubber_seek(double frac, void *unused)
@@ -641,6 +650,8 @@ static void on_scrubber_seek(double frac, void *unused)
 
 	if (dur > 0 && app.playing)
 		player_seek((int64_t)(frac * (double)dur));
+	on_progress_tick(NULL);
+	sync_progress_timer();
 }
 
 static void highlight_active_lyric(int idx)
@@ -675,10 +686,38 @@ static void highlight_active_lyric(int idx)
 	}
 }
 
+static void sync_progress_timer(void)
+{
+	bool need;
+
+	if (app.closing || !app.window) {
+		if (app.progress_timer_id) {
+			g_source_remove(app.progress_timer_id);
+			app.progress_timer_id = 0;
+		}
+		return;
+	}
+	need = (app.playing && player_is_playing()) || app.dragging_seek;
+	if (need) {
+		if (!app.progress_timer_id)
+			app.progress_timer_id = g_timeout_add(
+				200, on_progress_tick, NULL);
+	} else {
+		if (app.progress_timer_id) {
+			g_source_remove(app.progress_timer_id);
+			app.progress_timer_id = 0;
+		}
+		/* 暂停/空闲时最后刷新一次静态进度与停波状态，随后彻底 0 唤醒 */
+		on_progress_tick(NULL);
+	}
+}
+
 static gboolean on_progress_tick(gpointer unused)
 {
-	if (app.closing || !app.window)
+	if (app.closing || !app.window) {
+		app.progress_timer_id = 0;
 		return G_SOURCE_REMOVE;
+	}
 	int64_t dur = player_duration();
 	int64_t pos = app.dragging_seek && dur > 0
 		      ? (int64_t)(app.drag_frac * (double)dur)
@@ -711,7 +750,9 @@ static gboolean on_progress_tick(gpointer unused)
 		}
 	}
 
-	lumi_wavy_scrubber_set_state(app.bot_scrubber, frac, playing,
+	/* 全屏播放页覆盖主界面时暂停隐藏的底栏波浪动画，消除后台双绘 */
+	lumi_wavy_scrubber_set_state(app.bot_scrubber, frac,
+				     playing && !app.np_open,
 				     app.playing && dur > 0);
 	if (app.np_open) {
 		lumi_wavy_scrubber_set_state(app.np_scrubber, frac, playing,
@@ -720,6 +761,8 @@ static gboolean on_progress_tick(gpointer unused)
 					  app.cfg.wavy_ring_enabled,
 					  app.cfg.cover_vinyl_spin);
 	} else {
+		lumi_wavy_scrubber_set_state(app.np_scrubber, frac, false,
+					     app.playing && dur > 0);
 		lumi_polar_ring_set_state(app.np_polar, frac, false,
 					  app.cfg.wavy_ring_enabled,
 					  app.cfg.cover_vinyl_spin);
@@ -729,9 +772,11 @@ static gboolean on_progress_tick(gpointer unused)
 		int idx = lyrics_active_index(&app.lyrics, pos / 1000000LL);
 
 		highlight_active_lyric(idx);
-		if (idx >= 0 && idx < app.lyrics.count) {
+		if (idx != app.last_bot_lyric_idx &&
+		    idx >= 0 && idx < app.lyrics.count) {
 			char lbuf[300];
 
+			app.last_bot_lyric_idx = idx;
 			g_snprintf(lbuf, sizeof(lbuf), "♪ %s",
 				   app.lyrics.lines[idx].text);
 			gtk_label_set_text(GTK_LABEL(app.bot_sub), lbuf);
@@ -742,6 +787,10 @@ static gboolean on_progress_tick(gpointer unused)
 	    llabs(pos - app.last_saved_pos_ns) >= 5000000000LL) {
 		app.last_saved_pos_ns = pos;
 		persist_last_playback((double)pos / 1e9);
+	}
+	if (!playing && !app.dragging_seek) {
+		app.progress_timer_id = 0;
+		return G_SOURCE_REMOVE;
 	}
 	return G_SOURCE_CONTINUE;
 }
@@ -874,6 +923,7 @@ static void open_now_playing(void)
 	gtk_stack_set_visible_child_name(GTK_STACK(app.root_stack),
 					 "now_playing");
 	update_now_playing_visuals();
+	on_progress_tick(NULL);
 }
 
 static void close_now_playing(void)
@@ -885,6 +935,7 @@ static void close_now_playing(void)
 	gtk_stack_set_transition_type(GTK_STACK(app.root_stack),
 				      GTK_STACK_TRANSITION_TYPE_UNDER_DOWN);
 	gtk_stack_set_visible_child_name(GTK_STACK(app.root_stack), "main");
+	on_progress_tick(NULL);
 }
 
 /* ---------- 文件选择（封面 / 歌词 / 壁纸 / 本地音频 / Cookies / 导出） ---------- */
@@ -3535,7 +3586,7 @@ static void on_activate(GtkApplication *gapp, gpointer unused)
 		set_status(sb);
 	}
 
-	app.progress_timer_id = g_timeout_add(120, on_progress_tick, NULL);
+	sync_progress_timer();
 	trigger_stats_scan_async(true);
 	trigger_library_opt();
 	gtk_window_present(GTK_WINDOW(app.window));

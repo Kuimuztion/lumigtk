@@ -1957,7 +1957,7 @@ private fun FramelessBottomPlayer(
 
                 WavyScrubber(
                         fraction = frac,
-                        isPlaying = state.isPlaying,
+                        isPlaying = state.isPlaying && !state.nowPlayingOpen,
                         enabled = curTrack != null && dur > 0L,
                         activeColor = pal.primary,
                         inactiveColor = pal.onSurface.copy(alpha = 0.22f),

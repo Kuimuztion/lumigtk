@@ -136,7 +136,7 @@ fun ImportLinkDialog(
                 text = {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                        text = "支持 B 站、抖音、快手视频链接（自动抓取封面与可选字幕）。",
+                                        text = "支持 B 站、抖音、快手、YouTube、TikTok 视频链接（自动抓取封面与可选字幕）。",
                                         fontSize = 13.sp,
                                 )
                                 OutlinedTextField(

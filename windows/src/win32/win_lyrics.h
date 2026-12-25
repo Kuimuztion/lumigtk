@@ -85,6 +85,20 @@ void win_lyrics_on_rename(const wchar_t *old_fname, const wchar_t *new_fname);
 void win_lyrics_on_delete(const wchar_t *track_fname);
 
 /*
+ * win_lyrics_set_source - 记录曲目来源视频链接（持久化于 sources.tsv）
+ *
+ * 用于后续“匹配歌词”时优先拉取原视频平台字幕；曲目重命名/删除时自动同步。
+ */
+bool win_lyrics_set_source(const wchar_t *track_fname,
+			   const wchar_t *source_url);
+
+/*
+ * win_lyrics_get_source - 读取曲目已记录的来源视频链接
+ */
+bool win_lyrics_get_source(const wchar_t *track_fname, wchar_t *out_url,
+			   size_t cap);
+
+/*
  * win_lyrics_convert_srt_to_lrc - 将视频字幕（SRT/VTT）智能转为 .lrc 并过滤噪声
  * @srt_path:    临时字幕文件路径
  * @track_fname: 目标曲目文件名（不含目录）
@@ -95,10 +109,29 @@ bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
 				   const wchar_t *track_fname);
 
 /*
- * win_lyrics_fetch_online_async - 可选按需在线查询同步歌词（零本地模型）
+ * win_lyrics_convert_srt_to_lrc_ex - 支持可选覆盖策略的 SRT/VTT 转 .lrc
+ */
+bool win_lyrics_convert_srt_to_lrc_ex(const wchar_t *srt_path,
+				      const wchar_t *track_fname,
+				      bool overwrite);
+
+/*
+ * win_lyrics_convert_bili_json_to_lrc - 将 B 站字幕 JSON 转为标准 .lrc
+ * @json_text:   B 站字幕接口返回的 UTF-8 JSON 文本
+ * @track_fname: 目标曲目文件名（不含目录）
+ * @overwrite:   是否允许覆盖已有托管歌词
+ */
+bool win_lyrics_convert_bili_json_to_lrc(const char *json_text,
+					 const wchar_t *track_fname,
+					 bool overwrite);
+
+/*
+ * win_lyrics_fetch_online_async - 多源异步匹配同步歌词（零本地模型）
  * @hwnd:        接收 WM_APP_LYRICS_FETCH_DONE 的主窗口句柄
  * @track_fname: 曲目文件名（不含目录）
  * @title:       曲目标题（自动清理括号/版本号噪声）
+ *
+ * 依次尝试：原视频/B 站 CC 字幕（兼容 1.3.0 旧导入曲目检索）-> 网易云音乐 -> LRCLIB。
  */
 bool win_lyrics_fetch_online_async(HWND hwnd, const wchar_t *track_fname,
 				   const wchar_t *title);

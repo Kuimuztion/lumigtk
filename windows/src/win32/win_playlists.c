@@ -352,28 +352,47 @@ bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
 			     const wchar_t *src_image)
 {
 	wchar_t dir[WIN_PATH_CAP];
+	wchar_t tmp_path[WIN_PATH_CAP];
+	wchar_t hex[33];
 	wchar_t fname[256];
 	wchar_t dst[WIN_PATH_CAP];
 	wchar_t old_cov[256];
+	static volatile LONG pl_seq;
 
 	if (!store || idx < 0 || idx >= store->count ||
 	    !src_image || !*src_image)
 		return false;
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(fname, 256, L"cov_%ls_%08lx.jpg",
-		   store->items[idx].id, (unsigned long)GetTickCount());
+	_snwprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.pl_%08lx_%ld.tmp",
+		   dir, (unsigned long)GetCurrentProcessId(),
+		   (long)InterlockedIncrement(&pl_seq));
+	tmp_path[WIN_PATH_CAP - 1] = L'\0';
+
+	if (!win_covers_save_image(src_image, tmp_path, PL_COVER_MAX_DIM))
+		return false;
+	if (!win_covers_sha256_file_hex(tmp_path, hex)) {
+		DeleteFileW(tmp_path);
+		return false;
+	}
+	/* 歌单封面按内容 SHA-256 去重：多个歌单共用同一封面仅存一份 */
+	_snwprintf(fname, 256, L"pl_%ls.jpg", hex);
 	fname[255] = L'\0';
 	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
 	dst[WIN_PATH_CAP - 1] = L'\0';
-
-	if (!win_covers_save_image(src_image, dst, PL_COVER_MAX_DIM))
+	if (win_is_regular_file(dst)) {
+		DeleteFileW(tmp_path);
+	} else if (!MoveFileExW(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp_path);
 		return false;
+	}
+
 	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
 	old_cov[255] = L'\0';
 	_snwprintf(store->items[idx].cover_file, 256, L"%ls", fname);
 	store->items[idx].cover_file[255] = L'\0';
-	delete_cover_if_unused(store, old_cov, idx);
+	if (old_cov[0] && _wcsicmp(old_cov, fname) != 0)
+		delete_cover_if_unused(store, old_cov, idx);
 	return win_playlists_save(store);
 }
 

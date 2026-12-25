@@ -13,7 +13,7 @@
 #include "widgets.h"
 
 #define PI_D		3.14159265358979323846
-#define AVATAR_LRU_CAP	128
+#define AVATAR_LRU_CAP	40
 
 /* ---------- 通用工具：GdkPixbuf 转 Cairo ARGB32 居中正方形裁切表面 ---------- */
 
@@ -264,7 +264,7 @@ static void scrubber_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 		cairo_set_source_rgba(cr, d->pal.primary.r, d->pal.primary.g,
 				      d->pal.primary.b, 1.0);
 		cairo_set_line_width(cr, track_w);
-		for (x = x0; x <= wave_end; x += 2.0) {
+		for (x = x0; x <= wave_end; x += 3.5) {
 			double dy = d->wave_amp * sin((x - x0) * freq - d->phase);
 
 			if (first) {
@@ -460,11 +460,15 @@ static gboolean polar_tick(GtkWidget *w, GdkFrameClock *clk, gpointer p)
 				   2.0 * PI_D);
 
 	gtk_widget_queue_draw(w);
-	if (!d->playing && fabs(d->wave_amp) < 0.04) {
-		d->wave_amp = 0.0;
-		d->tick_id = 0;
-		d->last_us = 0;
-		return G_SOURCE_REMOVE;
+	{
+		bool need = d->playing && (d->wavy_enabled || d->vinyl_spin);
+
+		if (!need && fabs(d->wave_amp) < 0.04) {
+			d->wave_amp = 0.0;
+			d->tick_id = 0;
+			d->last_us = 0;
+			return G_SOURCE_REMOVE;
+		}
 	}
 	return G_SOURCE_CONTINUE;
 }
@@ -570,7 +574,7 @@ static void polar_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 	/* 极坐标动态波浪进度弧（12 点钟方向起顺时针） */
 	{
 		double sweep = f * 2.0 * PI_D;
-		int steps = (int)(f * 180.0);
+		int steps = (int)(f * 128.0);
 		double ex = cx, ey = cy - ring_r;
 		int i;
 
@@ -816,7 +820,7 @@ static cairo_surface_t *avatar_lru_get(const char *path)
 			oldest = i;
 	}
 	{
-		cairo_surface_t *s = load_cairo_image(path, 96, true);
+		cairo_surface_t *s = load_cairo_image(path, 72, true);
 		int slot = empty >= 0 ? empty : oldest;
 
 		g_free(avatar_lru[slot].path);
@@ -1080,6 +1084,9 @@ void lumi_vector_icon_set_kind(GtkWidget *w, enum lumi_icon_kind kind)
 
 struct backdrop_data {
 	cairo_surface_t		*surf;
+	cairo_surface_t		*cached_surf;
+	int			cached_w;
+	int			cached_h;
 	bool			dark_mode;
 	bool			has_card_fallback;
 	struct monet_rgba	card_tint;
@@ -1088,14 +1095,23 @@ struct backdrop_data {
 	struct monet_palette	pal;
 };
 
+static void backdrop_invalidate_cache(struct backdrop_data *d)
+{
+	if (d->cached_surf) {
+		cairo_surface_destroy(d->cached_surf);
+		d->cached_surf = NULL;
+	}
+	d->cached_w = 0;
+	d->cached_h = 0;
+}
+
 static void backdrop_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 			  int height, gpointer p)
 {
 	struct backdrop_data *d = p;
-	cairo_pattern_t *grad;
-	double top_a = d->dark_mode ? 0.44 : 0.60;
-	double bot_a = d->dark_mode ? 0.70 : 0.78;
 
+	if (width <= 0 || height <= 0)
+		return;
 	if (!d->surf && d->has_card_fallback) {
 		cairo_set_source_rgba(cr, d->card_tint.r, d->card_tint.g,
 				      d->card_tint.b, 0.86);
@@ -1107,24 +1123,43 @@ static void backdrop_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 		return;
 	}
 
-	cairo_set_source_rgba(cr, d->pal.surface.r, d->pal.surface.g,
-			      d->pal.surface.b, 1.0);
-	cairo_paint(cr);
+	/* 预合成当前尺寸的壁纸+渐变遮罩，避免播放动画帧重复缩放 1280px 大图 */
+	if (!d->cached_surf || d->cached_w != width || d->cached_h != height) {
+		cairo_surface_t *cs;
+		cairo_t *ccr;
+		cairo_pattern_t *grad;
+		double top_a = d->dark_mode ? 0.44 : 0.60;
+		double bot_a = d->dark_mode ? 0.70 : 0.78;
 
-	if (d->surf)
-		draw_surface_cover_fit(cr, d->surf, 0.0, 0.0,
-				       (double)width, (double)height);
+		backdrop_invalidate_cache(d);
+		cs = cairo_image_surface_create(CAIRO_FORMAT_RGB24,
+						width, height);
+		ccr = cairo_create(cs);
+		cairo_set_source_rgb(ccr, d->pal.surface.r, d->pal.surface.g,
+				     d->pal.surface.b);
+		cairo_paint(ccr);
+		if (d->surf)
+			draw_surface_cover_fit(ccr, d->surf, 0.0, 0.0,
+					       (double)width, (double)height);
+		grad = cairo_pattern_create_linear(0.0, 0.0, 0.0,
+						   (double)height);
+		cairo_pattern_add_color_stop_rgba(grad, 0.0, d->pal.surface.r,
+						  d->pal.surface.g,
+						  d->pal.surface.b, top_a);
+		cairo_pattern_add_color_stop_rgba(grad, 1.0, d->pal.surface.r,
+						  d->pal.surface.g,
+						  d->pal.surface.b, bot_a);
+		cairo_set_source(ccr, grad);
+		cairo_paint(ccr);
+		cairo_pattern_destroy(grad);
+		cairo_destroy(ccr);
+		d->cached_surf = cs;
+		d->cached_w = width;
+		d->cached_h = height;
+	}
 
-	grad = cairo_pattern_create_linear(0.0, 0.0, 0.0, (double)height);
-	cairo_pattern_add_color_stop_rgba(grad, 0.0, d->pal.surface.r,
-					  d->pal.surface.g, d->pal.surface.b,
-					  top_a);
-	cairo_pattern_add_color_stop_rgba(grad, 1.0, d->pal.surface.r,
-					  d->pal.surface.g, d->pal.surface.b,
-					  bot_a);
-	cairo_set_source(cr, grad);
+	cairo_set_source_surface(cr, d->cached_surf, 0.0, 0.0);
 	cairo_paint(cr);
-	cairo_pattern_destroy(grad);
 }
 
 void lumi_backdrop_set_card_fallback(GtkWidget *w,
@@ -1141,6 +1176,7 @@ void lumi_backdrop_set_card_fallback(GtkWidget *w,
 	d->card_tint = tint;
 	d->card_on_tint = on_tint;
 	d->card_watermark = watermark;
+	backdrop_invalidate_cache(d);
 	gtk_widget_queue_draw(w);
 }
 
@@ -1148,6 +1184,7 @@ static void backdrop_free(gpointer p)
 {
 	struct backdrop_data *d = p;
 
+	backdrop_invalidate_cache(d);
 	if (d->surf)
 		cairo_surface_destroy(d->surf);
 	g_free(d);
@@ -1180,6 +1217,7 @@ void lumi_backdrop_set_surface(GtkWidget *w, cairo_surface_t *surf,
 	d->dark_mode = dark_mode;
 	if (pal)
 		d->pal = *pal;
+	backdrop_invalidate_cache(d);
 	gtk_widget_queue_draw(w);
 }
 

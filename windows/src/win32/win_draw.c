@@ -424,11 +424,11 @@ static void draw_wave_segment(ID2D1HwndRenderTarget *rt,
 	}
 	if (FAILED(ID2D1Factory_CreatePathGeometry(g->d2d, &geo)) || !geo)
 		return;
-	steps = (int)(span / 2.5f);
+	steps = (int)(span / 4.5f);
 	if (steps < 8)
 		steps = 8;
-	if (steps > 240)
-		steps = 240;
+	if (steps > 128)
+		steps = 128;
 	if (SUCCEEDED(ID2D1PathGeometry_Open(geo, &sink)) && sink) {
 		for (i = 0; i <= steps; ++i) {
 			float t = (float)i / (float)steps;
@@ -1120,11 +1120,11 @@ static void draw_polar_arc_path(ID2D1HwndRenderTarget *rt,
 		return;
 	if (FAILED(ID2D1Factory_CreatePathGeometry(g->d2d, &geo)) || !geo)
 		return;
-	steps = (int)(span * radius * 0.35f);
-	if (steps < 18)
-		steps = 18;
-	if (steps > 240)
-		steps = 240;
+	steps = (int)(span * radius * 0.22f);
+	if (steps < 16)
+		steps = 16;
+	if (steps > 144)
+		steps = 144;
 	if (SUCCEEDED(ID2D1PathGeometry_Open(geo, &sink)) && sink) {
 		for (i = 0; i <= steps; ++i) {
 			float t = (float)i / (float)steps;

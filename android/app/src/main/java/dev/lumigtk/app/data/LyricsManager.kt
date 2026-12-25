@@ -5,20 +5,34 @@ import android.content.Context
 import android.net.Uri
 import dev.lumigtk.app.model.LyricLine
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.util.zip.GZIPInputStream
 
 /**
- * 轻量同步歌词管理器（免本地 AI 模型，纯音乐友好）：
+ * 轻量多源同步歌词管理器（免本地 AI 模型，纯音乐友好）：
  * - 优先加载托管目录 lyrics/<stem>.lrc，其次回退音频同目录同名 .lrc；
- * - 支持手动导入 .lrc、清除、视频字幕 SRT/VTT 宽松转 LRC；
- * - 支持按需通过 LRCLIB 公开只读接口在线匹配同步歌词。
+ * - 持久化曲目来源链接（track_sources.json），支持 B 站 CC / YouTube 平台字幕拉取；
+ * - 兼容 1.3.0 旧版导入曲目：无来源记录时自动按标题检索 B 站字幕 + 网易云音乐 + LRCLIB；
+ * - 支持多行 SRT/VTT 字幕与 B 站 JSON 字幕转换为标准 .lrc。
  */
 class LyricsManager(private val context: Context) {
+        private val srcLock = Any()
+
         fun lyricsDir(): File {
                 return File(context.filesDir, "lyrics").apply { mkdirs() }
+        }
+
+        private fun sourcesFile(): File {
+                return File(context.filesDir, "track_sources.json")
+        }
+
+        private fun cookiesFile(): File {
+                return File(context.filesDir, "cookies.txt")
         }
 
         private fun stemOf(fileName: String): String {
@@ -35,9 +49,93 @@ class LyricsManager(private val context: Context) {
                 return SafeFileOps.safeChildFile(lyricsDir(), "$stem.lrc")
         }
 
-        /**
-         * 为指定曲目加载同步歌词（无歌词或纯音乐安静返回空列表）。
-         */
+        /* ---------- 曲目来源链接持久化 ---------- */
+
+        fun setTrackSource(trackFileName: String, sourceUrl: String) {
+                if (trackFileName.isEmpty() || sourceUrl.isBlank()) {
+                        return
+                }
+                if (!sourceUrl.startsWith("https://", ignoreCase = true) &&
+                        !sourceUrl.startsWith("http://", ignoreCase = true)
+                ) {
+                        return
+                }
+                synchronized(srcLock) {
+                        val obj = loadSourcesLocked()
+                        obj.put(trackFileName, sourceUrl)
+                        saveSourcesLocked(obj)
+                }
+        }
+
+        fun getTrackSource(trackFileName: String): String {
+                if (trackFileName.isEmpty()) {
+                        return ""
+                }
+                synchronized(srcLock) {
+                        return loadSourcesLocked().optString(trackFileName, "")
+                }
+        }
+
+        private fun loadSourcesLocked(): JSONObject {
+                val f = sourcesFile()
+                if (!f.isFile) {
+                        return JSONObject()
+                }
+                return runCatching {
+                        JSONObject(f.readText(Charsets.UTF_8))
+                }.getOrDefault(JSONObject())
+        }
+
+        private fun saveSourcesLocked(obj: JSONObject) {
+                val dst = sourcesFile()
+                val tmp = File(context.filesDir, "track_sources.json.tmp")
+                val ok = runCatching {
+                        tmp.writeText(obj.toString(), Charsets.UTF_8)
+                        if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                        }
+                }.isSuccess
+                if (!ok) {
+                        tmp.delete()
+                }
+        }
+
+        private fun renameTrackSource(oldFileName: String, newFileName: String) {
+                if (oldFileName.isEmpty() || newFileName.isEmpty() ||
+                        oldFileName == newFileName
+                ) {
+                        return
+                }
+                synchronized(srcLock) {
+                        val obj = loadSourcesLocked()
+                        if (!obj.has(oldFileName)) {
+                                return
+                        }
+                        val v = obj.optString(oldFileName, "")
+                        obj.remove(oldFileName)
+                        if (v.isNotEmpty()) {
+                                obj.put(newFileName, v)
+                        }
+                        saveSourcesLocked(obj)
+                }
+        }
+
+        private fun deleteTrackSource(trackFileName: String) {
+                if (trackFileName.isEmpty()) {
+                        return
+                }
+                synchronized(srcLock) {
+                        val obj = loadSourcesLocked()
+                        if (obj.has(trackFileName)) {
+                                obj.remove(trackFileName)
+                                saveSourcesLocked(obj)
+                        }
+                }
+        }
+
+        /* ---------- LRC 读取与托管操作 ---------- */
+
         fun loadLyrics(audioPath: String, trackFileName: String): List<LyricLine> {
                 val managed = managedLrcFile(trackFileName)
                 if (managed != null && managed.isFile) {
@@ -79,9 +177,6 @@ class LyricsManager(private val context: Context) {
                 return emptyList()
         }
 
-        /**
-         * 从系统文件选择器导入 .lrc 文件（校验至少 2 条有效时间轴行）。
-         */
         fun importLrcUri(trackFileName: String, uri: Uri): Boolean {
                 val dst = managedLrcFile(trackFileName) ?: return false
                 val text = runCatching {
@@ -96,21 +191,16 @@ class LyricsManager(private val context: Context) {
                 if (parsed.size < 2) {
                         return false
                 }
-                return runCatching {
-                        dst.writeText(text, Charsets.UTF_8)
-                        true
-                }.getOrDefault(false)
+                return writeLrcAtomic(dst, text)
         }
 
-        /**
-         * 清除指定曲目的托管歌词文件。
-         */
         fun clearLyrics(trackFileName: String): Boolean {
                 val f = managedLrcFile(trackFileName) ?: return false
                 return f.isFile && f.delete()
         }
 
         fun onTrackRename(oldFileName: String, newFileName: String) {
+                renameTrackSource(oldFileName, newFileName)
                 val oldF = managedLrcFile(oldFileName) ?: return
                 val newF = managedLrcFile(newFileName) ?: return
                 if (oldF.absolutePath == newF.absolutePath || !oldF.isFile) {
@@ -125,15 +215,35 @@ class LyricsManager(private val context: Context) {
         }
 
         fun onTrackDelete(trackFileName: String) {
+                deleteTrackSource(trackFileName)
                 clearLyrics(trackFileName)
         }
 
-        /**
-         * 宽松将视频字幕 (SRT/VTT) 转为托管 .lrc；若不足 3 句则安静丢弃以免污染纯音乐。
-         */
-        fun convertSrtToLrc(srtFile: File, trackFileName: String): Boolean {
+        private fun writeLrcAtomic(dst: File, text: String): Boolean {
+                val tmp = File(dst.parentFile, "${dst.name}.tmp")
+                val ok = runCatching {
+                        tmp.writeText(text, Charsets.UTF_8)
+                        if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                        }
+                        true
+                }.getOrDefault(false)
+                if (!ok) {
+                        tmp.delete()
+                }
+                return ok
+        }
+
+        /* ---------- SRT / VTT 与 B 站字幕 JSON 转 LRC ---------- */
+
+        fun convertSrtToLrc(
+                srtFile: File,
+                trackFileName: String,
+                overwrite: Boolean = false,
+        ): Boolean {
                 val dst = managedLrcFile(trackFileName) ?: return false
-                if (dst.isFile || !srtFile.isFile) {
+                if ((!overwrite && dst.isFile) || !srtFile.isFile) {
                         return false
                 }
                 val rawText = runCatching {
@@ -144,51 +254,105 @@ class LyricsManager(private val context: Context) {
                                 )
                         }
                 }.getOrNull() ?: return false
-                val rawLines = rawText.lines()
+                return convertSrtTextToLrc(rawText, dst)
+        }
+
+        private fun convertSrtTextToLrc(rawText: String, dst: File): Boolean {
+                val rawLines = rawText.removePrefix("\uFEFF").lines()
                 val out = StringBuilder()
+                val cue = StringBuilder()
                 var curMs = -1L
                 var written = 0
+
+                fun flushCue() {
+                        val txt = cue.toString().trim()
+                        cue.setLength(0)
+                        if (curMs >= 0L && txt.isNotEmpty() && txt.length <= 220) {
+                                val m = curMs / 60_000L
+                                val s = (curMs % 60_000L) / 1000L
+                                val cs = (curMs % 1000L) / 10L
+                                out.append("[%02d:%02d.%02d]%s\n".format(m, s, cs, txt))
+                                written++
+                        }
+                }
+
                 for (raw in rawLines) {
                         val line = raw.trim()
                         if ("-->" in line) {
+                                flushCue()
                                 curMs = parseSrtTimestampMs(line)
                                 continue
                         }
                         if (line.isEmpty()) {
+                                flushCue()
                                 curMs = -1L
                                 continue
                         }
                         if (curMs >= 0L) {
                                 val clean = stripSubtitleTags(line).trim()
-                                if (clean.isNotEmpty() && clean.length <= 220) {
-                                        val m = curMs / 60_000L
-                                        val s = (curMs % 60_000L) / 1000L
-                                        val cs = (curMs % 1000L) / 10L
+                                if (clean.isNotEmpty()) {
+                                        if (cue.isNotEmpty()) {
+                                                cue.append(' ')
+                                        }
+                                        cue.append(clean)
+                                }
+                        }
+                }
+                flushCue()
+                if (written < 3) {
+                        return false
+                }
+                return writeLrcAtomic(dst, out.toString())
+        }
+
+        fun convertBiliJsonToLrc(
+                jsonText: String,
+                trackFileName: String,
+                overwrite: Boolean = false,
+        ): Boolean {
+                val dst = managedLrcFile(trackFileName) ?: return false
+                if (!overwrite && dst.isFile) {
+                        return false
+                }
+                val out = StringBuilder()
+                var written = 0
+                runCatching {
+                        val root = JSONObject(jsonText)
+                        val body = root.optJSONArray("body") ?: return false
+                        for (i in 0 until body.length()) {
+                                val item = body.optJSONObject(i) ?: continue
+                                val fromSec = item.optDouble("from", -1.0)
+                                val content = item.optString("content", "")
+                                        .replace('\n', ' ')
+                                        .replace('\r', ' ')
+                                        .trim()
+                                if (fromSec >= 0.0 && content.isNotEmpty() &&
+                                        content.length <= 220
+                                ) {
+                                        val ms = (fromSec * 1000.0 + 0.5).toLong()
+                                        val m = ms / 60_000L
+                                        val s = (ms % 60_000L) / 1000L
+                                        val cs = (ms % 1000L) / 10L
                                         out.append(
                                                 "[%02d:%02d.%02d]%s\n".format(
                                                         m,
                                                         s,
                                                         cs,
-                                                        clean,
+                                                        content,
                                                 ),
                                         )
                                         written++
-                                        curMs = -1L
                                 }
                         }
                 }
                 if (written < 3) {
                         return false
                 }
-                return runCatching {
-                        dst.writeText(out.toString(), Charsets.UTF_8)
-                        true
-                }.getOrDefault(false)
+                return writeLrcAtomic(dst, out.toString())
         }
 
-        /**
-         * 按需在线查询 LRCLIB 公开只读接口匹配同步歌词（纯 HTTP，无本地模型）。
-         */
+        /* ---------- 四层多源在线歌词匹配（零本地模型） ---------- */
+
         fun fetchOnlineLyrics(
                 trackFileName: String,
                 rawTitle: String,
@@ -199,29 +363,357 @@ class LyricsManager(private val context: Context) {
                 if (query.isEmpty()) {
                         return Pair(false, "曲目标题为空，无法匹配歌词")
                 }
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val url = "https://lrclib.net/api/search?q=$encoded"
-                val body = httpGet(url)
-                        ?: return Pair(false, "在线歌词接口暂不可用（可手动导入 .lrc）")
-                val lrc = pickSyncedLyricsFromJson(body)
-                        ?: return Pair(false, "未匹配到同步歌词（可能是纯音乐，或尝试手动导入 .lrc）")
-                val parsed = parseLrcText(lrc)
-                if (parsed.size < 2) {
-                        return Pair(false, "匹配结果缺少有效时间轴")
-                }
-                val ok = runCatching {
-                        dst.writeText(lrc, Charsets.UTF_8)
-                        true
-                }.getOrDefault(false)
-                return if (ok) {
-                        Pair(true, "已在线匹配同步歌词（${parsed.size} 句）")
+
+                var biliNeedsCookie = false
+                val srcUrl = getTrackSource(trackFileName)
+
+                // 1. 优先尝试来源视频平台字幕（B 站 CC / YouTube 字幕）
+                if (srcUrl.isNotEmpty()) {
+                        val bili = parseBiliRef(srcUrl)
+                        if (bili != null) {
+                                val (hit, locked) = tryFetchBiliSubByBvid(
+                                        bvid = bili.first,
+                                        page = bili.second,
+                                        trackFileName = trackFileName,
+                                )
+                                if (locked) biliNeedsCookie = true
+                                if (hit) {
+                                        return Pair(true, "已匹配同步歌词（视频字幕）")
+                                }
+                        } else if ("youtube.com" in srcUrl || "youtu.be" in srcUrl) {
+                                if (tryFetchYouTubeCaptions(srcUrl, dst)) {
+                                        return Pair(true, "已匹配同步歌词（视频字幕）")
+                                }
+                        }
                 } else {
-                        Pair(false, "保存歌词文件失败")
+                        // 2. 兼容 1.3.0 旧版导入曲目：无来源记录时按标题检索 B 站字幕
+                        val (hit, locked) = tryFetchBiliSubBySearch(query, trackFileName)
+                        if (locked) biliNeedsCookie = true
+                        if (hit) {
+                                return Pair(true, "已匹配同步歌词（视频字幕）")
+                        }
                 }
+
+                // 3. 网易云音乐公开同步歌词接口（中文/日文/游戏原声/翻唱高命中）
+                val neCount1 = tryFetchNetEase(query, dst)
+                if (neCount1 >= 3) {
+                        return Pair(true, "已匹配同步歌词（网易云音乐，$neCount1 句）")
+                }
+                if (!query.equals(rawTitle.trim(), ignoreCase = true)) {
+                        val neCount2 = tryFetchNetEase(rawTitle.trim(), dst)
+                        if (neCount2 >= 3) {
+                                return Pair(true, "已匹配同步歌词（网易云音乐，$neCount2 句）")
+                        }
+                }
+
+                // 4. 回退 LRCLIB 国际公开同步歌词库
+                val lrcCount = tryFetchLrclib(query, dst)
+                if (lrcCount >= 3) {
+                        return Pair(true, "已匹配同步歌词（LRCLIB，$lrcCount 句）")
+                }
+
+                if (biliNeedsCookie) {
+                        return Pair(
+                                false,
+                                "该 B 站视频含 CC 字幕，请先在设置中导入 B 站 cookies.txt 后重试，或手动导入 .lrc",
+                        )
+                }
+                return Pair(
+                        false,
+                        "未匹配到同步歌词（可能是纯音乐，或尝试手动导入 .lrc）",
+                )
         }
 
-        private fun httpGet(urlStr: String): String? {
+        private fun parseBiliRef(url: String): Pair<String, Int>? {
+                val m = Regex("""/video/(BV[0-9A-Za-z]{10})\b""").find(url)
+                        ?: return null
+                val p = Regex("""[?&]p=(\d+)""").find(url)?.groupValues?.get(1)
+                        ?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+                return Pair(m.groupValues[1], p)
+        }
+
+        private fun loadBiliCookieHeader(): String? {
+                val f = cookiesFile()
+                if (!f.isFile || f.length() <= 0L || f.length() > 512L * 1024L) {
+                        return null
+                }
+                val pairs = ArrayList<String>()
+                runCatching {
+                        f.forEachLine(Charsets.UTF_8) { raw ->
+                                val line = raw.trim()
+                                if (line.isEmpty() || line.startsWith("#")) {
+                                        return@forEachLine
+                                }
+                                val cols = line.split('\t')
+                                if (cols.size < 7) {
+                                        return@forEachLine
+                                }
+                                val dom = cols[0].trimStart('.').lowercase()
+                                val k = cols[5].trim()
+                                val v = cols[6].trim()
+                                if (k.isNotEmpty() && !k.contains('\r') &&
+                                        !k.contains('\n') && !v.contains('\r') &&
+                                        !v.contains('\n') &&
+                                        (dom == "bilibili.com" ||
+                                                dom.endsWith(".bilibili.com"))
+                                ) {
+                                        pairs.add("$k=$v")
+                                }
+                        }
+                }
+                return if (pairs.isEmpty()) null else pairs.joinToString("; ")
+        }
+
+        private fun biliLangPriority(lan: String): Int = when {
+                "zh-Hans" in lan || "zh-CN" in lan || lan == "zh" -> 1
+                "zh" in lan -> 2
+                "ja" in lan -> 3
+                "en" in lan -> 4
+                "ko" in lan -> 5
+                else -> 10
+        }
+
+        private fun pickBiliSubUrl(json: String): Pair<String?, Boolean> {
+                var locked = false
+                var bestUrl: String? = null
+                var bestPrio = 999
+                runCatching {
+                        val root = JSONObject(json)
+                        val data = root.optJSONObject("data") ?: return@runCatching
+                        val sub = data.optJSONObject("subtitle") ?: return@runCatching
+                        val arr = sub.optJSONArray("subtitles")
+                                ?: sub.optJSONArray("list")
+                                ?: return@runCatching
+                        for (i in 0 until arr.length()) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                val lan = item.optString("lan", "")
+                                val raw = item.optString("subtitle_url", "").trim()
+                                if (raw.isEmpty()) {
+                                        locked = true
+                                        continue
+                                }
+                                val pr = biliLangPriority(lan)
+                                if (pr < bestPrio) {
+                                        bestPrio = pr
+                                        bestUrl = when {
+                                                raw.startsWith("//") -> "https:$raw"
+                                                raw.startsWith("http://", true) ->
+                                                        "https://" + raw.substring(7)
+                                                else -> raw
+                                        }
+                                }
+                        }
+                }
+                return Pair(bestUrl, locked)
+        }
+
+        private fun tryFetchBiliSubByBvid(
+                bvid: String,
+                page: Int,
+                trackFileName: String,
+        ): Pair<Boolean, Boolean> {
+                val cookie = loadBiliCookieHeader()
+                val viewJson = httpGet(
+                        "https://api.bilibili.com/x/web-interface/view?bvid=$bvid",
+                        referer = "https://www.bilibili.com/",
+                        cookieHeader = cookie,
+                ) ?: return Pair(false, false)
+                var (subUrl, locked) = pickBiliSubUrl(viewJson)
+                if (subUrl == null) {
+                        val cid = extractBiliCidFromView(viewJson, page)
+                        if (cid > 0L) {
+                                val p2 = httpGet(
+                                        "https://api.bilibili.com/x/player/v2" +
+                                                "?bvid=$bvid&cid=$cid",
+                                        referer = "https://www.bilibili.com/",
+                                        cookieHeader = cookie,
+                                )
+                                if (p2 != null) {
+                                        val (u2, l2) = pickBiliSubUrl(p2)
+                                        if (u2 != null) subUrl = u2
+                                        if (l2) locked = true
+                                }
+                        }
+                }
+                if (subUrl != null) {
+                        val sj = httpGet(
+                                subUrl,
+                                referer = "https://www.bilibili.com/",
+                        )
+                        if (sj != null && convertBiliJsonToLrc(
+                                        sj,
+                                        trackFileName,
+                                        overwrite = true,
+                                )
+                        ) {
+                                return Pair(true, false)
+                        }
+                }
+                return Pair(false, locked)
+        }
+
+        private fun extractBiliCidFromView(viewJson: String, page: Int): Long {
+                return runCatching {
+                        val data = JSONObject(viewJson).optJSONObject("data")
+                                ?: return@runCatching 0L
+                        if (page > 1) {
+                                val pages = data.optJSONArray("pages")
+                                if (pages != null) {
+                                        for (i in 0 until pages.length()) {
+                                                val p = pages.optJSONObject(i) ?: continue
+                                                if (p.optInt("page", 0) == page) {
+                                                        val cid = p.optLong("cid", 0L)
+                                                        if (cid > 0L) return@runCatching cid
+                                                }
+                                        }
+                                }
+                        }
+                        data.optLong("cid", 0L)
+                }.getOrDefault(0L)
+        }
+
+        private fun tryFetchBiliSubBySearch(
+                query: String,
+                trackFileName: String,
+        ): Pair<Boolean, Boolean> {
+                val enc = URLEncoder.encode(query, "UTF-8")
+                val cookie = loadBiliCookieHeader()
+                val body = httpGet(
+                        "https://api.bilibili.com/x/web-interface/search/type" +
+                                "?search_type=video&keyword=$enc",
+                        referer = "https://www.bilibili.com/",
+                        cookieHeader = cookie,
+                ) ?: return Pair(false, false)
+                var lockedAny = false
+                val bvids = ArrayList<String>(3)
+                runCatching {
+                        val res = JSONObject(body)
+                                .optJSONObject("data")
+                                ?.optJSONArray("result") ?: return@runCatching
+                        for (i in 0 until minOf(3, res.length())) {
+                                val bv = res.optJSONObject(i)
+                                        ?.optString("bvid", "")
+                                        .orEmpty()
+                                if (bv.startsWith("BV") && bv.length == 12) {
+                                        bvids.add(bv)
+                                }
+                        }
+                }
+                for (bv in bvids) {
+                        val (hit, locked) = tryFetchBiliSubByBvid(
+                                bv,
+                                1,
+                                trackFileName,
+                        )
+                        if (locked) lockedAny = true
+                        if (hit) {
+                                setTrackSource(
+                                        trackFileName,
+                                        "https://www.bilibili.com/video/$bv",
+                                )
+                                return Pair(true, false)
+                        }
+                }
+                return Pair(false, lockedAny)
+        }
+
+        private fun tryFetchYouTubeCaptions(srcUrl: String, dst: File): Boolean {
+                val vid = Regex("""(?:youtu\.be/|v=|shorts/)([0-9A-Za-z_-]{11})""")
+                        .find(srcUrl)?.groupValues?.get(1) ?: return false
+                val html = httpGet(
+                        "https://www.youtube.com/watch?v=$vid",
+                        referer = "https://www.youtube.com/",
+                ) ?: return false
+                val idx = html.indexOf("\"captionTracks\"")
+                if (idx < 0) return false
+                val arrStart = html.indexOf('[', idx)
+                val arrEnd = if (arrStart >= 0) html.indexOf(']', arrStart) else -1
+                if (arrEnd <= arrStart) return false
+                val arrJson = html.substring(arrStart, arrEnd + 1)
+                var bestBase: String? = null
+                var bestPrio = 999
+                runCatching {
+                        val arr = JSONArray(arrJson)
+                        for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val base = obj.optString("baseUrl", "")
+                                val lang = obj.optString("languageCode", "")
+                                if (base.startsWith("https://")) {
+                                        val pr = biliLangPriority(lang)
+                                        if (pr < bestPrio) {
+                                                bestPrio = pr
+                                                bestBase = base
+                                        }
+                                }
+                        }
+                }
+                val capUrl = bestBase?.let {
+                        if ("fmt=" in it) it else "$it&fmt=vtt"
+                } ?: return false
+                val vtt = httpGet(capUrl, referer = "https://www.youtube.com/")
+                        ?: return false
+                return convertSrtTextToLrc(vtt, dst)
+        }
+
+        private fun tryFetchNetEase(query: String, dst: File): Int {
+                val enc = URLEncoder.encode(query, "UTF-8")
+                val sbody = httpGet(
+                        "https://music.163.com/api/search/get/web" +
+                                "?s=$enc&type=1&limit=5",
+                        referer = "https://music.163.com/",
+                ) ?: return 0
+                val ids = ArrayList<Long>(5)
+                runCatching {
+                        val songs = JSONObject(sbody)
+                                .optJSONObject("result")
+                                ?.optJSONArray("songs") ?: return@runCatching
+                        for (i in 0 until minOf(5, songs.length())) {
+                                val id = songs.optJSONObject(i)?.optLong("id", 0L)
+                                        ?: 0L
+                                if (id > 0L) ids.add(id)
+                        }
+                }
+                for (id in ids) {
+                        val lbody = httpGet(
+                                "https://music.163.com/api/song/lyric" +
+                                        "?os=pc&id=$id&lv=-1&kv=-1&tv=-1",
+                                referer = "https://music.163.com/",
+                        ) ?: continue
+                        val lyric = runCatching {
+                                JSONObject(lbody)
+                                        .optJSONObject("lrc")
+                                        ?.optString("lyric", "")
+                        }.getOrNull().orEmpty()
+                        if (lyric.isBlank()) continue
+                        val parsed = parseLrcText(lyric)
+                        if (parsed.size >= 3 && writeLrcAtomic(dst, lyric)) {
+                                return parsed.size
+                        }
+                }
+                return 0
+        }
+
+        private fun tryFetchLrclib(query: String, dst: File): Int {
+                val enc = URLEncoder.encode(query, "UTF-8")
+                val body = httpGet("https://lrclib.net/api/search?q=$enc")
+                        ?: return 0
+                val lrc = pickSyncedLyricsFromJson(body) ?: return 0
+                val parsed = parseLrcText(lrc)
+                if (parsed.size < 3) return 0
+                return if (writeLrcAtomic(dst, lrc)) parsed.size else 0
+        }
+
+        private fun httpGet(
+                urlStr: String,
+                referer: String? = null,
+                cookieHeader: String? = null,
+        ): String? {
                 if (!urlStr.startsWith("https://")) {
+                        return null
+                }
+                val uri = runCatching { URI(urlStr) }.getOrNull() ?: return null
+                val host = uri.host.orEmpty()
+                if (uri.rawUserInfo != null || !SafeFileOps.isPublicHost(host)) {
                         return null
                 }
                 val conn = runCatching {
@@ -233,14 +725,28 @@ class LyricsManager(private val context: Context) {
                         conn.readTimeout = 12_000
                         conn.setRequestProperty(
                                 "User-Agent",
-                                "LumiGTK/1.3.2 (https://github.com/Kuimuztion/lumigtk)",
+                                "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 " +
+                                        "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
                         )
+                        conn.setRequestProperty("Accept-Encoding", "gzip")
+                        if (!referer.isNullOrBlank()) {
+                                conn.setRequestProperty("Referer", referer)
+                        }
+                        if (!cookieHeader.isNullOrBlank()) {
+                                conn.setRequestProperty("Cookie", cookieHeader)
+                        }
                         if (conn.responseCode !in 200..299) {
                                 return null
                         }
-                        conn.inputStream.use { ins ->
+                        val raw = conn.inputStream
+                        val ins = if (conn.contentEncoding.equals("gzip", true)) {
+                                GZIPInputStream(raw)
+                        } else {
+                                raw
+                        }
+                        ins.use {
                                 SafeFileOps.readTextBounded(
-                                        ins,
+                                        it,
                                         SafeFileOps.MAX_TEXT_BYTES,
                                 )
                         }
@@ -336,9 +842,6 @@ class LyricsManager(private val context: Context) {
         companion object {
                 private val LRC_TAG = Regex("\\[(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
 
-                /**
-                 * 解析标准 .lrc 文本（支持单行多时间戳与 UTF-8 BOM）。
-                 */
                 fun parseLrcText(raw: String): List<LyricLine> {
                         val cleaned = raw.removePrefix("\uFEFF")
                         val out = ArrayList<LyricLine>()
@@ -380,9 +883,6 @@ class LyricsManager(private val context: Context) {
                         return out
                 }
 
-                /**
-                 * 按当前播放毫秒数二分查找当前高亮歌词下标。
-                 */
                 fun activeIndex(lines: List<LyricLine>, posMs: Long): Int {
                         if (lines.isEmpty() || posMs < 0L) {
                                 return -1

@@ -53,7 +53,7 @@
 #define MAIN_WND_CLASS		L"LumigtkMainWindow"
 #define SINGLE_MUTEX_NAME	L"Local\\dev.lumigtk.app"
 #define TIMER_TICK_ID		1
-#define TIMER_TICK_MS		180
+#define TIMER_TICK_MS		250
 #define TIMER_SLEEP_ID		3
 #define TIMER_SLEEP_MS		1000
 #define TRAY_UID		1001
@@ -87,12 +87,12 @@
 #define SPEED_MENU_COUNT	5
 #define SPEED_MENU_W		106.0f
 #define SPEED_MENU_ITEM_H	34.0f
-#define THUMB_CACHE_MAX		48
+#define THUMB_CACHE_MAX		32
 #define THUMB_DIM		72
-#define HOME_THUMB_DIM		320
+#define HOME_THUMB_DIM		256
 #define THUMB_MAX_INFLIGHT	4
 #define DRAG_THRESHOLD_DIP	8.0f
-#define WP_MAX_DIM_CAP		1920
+#define WP_MAX_DIM_CAP		1600
 #define MAX_RIPPLES		4
 #define RIPPLE_MS		300.0f
 #define LYRIC_LINE_H		38.0f
@@ -368,6 +368,7 @@ struct app_state {
 	float			wave_amp;
 	float			cover_spin_deg;
 	bool			anim_timer_on;
+	bool			tick_timer_on;
 	HANDLE			frame_timer;
 	LARGE_INTEGER		qpc_freq;
 	LARGE_INTEGER		qpc_last;
@@ -596,7 +597,22 @@ static void sync_anim_timer(void)
 		return;
 	if (minimized) {
 		g_app.anim_timer_on = false;
+		if (g_app.tick_timer_on) {
+			KillTimer(g_app.hwnd, TIMER_TICK_ID);
+			g_app.tick_timer_on = false;
+		}
 		return;
+	}
+	/* 仅在真实播放时启用 250ms 校时定时器，空闲/暂停彻底零唤醒 */
+	if (playing && g_app.playing[0]) {
+		if (!g_app.tick_timer_on) {
+			SetTimer(g_app.hwnd, TIMER_TICK_ID, TIMER_TICK_MS,
+				 NULL);
+			g_app.tick_timer_on = true;
+		}
+	} else if (g_app.tick_timer_on) {
+		KillTimer(g_app.hwnd, TIMER_TICK_ID);
+		g_app.tick_timer_on = false;
 	}
 	need = playing || g_app.wave_amp > 0.05f ||
 	       fabsf(g_app.np_anim - target_np) > 0.002f ||
@@ -6520,6 +6536,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 	case WM_SIZE:
 		if (wp == SIZE_MINIMIZED) {
 			sync_anim_timer();
+			clear_thumb_cache();
 			SetProcessWorkingSetSize(GetCurrentProcess(),
 						 (SIZE_T)-1, (SIZE_T)-1);
 			return 0;
@@ -6528,6 +6545,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			D2D1_SIZE_U sz = { LOWORD(lp), HIWORD(lp) };
 
 			ID2D1HwndRenderTarget_Resize(g_app.rt, &sz);
+		}
+		if (g_app.playing[0]) {
+			int64_t pos = win_player_position();
+
+			if (pos >= 0 && !g_app.seek_dragging &&
+			    !g_app.ring_dragging)
+				g_app.last_pos = pos;
 		}
 		sync_anim_timer();
 		InvalidateRect(hwnd, NULL, FALSE);
@@ -6879,6 +6903,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			if (IsIconic(hwnd))
 				ShowWindow(hwnd, SW_RESTORE);
 			SetForegroundWindow(hwnd);
+			if (g_app.playing[0]) {
+				int64_t pos = win_player_position();
+
+				if (pos >= 0)
+					g_app.last_pos = pos;
+			}
+			sync_anim_timer();
+			InvalidateRect(hwnd, NULL, FALSE);
 		} else if (LOWORD(lp) == WM_RBUTTONUP) {
 			show_tray_context_menu();
 		}
@@ -6890,6 +6922,14 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			if (IsIconic(hwnd))
 				ShowWindow(hwnd, SW_RESTORE);
 			SetForegroundWindow(hwnd);
+			if (g_app.playing[0]) {
+				int64_t pos = win_player_position();
+
+				if (pos >= 0)
+					g_app.last_pos = pos;
+			}
+			sync_anim_timer();
+			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
 		case IDM_TRAY_TOGGLE:
 			do_toggle_play();
@@ -6912,6 +6952,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		if (g_app.cfg.minimize_to_tray && !g_app.force_quit) {
 			sync_tray_icon(true);
 			ShowWindow(hwnd, SW_HIDE);
+			sync_anim_timer();
+			clear_thumb_cache();
+			SetProcessWorkingSetSize(GetCurrentProcess(),
+						 (SIZE_T)-1, (SIZE_T)-1);
 			return 0;
 		}
 		persist_last_playback();
@@ -6934,16 +6978,24 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			InvalidateRect(hwnd, NULL, FALSE);
 			return 0;
 		}
-		if (wp == TIMER_TICK_ID && g_app.playing[0]) {
-			int64_t pos = win_player_position();
-			int64_t dur = win_player_duration();
+		if (wp == TIMER_TICK_ID) {
+			if (!g_app.playing[0] || !win_player_is_playing() ||
+			    IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+				sync_anim_timer();
+				return 0;
+			}
+			{
+				int64_t pos = win_player_position();
+				int64_t dur = win_player_duration();
 
-			if (dur > 0)
-				g_app.last_dur = dur;
-			if (pos >= 0 && !g_app.seek_dragging &&
-			    !g_app.ring_dragging)
-				g_app.last_pos = pos;
-			if (!IsIconic(hwnd) && IsWindowVisible(hwnd))
+				if (dur > 0)
+					g_app.last_dur = dur;
+				if (pos >= 0 && !g_app.seek_dragging &&
+				    !g_app.ring_dragging)
+					g_app.last_pos = pos;
+			}
+			/* 动画帧循环活跃时已按刷新率自动重绘，避免冗余双绘 */
+			if (!g_app.anim_timer_on)
 				InvalidateRect(hwnd, NULL, FALSE);
 		}
 		return 0;
@@ -6952,6 +7004,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	case WM_APP_PLAYER_READY:
 		win_player_on_ready((uintptr_t)wp);
+		sync_anim_timer();
 		return 0;
 	case WM_APP_PLAYER_ERROR:
 		handle_player_error((uintptr_t)wp, (HRESULT)lp);
@@ -7180,6 +7233,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		win_audio_opt_request_stop();
 		KillTimer(hwnd, TIMER_TICK_ID);
 		KillTimer(hwnd, TIMER_SLEEP_ID);
+		g_app.tick_timer_on = false;
 		g_app.anim_timer_on = false;
 		sync_global_hotkeys(false);
 		sync_tray_icon(false);
@@ -7362,7 +7416,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 		}
 	}
 
-	SetTimer(g_app.hwnd, TIMER_TICK_ID, TIMER_TICK_MS, NULL);
+	sync_anim_timer();
 	maybe_start_optimization();
 
 	/* 自适应显示器最高刷新率的高精度消息/帧步进循环（空闲时零占用阻塞） */

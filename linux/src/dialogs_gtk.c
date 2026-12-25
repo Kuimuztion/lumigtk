@@ -238,7 +238,7 @@ void lumi_open_import_dialog(GtkWindow *parent, import_dialog_cb on_url,
 	struct imp_dlg_ctx *c = g_new0(struct imp_dlg_ctx, 1);
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
 	GtkWidget *desc = gtk_label_new(
-		"支持 B 站、抖音、快手视频链接（自动抓取封面与可选字幕）");
+		"支持 B 站、抖音、快手、YouTube、TikTok 视频链接（自动抓取封面与可选字幕）");
 	GtkWidget *trim_lbl = gtk_label_new(
 		"裁剪区间（选填，留空导入完整音频，如 00:00 至 02:00）");
 	GtkWidget *trim_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);

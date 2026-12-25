@@ -1,12 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.ui
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -82,33 +77,41 @@ fun PolarWavyCoverRing(
 ) {
         var dragging by remember { mutableStateOf(false) }
         var dragFrac by remember { mutableFloatStateOf(fraction) }
-        var spinDeg by remember { mutableFloatStateOf(0f) }
+        val spinDegState = remember { mutableFloatStateOf(0f) }
+        val phaseState = remember { mutableFloatStateOf(0f) }
         val latestCoverClick by rememberUpdatedState(onCoverClick)
         val latestStart by rememberUpdatedState(onRingDragStart)
         val latestFrac by rememberUpdatedState(onRingDragFraction)
         val latestCommit by rememberUpdatedState(onRingSeekCommit)
         val latestCancel by rememberUpdatedState(onRingDragCancel)
 
-        // 帧率无关唱片旋转（暂停时平滑停在当前角度，不跳变回零）
-        LaunchedEffect(isPlaying, vinylSpin) {
-                if (!isPlaying || !vinylSpin) {
+        // 合并为单帧时钟同时驱动唱片旋转与波浪相位，推迟到 Draw/Layer 阶段读取，零重组开销
+        LaunchedEffect(isPlaying, vinylSpin, wavyEnabled) {
+                if (!isPlaying || (!vinylSpin && !wavyEnabled)) {
                         return@LaunchedEffect
                 }
+                val twoPi = (2.0 * PI).toFloat()
                 var lastNs = withFrameNanos { it }
                 while (true) {
                         val now = withFrameNanos { it }
                         val dt = ((now - lastNs) / 1e9f).coerceIn(0f, 0.05f)
                         lastNs = now
-                        spinDeg = (spinDeg + dt * 15f) % 360f
+                        if (vinylSpin) {
+                                spinDegState.floatValue =
+                                        (spinDegState.floatValue + dt * 15f) % 360f
+                        }
+                        if (wavyEnabled) {
+                                phaseState.floatValue =
+                                        (phaseState.floatValue + dt * 2.86f) % twoPi
+                        }
                 }
         }
 
-        val waveAmp by animateFloatAsState(
+        val waveAmpState = animateFloatAsState(
                 targetValue = if (isPlaying && wavyEnabled) 5.5f else 0f,
                 animationSpec = tween(durationMillis = 280),
                 label = "polarWaveAmp",
         )
-        val phase = rememberPolarWavePhase(isPlaying && wavyEnabled)
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
         val coverSize = ringSize - 40.dp
         val touchSize = ringSize + 16.dp
@@ -152,8 +155,8 @@ fun PolarWavyCoverRing(
                         drawPolarRing(
                                 visualRadiusPx = ringSize.toPx() * 0.5f,
                                 frac = shownFrac,
-                                waveAmpDp = waveAmp,
-                                phase = phase,
+                                waveAmpDp = waveAmpState.value,
+                                phase = phaseState.floatValue,
                                 activeColor = pal.primary,
                                 trackColor = pal.onSurface.copy(alpha = 0.22f),
                                 handleFill = pal.surfaceContainer,
@@ -167,7 +170,11 @@ fun PolarWavyCoverRing(
                         modifier = Modifier
                                 .size(coverSize)
                                 .graphicsLayer {
-                                        rotationZ = if (vinylSpin) spinDeg else 0f
+                                        rotationZ = if (vinylSpin) {
+                                                spinDegState.floatValue
+                                        } else {
+                                                0f
+                                        }
                                 }
                                 .clip(CircleShape)
                                 .background(pal.primaryContainer)
@@ -313,25 +320,6 @@ private fun Modifier.polarRingPointer(
         }
 }
 
-@Composable
-private fun rememberPolarWavePhase(active: Boolean): Float {
-        if (!active) {
-                return 0f
-        }
-        val inf = rememberInfiniteTransition(label = "polarPhase")
-        val spec = infiniteRepeatable<Float>(
-                animation = tween(durationMillis = 2200, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-        )
-        val v by inf.animateFloat(
-                initialValue = 0f,
-                targetValue = (2.0 * PI).toFloat(),
-                animationSpec = spec,
-                label = "polarPhaseVal",
-        )
-        return v
-}
-
 /**
  * 防止手指拖到 12 点钟起点/终点附近时在 0.0 与 1.0 之间误翻转跳变。
  */
@@ -406,7 +394,7 @@ private fun DrawScope.drawPolarRing(
 
         // 极坐标波浪进度弧（12 点钟方向起顺时针生长，复用 Path 零每帧分配）
         val sweepRad = (frac * 2.0 * PI).toFloat()
-        val steps = (frac * 180f).toInt().coerceIn(16, 180)
+        val steps = (frac * 128f).toInt().coerceIn(16, 128)
         val waveFreq = 12f
         path.rewind()
         var endX = cx

@@ -201,11 +201,12 @@ class VideoImporter(
                         return ImportResult(false, "短链重定向目标不受支持")
                 }
 
-                // 优先走 B 站原生 HTTP 直连快路径（跳过 Python/yt-dlp 冷启动）
+                // 1. 优先走 B 站原生 HTTP 直连快路径（跳过 Python/yt-dlp 冷启动）
                 val biliRef = parseBilibiliVideoRef(resolved)
                 if (biliRef != null) {
                         val fastRes = tryBilibiliFastImport(
                                 ref = biliRef,
+                                resolvedUrl = resolved,
                                 audioDir = audioDir,
                                 workDir = workDir,
                                 cookiesFile = cookiesFile,
@@ -220,7 +221,43 @@ class VideoImporter(
                         checkCancelled()
                 }
 
-                // 回退至提速配置后的内置 yt-dlp（抖音/快手/番剧/特殊受限链接）
+                // 2. 抖音原生免 Cookies 快路径（iesdouyin _ROUTER_DATA）
+                val dyId = parseDouyinVideoId(resolved)
+                if (dyId != null) {
+                        val fastRes = tryDouyinFastImport(
+                                dyId = dyId,
+                                resolvedUrl = resolved,
+                                audioDir = audioDir,
+                                workDir = workDir,
+                                startSec = startSec,
+                                endSec = endSec,
+                                onProgress = onProgress,
+                        )
+                        if (fastRes != null) {
+                                return fastRes
+                        }
+                        checkCancelled()
+                }
+
+                // 3. 快手原生免 Cookies / 免验证码快路径（m.gifshow.com）
+                val ksId = parseKuaishouPhotoId(resolved)
+                if (ksId != null) {
+                        val fastRes = tryKuaishouFastImport(
+                                ksId = ksId,
+                                resolvedUrl = resolved,
+                                audioDir = audioDir,
+                                workDir = workDir,
+                                startSec = startSec,
+                                endSec = endSec,
+                                onProgress = onProgress,
+                        )
+                        if (fastRes != null) {
+                                return fastRes
+                        }
+                        checkCancelled()
+                }
+
+                // 4. 回退至提速配置后的内置 yt-dlp（YouTube/TikTok/番剧/特殊受限链接）
                 onProgress(0.06f, "初始化解析组件")
                 ensureEngineInit()
                 checkCancelled()
@@ -254,13 +291,19 @@ class VideoImporter(
                         startSec = startSec,
                         endSec = endSec,
                 ) ?: return ImportResult(false, "音频封装或写入曲库失败")
-                attachDownloadedExtras(workDir, saved.name)
+                lyricsManager.setTrackSource(saved.name, resolved)
+                attachDownloadedExtras(
+                        workDir,
+                        saved.name,
+                        wantLyrics = startSec <= 0.0,
+                )
                 onProgress(1.0f, "导入完成")
                 return ImportResult(true, "已导入: $title", saved.absolutePath)
         }
 
         private fun tryBilibiliFastImport(
                 ref: BiliVideoRef,
+                resolvedUrl: String,
                 audioDir: File,
                 workDir: File,
                 cookiesFile: File?,
@@ -332,6 +375,22 @@ class VideoImporter(
                 }
                 checkCancelled()
 
+                var biliSubJson: String? = null
+                if (startSec <= 0.0) {
+                        val subUrl = extractFirstBiliSubUrl(viewJson) ?: run {
+                                val p2 = httpGetText(
+                                        "https://api.bilibili.com/x/player/v2" +
+                                                "?bvid=${ref.bvid}&cid=$cid",
+                                        cookieHeader,
+                                )
+                                p2?.let(::extractFirstBiliSubUrl)
+                        }
+                        if (!subUrl.isNullOrBlank()) {
+                                biliSubJson = httpGetText(subUrl, null)
+                        }
+                }
+                checkCancelled()
+
                 onProgress(0.90f, "快速封装 M4A")
                 val cleanTitle = TrackLibrary.sanitizeFilename(rawTitle)
                         .ifEmpty { ref.bvid }
@@ -343,7 +402,228 @@ class VideoImporter(
                         startSec = startSec,
                         endSec = endSec,
                 ) ?: return null
-                attachDownloadedExtras(workDir, saved.name)
+                lyricsManager.setTrackSource(saved.name, resolvedUrl)
+                attachDownloadedExtras(
+                        workDir,
+                        saved.name,
+                        wantLyrics = startSec <= 0.0,
+                )
+                if (!biliSubJson.isNullOrBlank()) {
+                        lyricsManager.convertBiliJsonToLrc(
+                                biliSubJson,
+                                saved.name,
+                                overwrite = false,
+                        )
+                }
+                onProgress(1.0f, "导入完成")
+                return ImportResult(true, "已导入: $cleanTitle", saved.absolutePath)
+        }
+
+        private fun tryDouyinFastImport(
+                dyId: String,
+                resolvedUrl: String,
+                audioDir: File,
+                workDir: File,
+                startSec: Double,
+                endSec: Double,
+                onProgress: (Float, String) -> Unit,
+        ): ImportResult? {
+                onProgress(0.08f, "解析抖音视频流")
+                val pageUrl = "https://www.iesdouyin.com/share/video/$dyId/"
+                val html = httpGetText(
+                        pageUrl,
+                        cookieHeader = null,
+                        userAgent = IOS_MOBILE_UA,
+                        referer = DY_REFERER,
+                        maxBytes = 4 * 1024 * 1024,
+                ) ?: return null
+                checkCancelled()
+                val rdPos = html.indexOf("_ROUTER_DATA")
+                if (rdPos < 0) return null
+                val objStart = html.indexOf('{', rdPos)
+                val objEnd = if (objStart >= 0) {
+                        findMatchingBracket(html, objStart, '{', '}')
+                } else {
+                        -1
+                }
+                if (objEnd <= objStart) return null
+                val slice = html.substring(objStart, objEnd + 1)
+                val paPos = slice.indexOf("\"play_addr\"")
+                if (paPos < 0) return null
+                val rawPlay = extractStringArray(slice.substring(paPos), "url_list")
+                        .firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+                val mediaUrl = normalizeToHttps(rawPlay.replace("/playwm/", "/play/"))
+                val desc = extractJsonString(slice, "desc").orEmpty()
+                        .substringBefore(" #").trim()
+                val covPos = slice.indexOf("\"cover\"")
+                val picUrl = if (covPos >= 0) {
+                        extractStringArray(slice.substring(covPos), "url_list")
+                                .firstOrNull().orEmpty()
+                } else {
+                        ""
+                }
+
+                val mp4File = File(workDir, "dy_$dyId.mp4")
+                if (!downloadBinaryStream(
+                                rawUrl = mediaUrl,
+                                dstFile = mp4File,
+                                cookieHeader = null,
+                                referer = DY_REFERER,
+                                userAgent = IOS_MOBILE_UA,
+                                onProgress = { pct ->
+                                        val frac = 0.14f + 0.72f * pct
+                                        onProgress(
+                                                frac,
+                                                "下载音频 ${"%.1f".format(pct * 100f)}%",
+                                        )
+                                },
+                        )
+                ) {
+                        mp4File.delete()
+                        return null
+                }
+                checkCancelled()
+                if (picUrl.isNotBlank()) {
+                        val coverFile = File(workDir, "cover.jpg")
+                        runCatching {
+                                downloadBinaryStream(
+                                        rawUrl = normalizeToHttps(picUrl),
+                                        dstFile = coverFile,
+                                        cookieHeader = null,
+                                        referer = DY_REFERER,
+                                        userAgent = IOS_MOBILE_UA,
+                                        maxBytes = 8L * 1024L * 1024L,
+                                        onProgress = null,
+                                )
+                        }
+                }
+                checkCancelled()
+                onProgress(0.90f, "快速封装 M4A")
+                val cleanTitle = TrackLibrary.sanitizeFilename(desc)
+                        .ifEmpty { "抖音_$dyId" }
+                val saved = commitImportedAudio(
+                        produced = mp4File,
+                        audioDir = audioDir,
+                        workDir = workDir,
+                        title = cleanTitle,
+                        startSec = startSec,
+                        endSec = endSec,
+                ) ?: return null
+                lyricsManager.setTrackSource(saved.name, resolvedUrl)
+                attachDownloadedExtras(workDir, saved.name, wantLyrics = false)
+                onProgress(1.0f, "导入完成")
+                return ImportResult(true, "已导入: $cleanTitle", saved.absolutePath)
+        }
+
+        private fun tryKuaishouFastImport(
+                ksId: String,
+                resolvedUrl: String,
+                audioDir: File,
+                workDir: File,
+                startSec: Double,
+                endSec: Double,
+                onProgress: (Float, String) -> Unit,
+        ): ImportResult? {
+                onProgress(0.08f, "解析快手视频流")
+                val pageUrl = "https://m.gifshow.com/fw/photo/$ksId"
+                val html = httpGetText(
+                        pageUrl,
+                        cookieHeader = null,
+                        userAgent = IOS_MOBILE_UA,
+                        referer = KS_REFERER,
+                        maxBytes = 4 * 1024 * 1024,
+                ) ?: return null
+                checkCancelled()
+                val mvPos = html.indexOf("\"mainMvUrls\"")
+                val mvUrl = if (mvPos >= 0) {
+                        val arrStart = html.indexOf('[', mvPos)
+                        val arrEnd = if (arrStart >= 0) {
+                                findMatchingBracket(html, arrStart, '[', ']')
+                        } else {
+                                -1
+                        }
+                        if (arrEnd > arrStart) {
+                                extractJsonString(
+                                        html.substring(arrStart, arrEnd + 1),
+                                        "url",
+                                )
+                        } else {
+                                null
+                        }
+                } else {
+                        null
+                } ?: extractJsonString(html, "photoUrl") ?: return null
+                val mediaUrl = normalizeToHttps(mvUrl)
+                val caption = extractJsonString(html, "caption").orEmpty()
+                        .substringBefore(" #").trim()
+                val covPos = html.indexOf("\"coverUrls\"")
+                val picUrl = if (covPos >= 0) {
+                        val arrStart = html.indexOf('[', covPos)
+                        val arrEnd = if (arrStart >= 0) {
+                                findMatchingBracket(html, arrStart, '[', ']')
+                        } else {
+                                -1
+                        }
+                        if (arrEnd > arrStart) {
+                                extractJsonString(
+                                        html.substring(arrStart, arrEnd + 1),
+                                        "url",
+                                ).orEmpty()
+                        } else {
+                                ""
+                        }
+                } else {
+                        ""
+                }
+
+                val mp4File = File(workDir, "ks_$ksId.mp4")
+                if (!downloadBinaryStream(
+                                rawUrl = mediaUrl,
+                                dstFile = mp4File,
+                                cookieHeader = null,
+                                referer = KS_REFERER,
+                                userAgent = IOS_MOBILE_UA,
+                                onProgress = { pct ->
+                                        val frac = 0.14f + 0.72f * pct
+                                        onProgress(
+                                                frac,
+                                                "下载音频 ${"%.1f".format(pct * 100f)}%",
+                                        )
+                                },
+                        )
+                ) {
+                        mp4File.delete()
+                        return null
+                }
+                checkCancelled()
+                if (picUrl.isNotBlank()) {
+                        val coverFile = File(workDir, "cover.jpg")
+                        runCatching {
+                                downloadBinaryStream(
+                                        rawUrl = normalizeToHttps(picUrl),
+                                        dstFile = coverFile,
+                                        cookieHeader = null,
+                                        referer = KS_REFERER,
+                                        userAgent = IOS_MOBILE_UA,
+                                        maxBytes = 8L * 1024L * 1024L,
+                                        onProgress = null,
+                                )
+                        }
+                }
+                checkCancelled()
+                onProgress(0.90f, "快速封装 M4A")
+                val cleanTitle = TrackLibrary.sanitizeFilename(caption)
+                        .ifEmpty { "快手_$ksId" }
+                val saved = commitImportedAudio(
+                        produced = mp4File,
+                        audioDir = audioDir,
+                        workDir = workDir,
+                        title = cleanTitle,
+                        startSec = startSec,
+                        endSec = endSec,
+                ) ?: return null
+                lyricsManager.setTrackSource(saved.name, resolvedUrl)
+                attachDownloadedExtras(workDir, saved.name, wantLyrics = false)
                 onProgress(1.0f, "导入完成")
                 return ImportResult(true, "已导入: $cleanTitle", saved.absolutePath)
         }
@@ -351,65 +631,84 @@ class VideoImporter(
         private fun httpGetText(
                 urlStr: String,
                 cookieHeader: String?,
+                userAgent: String = DESKTOP_UA,
+                referer: String = BILI_REFERER,
+                maxBytes: Int = MAX_JSON_BYTES,
         ): String? {
-                var conn: HttpURLConnection? = null
-                return try {
-                        checkCancelled()
-                        val safe = normalizeToHttps(urlStr)
-                        val host = URI(safe).host.orEmpty()
-                        if (!isPublicHost(host)) {
-                                return null
-                        }
-                        conn = (URL(safe).openConnection() as HttpURLConnection).apply {
-                                instanceFollowRedirects = false
-                                connectTimeout = 8_000
-                                readTimeout = 8_000
-                                setRequestProperty("User-Agent", DESKTOP_UA)
-                                setRequestProperty("Referer", BILI_REFERER)
-                                setRequestProperty("Accept", "application/json")
-                                setRequestProperty("Accept-Encoding", "gzip")
-                                if (!cookieHeader.isNullOrBlank()) {
-                                        setRequestProperty("Cookie", cookieHeader)
+                var current = normalizeToHttps(urlStr)
+                repeat(4) {
+                        var conn: HttpURLConnection? = null
+                        try {
+                                checkCancelled()
+                                val uri = URI(current)
+                                val host = uri.host.orEmpty()
+                                if (uri.scheme?.lowercase() != "https" ||
+                                        uri.rawUserInfo != null ||
+                                        !isPublicHost(host)
+                                ) {
+                                        return null
                                 }
-                        }
-                        activeConn.set(conn)
-                        if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                                return null
-                        }
-                        val rawStream = conn.inputStream
-                        val stream = if (conn.contentEncoding
-                                        .equals("gzip", ignoreCase = true)
-                        ) {
-                                GZIPInputStream(rawStream)
-                        } else {
-                                rawStream
-                        }
-                        stream.use { ins ->
-                                val baos = ByteArrayOutputStream()
-                                val buf = ByteArray(8192)
-                                var total = 0
-                                while (true) {
-                                        checkCancelled()
-                                        val n = ins.read(buf)
-                                        if (n < 0) {
-                                                break
+                                conn = (URL(current).openConnection() as HttpURLConnection)
+                                        .apply {
+                                                instanceFollowRedirects = false
+                                                connectTimeout = 8_000
+                                                readTimeout = 10_000
+                                                setRequestProperty("User-Agent", userAgent)
+                                                setRequestProperty("Referer", referer)
+                                                setRequestProperty("Accept-Encoding", "gzip")
+                                                if (!cookieHeader.isNullOrBlank()) {
+                                                        setRequestProperty("Cookie", cookieHeader)
+                                                }
                                         }
-                                        total += n
-                                        if (total > MAX_JSON_BYTES) {
-                                                return null
-                                        }
-                                        baos.write(buf, 0, n)
+                                activeConn.set(conn)
+                                val code = conn.responseCode
+                                if (code in 300..399) {
+                                        val loc = conn.getHeaderField("Location")
+                                                ?: return null
+                                        current = normalizeToHttps(
+                                                URL(URL(current), loc).toString(),
+                                        )
+                                        return@repeat
                                 }
-                                baos.toString(Charsets.UTF_8.name())
+                                if (code != HttpURLConnection.HTTP_OK) {
+                                        return null
+                                }
+                                val rawStream = conn.inputStream
+                                val stream = if (conn.contentEncoding
+                                                .equals("gzip", ignoreCase = true)
+                                ) {
+                                        GZIPInputStream(rawStream)
+                                } else {
+                                        rawStream
+                                }
+                                return stream.use { ins ->
+                                        val baos = ByteArrayOutputStream()
+                                        val buf = ByteArray(8192)
+                                        var total = 0
+                                        while (true) {
+                                                checkCancelled()
+                                                val n = ins.read(buf)
+                                                if (n < 0) {
+                                                        break
+                                                }
+                                                total += n
+                                                if (total > maxBytes) {
+                                                        return@use null
+                                                }
+                                                baos.write(buf, 0, n)
+                                        }
+                                        baos.toString(Charsets.UTF_8.name())
+                                }
+                        } catch (e: CancellationException) {
+                                throw e
+                        } catch (_: Exception) {
+                                return null
+                        } finally {
+                                activeConn.compareAndSet(conn, null)
+                                runCatching { conn?.disconnect() }
                         }
-                } catch (e: CancellationException) {
-                        throw e
-                } catch (_: Exception) {
-                        null
-                } finally {
-                        activeConn.compareAndSet(conn, null)
-                        runCatching { conn?.disconnect() }
                 }
+                return null
         }
 
         private fun downloadBinaryStream(
@@ -417,6 +716,7 @@ class VideoImporter(
                 dstFile: File,
                 cookieHeader: String?,
                 referer: String,
+                userAgent: String = DESKTOP_UA,
                 maxBytes: Long = 200L * 1024L * 1024L,
                 onProgress: ((Float) -> Unit)?,
         ): Boolean {
@@ -440,7 +740,7 @@ class VideoImporter(
                                                 readTimeout = 15_000
                                                 setRequestProperty(
                                                         "User-Agent",
-                                                        DESKTOP_UA,
+                                                        userAgent,
                                                 )
                                                 setRequestProperty("Referer", referer)
                                                 if (!cookieHeader.isNullOrBlank()) {
@@ -509,7 +809,11 @@ class VideoImporter(
                 return false
         }
 
-        private fun attachDownloadedExtras(workDir: File, trackFileName: String) {
+        private fun attachDownloadedExtras(
+                workDir: File,
+                trackFileName: String,
+                wantLyrics: Boolean = true,
+        ) {
                 val files = workDir.listFiles()?.filter {
                         it.isFile && it.length() > 0L &&
                                 SafeFileOps.isWithinDir(workDir, it)
@@ -520,11 +824,13 @@ class VideoImporter(
                 if (thumb != null) {
                         coverStore.setAutoCover(trackFileName, thumb)
                 }
-                val sub = files.firstOrNull { f ->
-                        f.extension.lowercase() in setOf("srt", "vtt")
-                }
-                if (sub != null) {
-                        lyricsManager.convertSrtToLrc(sub, trackFileName)
+                if (wantLyrics) {
+                        val sub = files.firstOrNull { f ->
+                                f.extension.lowercase() in setOf("srt", "vtt")
+                        }
+                        if (sub != null) {
+                                lyricsManager.convertSrtToLrc(sub, trackFileName)
+                        }
                 }
         }
 
@@ -702,6 +1008,8 @@ class VideoImporter(
         companion object {
                 private const val MAX_JSON_BYTES = 2 * 1024 * 1024
                 private const val BILI_REFERER = "https://www.bilibili.com/"
+                private const val DY_REFERER = "https://www.iesdouyin.com/"
+                private const val KS_REFERER = "https://m.gifshow.com/"
                 private const val DESKTOP_UA =
                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -709,9 +1017,72 @@ class VideoImporter(
                         "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 " +
                                 "(KHTML, like Gecko) Chrome/131.0.0.0 " +
                                 "Mobile Safari/537.36"
+                private const val IOS_MOBILE_UA =
+                        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) " +
+                                "AppleWebKit/605.1.15 (KHTML, like Gecko) " +
+                                "Version/17.0 Mobile/15E148 Safari/604.1"
 
                 private val BVID_REGEX = Regex("""/video/(BV[0-9A-Za-z]{10})\b""")
                 private val PAGE_REGEX = Regex("""[?&]p=(\d+)""")
+                private val DOUYIN_ID_REGEX = Regex(
+                        """(?:/video/|/note/|modal_id=)(\d{10,30})""",
+                )
+                private val KUAISHOU_ID_REGEX = Regex(
+                        """(?:/short-video/|/fw/photo/|photoId=)([0-9A-Za-z_-]{6,60})""",
+                )
+
+                internal fun parseDouyinVideoId(url: String): String? {
+                        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+                        val host = uri.host?.lowercase() ?: return null
+                        if (!hostMatches(host, "douyin.com") &&
+                                !hostMatches(host, "iesdouyin.com")
+                        ) {
+                                return null
+                        }
+                        return DOUYIN_ID_REGEX.find(url)?.groupValues?.get(1)
+                }
+
+                internal fun parseKuaishouPhotoId(url: String): String? {
+                        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+                        val host = uri.host?.lowercase() ?: return null
+                        if (!hostMatches(host, "kuaishou.com") &&
+                                !hostMatches(host, "gifshow.com") &&
+                                !hostMatches(host, "chenzhongtech.com") &&
+                                !hostMatches(host, "chenzhongtv.com") &&
+                                !hostMatches(host, "kwai.com")
+                        ) {
+                                return null
+                        }
+                        return KUAISHOU_ID_REGEX.find(url)?.groupValues?.get(1)
+                }
+
+                internal fun extractFirstBiliSubUrl(json: String): String? {
+                        val key = json.indexOf("\"subtitles\"")
+                                .takeIf { it >= 0 }
+                                ?: json.indexOf("\"subtitle\"")
+                        if (key < 0) return null
+                        val arrStart = json.indexOf('[', key)
+                        val arrEnd = if (arrStart >= 0) {
+                                findMatchingBracket(json, arrStart, '[', ']')
+                        } else {
+                                -1
+                        }
+                        if (arrEnd <= arrStart) return null
+                        var pos = arrStart + 1
+                        while (pos < arrEnd) {
+                                val objStart = json.indexOf('{', pos)
+                                if (objStart < 0 || objStart >= arrEnd) break
+                                val objEnd = findMatchingBracket(json, objStart, '{', '}')
+                                if (objEnd <= objStart || objEnd > arrEnd) break
+                                val slice = json.substring(objStart, objEnd + 1)
+                                val surl = extractJsonString(slice, "subtitle_url")
+                                if (!surl.isNullOrBlank()) {
+                                        return normalizeToHttps(surl)
+                                }
+                                pos = objEnd + 1
+                        }
+                        return null
+                }
 
                 /**
                  * 从 B 站视频链接中提取 BV 号与分 P 页码（仅匹配普通视频 /video/BV...）。
@@ -1091,9 +1462,12 @@ class VideoImporter(
                         req.addOption("--extractor-retries", "1")
                         req.addOption("--fragment-retries", "2")
                         req.addOption("--socket-timeout", "15")
-                        // 优先直接下载纯音频流（M4A/AAC），同步抓取封面（跳过耗时的自动字幕重试）
+                        // 优先直接下载纯音频流（M4A/AAC），同步抓取封面与平台官方字幕
                         req.addOption("-f", "ba[ext=m4a]/ba[acodec^=mp4a]/ba/b")
                         req.addOption("--write-thumbnail")
+                        req.addOption("--write-subs")
+                        req.addOption("--sub-langs", "zh-Hans,zh-CN,zh,ja,en,ko")
+                        req.addOption("--sub-format", "vtt/srt/best")
                         req.addOption("-o", outputTemplate)
                         if (cookiesFile != null && cookiesFile.isFile &&
                                 cookiesFile.length() > 0L
@@ -1113,6 +1487,12 @@ class VideoImporter(
                         "iesdouyin.com",
                         "kuaishou.com",
                         "chenzhongtv.com",
+                        "chenzhongtech.com",
+                        "gifshow.com",
+                        "kwai.com",
+                        "youtube.com",
+                        "youtu.be",
+                        "tiktok.com",
                 )
 
                 private fun isUrlChar(c: Char): Boolean {
@@ -1128,13 +1508,14 @@ class VideoImporter(
                 }
 
                 /**
-                 * 将受支持平台的 http 链接自动升级为 https，防止明文传输泄露会话凭据。
+                 * 将受支持平台的 http 或协议相对链接自动升级为 https，防止明文传输泄露会话凭据。
                  */
                 internal fun normalizeToHttps(url: String): String {
-                        return if (url.startsWith("http://", ignoreCase = true)) {
-                                "https://" + url.substring(7)
-                        } else {
-                                url
+                        return when {
+                                url.startsWith("//") -> "https:$url"
+                                url.startsWith("http://", ignoreCase = true) ->
+                                        "https://" + url.substring(7)
+                                else -> url
                         }
                 }
 
@@ -1202,7 +1583,9 @@ class VideoImporter(
                                 .getOrNull() ?: return false
                         return host == "b23.tv" ||
                                 host == "v.douyin.com" ||
-                                host == "v.kuaishou.com"
+                                host == "v.kuaishou.com" ||
+                                host == "vm.tiktok.com" ||
+                                host == "vt.tiktok.com"
                 }
 
                 /**

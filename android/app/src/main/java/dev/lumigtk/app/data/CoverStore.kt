@@ -38,6 +38,11 @@ class CoverStore(private val context: Context) {
                 return File(context.filesDir, "covers_index.json")
         }
 
+        private fun audioDir(): File {
+                val base = context.getExternalFilesDir(null) ?: context.filesDir
+                return File(base, "audio")
+        }
+
         private fun ensureLoadedLocked() {
                 if (loaded) {
                         return
@@ -58,6 +63,86 @@ class CoverStore(private val context: Context) {
                                         customFile = obj.optString("custom", ""),
                                         autoFile = obj.optString("auto", ""),
                                 )
+                        }
+                }
+                dedupAndPruneLocked(pruneMissingAudio = false)
+        }
+
+        private fun dedupAndPruneLocked(pruneMissingAudio: Boolean) {
+                val dir = coversDir()
+                val adir = if (pruneMissingAudio) audioDir() else null
+                var dirty = false
+                val toDelete = HashSet<String>()
+                val keys = entries.keys.toList()
+                for (trackName in keys) {
+                        val e = entries[trackName] ?: continue
+                        if (adir != null && adir.isDirectory) {
+                                val af = SafeFileOps.safeChildFile(adir, trackName)
+                                if (af == null || !af.isFile) {
+                                        if (e.customFile.isNotEmpty()) toDelete.add(e.customFile)
+                                        if (e.autoFile.isNotEmpty()) toDelete.add(e.autoFile)
+                                        entries.remove(trackName)
+                                        dirty = true
+                                        continue
+                                }
+                        }
+                        if (e.customFile.isNotEmpty() && e.autoFile.isNotEmpty()) {
+                                toDelete.add(e.autoFile)
+                                e.autoFile = ""
+                                dirty = true
+                        }
+                        val isCustom = e.customFile.isNotEmpty()
+                        val curName = if (isCustom) e.customFile else e.autoFile
+                        if (curName.isEmpty() ||
+                                (curName.startsWith("img_") && curName.length == 40)
+                        ) {
+                                continue
+                        }
+                        val oldFile = SafeFileOps.safeChildFile(dir, curName) ?: continue
+                        if (!oldFile.isFile) {
+                                continue
+                        }
+                        val hex = SafeFileOps.sha256ShortHex(oldFile) ?: continue
+                        val canonName = "img_$hex.jpg"
+                        val canonFile = File(dir, canonName)
+                        if (!canonFile.isFile) {
+                                if (!oldFile.renameTo(canonFile)) {
+                                        val copied = runCatching {
+                                                oldFile.copyTo(canonFile, overwrite = true)
+                                                true
+                                        }.getOrDefault(false)
+                                        if (!copied) {
+                                                continue
+                                        }
+                                }
+                        }
+                        if (isCustom) {
+                                e.customFile = canonName
+                        } else {
+                                e.autoFile = canonName
+                        }
+                        dirty = true
+                        if (curName != canonName) {
+                                for (other in entries.values) {
+                                        if (other.customFile == curName) {
+                                                other.customFile = canonName
+                                        }
+                                        if (other.autoFile == curName) {
+                                                other.autoFile = canonName
+                                        }
+                                }
+                                toDelete.add(curName)
+                        }
+                }
+                if (dirty) {
+                        saveIndexLocked()
+                }
+                if (toDelete.isNotEmpty()) {
+                        val active = activeFileNamesLocked(pruneMissingAudio = false)
+                        for (name in toDelete) {
+                                if (name !in active) {
+                                        SafeFileOps.safeChildFile(dir, name)?.delete()
+                                }
                         }
                 }
         }
@@ -141,24 +226,27 @@ class CoverStore(private val context: Context) {
         }
 
         /**
-         * 从图库 Uri 保存用户自定义封面（居中裁剪正方形 640px JPEG，立即清理旧封面）。
+         * 从图库 Uri 保存用户自定义封面（居中裁剪正方形 640px JPEG，基于 SHA-256 去重）。
          */
         fun setCustomCover(trackFileName: String, uri: Uri): String? {
                 if (trackFileName.isEmpty()) {
                         return null
                 }
-                val dstName = newCoverFileName("cus")
-                val dstFile = File(coversDir(), dstName)
-                val saved = decodeUriToSquareJpeg(uri, dstFile, COVER_MAX_DIM)
+                val tmpFile = File(
+                        coversDir(),
+                        ".cov_${UUID.randomUUID().toString().take(8)}.tmp",
+                )
+                val saved = decodeUriToSquareJpeg(uri, tmpFile, COVER_MAX_DIM)
                 if (!saved) {
-                        dstFile.delete()
+                        tmpFile.delete()
                         return null
                 }
+                val dstName = finalizeContentAddressedCover(tmpFile) ?: return null
                 return commitCoverFile(trackFileName, dstName, isCustom = true)
         }
 
         /**
-         * 从本地图片文件登记自动抓取的视频/音频封面（不覆盖用户自定义封面）。
+         * 从本地图片文件登记自动抓取的视频/音频封面（不覆盖用户自定义封面，基于 SHA-256 去重）。
          */
         fun setAutoCover(trackFileName: String, srcImage: File): String? {
                 if (trackFileName.isEmpty() || !srcImage.isFile) {
@@ -176,17 +264,20 @@ class CoverStore(private val context: Context) {
                                 return safeCur.absolutePath
                         }
                 }
-                val dstName = newCoverFileName("auto")
-                val dstFile = File(coversDir(), dstName)
+                val tmpFile = File(
+                        coversDir(),
+                        ".cov_${UUID.randomUUID().toString().take(8)}.tmp",
+                )
                 val saved = decodeFileToSquareJpeg(
                         srcImage,
-                        dstFile,
+                        tmpFile,
                         COVER_MAX_DIM,
                 )
                 if (!saved) {
-                        dstFile.delete()
+                        tmpFile.delete()
                         return null
                 }
+                val dstName = finalizeContentAddressedCover(tmpFile) ?: return null
                 return commitCoverFile(trackFileName, dstName, isCustom = false)
         }
 
@@ -231,13 +322,16 @@ class CoverStore(private val context: Context) {
                 }
                 val bytes = extractEmbeddedPictureBytes(audioPath)
                         ?: return null
-                val dstName = newCoverFileName("emb")
-                val dstFile = File(coversDir(), dstName)
-                val ok = decodeBytesToSquareJpeg(bytes, dstFile, COVER_MAX_DIM)
+                val tmpFile = File(
+                        coversDir(),
+                        ".cov_${UUID.randomUUID().toString().take(8)}.tmp",
+                )
+                val ok = decodeBytesToSquareJpeg(bytes, tmpFile, COVER_MAX_DIM)
                 if (!ok) {
-                        dstFile.delete()
+                        tmpFile.delete()
                         return null
                 }
+                val dstName = finalizeContentAddressedCover(tmpFile) ?: return null
                 return commitCoverFile(trackFileName, dstName, isCustom = false)
         }
 
@@ -279,12 +373,12 @@ class CoverStore(private val context: Context) {
         }
 
         /**
-         * 统计 covers 目录中已被替换或未被引用的残留封面字节数。
+         * 统计 covers 目录中已被替换、曲目已删除或未被引用的残留封面字节数。
          */
         fun getOrphanBytes(): Long {
                 val dir = coversDir()
                 val files = dir.listFiles() ?: return 0L
-                val live = referencedFileNames()
+                val live = referencedFileNames(pruneMissingAudio = true)
                 var total = 0L
                 for (f in files) {
                         if (f.isFile && f.name !in live) {
@@ -295,12 +389,16 @@ class CoverStore(private val context: Context) {
         }
 
         /**
-         * 彻底清理 covers 目录中未被引用的残留封面文件，返回释放字节数。
+         * 彻底清理 covers 目录中未被引用的残留封面文件并去重旧封面，返回释放字节数。
          */
         fun gcOrphans(): Long {
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        dedupAndPruneLocked(pruneMissingAudio = true)
+                }
                 val dir = coversDir()
                 val files = dir.listFiles() ?: return 0L
-                val live = referencedFileNames()
+                val live = referencedFileNames(pruneMissingAudio = true)
                 var freed = 0L
                 for (f in files) {
                         if (f.isFile && f.name !in live) {
@@ -372,27 +470,63 @@ class CoverStore(private val context: Context) {
                 return File(coversDir(), newFileName).absolutePath
         }
 
-        private fun referencedFileNames(): Set<String> {
+        private fun activeFileNamesLocked(pruneMissingAudio: Boolean): Set<String> {
                 val set = HashSet<String>()
-                synchronized(lock) {
-                        ensureLoadedLocked()
-                        for (e in entries.values) {
-                                if (e.customFile.isNotEmpty()) {
-                                        set.add(e.customFile)
+                val adir = if (pruneMissingAudio) audioDir() else null
+                for ((track, e) in entries) {
+                        if (adir != null && adir.isDirectory) {
+                                val af = SafeFileOps.safeChildFile(adir, track)
+                                if (af == null || !af.isFile) {
+                                        continue
                                 }
-                                if (e.autoFile.isNotEmpty()) {
-                                        set.add(e.autoFile)
-                                }
+                        }
+                        val act = e.customFile.ifEmpty { e.autoFile }
+                        if (act.isNotEmpty()) {
+                                set.add(act)
                         }
                 }
                 return set
+        }
+
+        private fun referencedFileNames(pruneMissingAudio: Boolean = false): Set<String> {
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        return activeFileNamesLocked(pruneMissingAudio)
+                }
+        }
+
+        private fun finalizeContentAddressedCover(tmpFile: File): String? {
+                val hex = SafeFileOps.sha256ShortHex(tmpFile)
+                if (hex == null) {
+                        tmpFile.delete()
+                        return null
+                }
+                val canonName = "img_$hex.jpg"
+                val canonFile = File(coversDir(), canonName)
+                if (canonFile.isFile && canonFile.length() > 0L) {
+                        tmpFile.delete()
+                        return canonName
+                }
+                if (tmpFile.renameTo(canonFile)) {
+                        return canonName
+                }
+                val ok = runCatching {
+                        tmpFile.copyTo(canonFile, overwrite = true)
+                        tmpFile.delete()
+                        canonFile.isFile && canonFile.length() > 0L
+                }.getOrDefault(false)
+                if (!ok) {
+                        tmpFile.delete()
+                        return null
+                }
+                return canonName
         }
 
         private fun deleteIfUnreferenced(fileName: String) {
                 if (fileName.isEmpty()) {
                         return
                 }
-                if (fileName !in referencedFileNames()) {
+                if (fileName !in referencedFileNames(false)) {
                         SafeFileOps.safeChildFile(coversDir(), fileName)
                                 ?.delete()
                 }
@@ -408,11 +542,6 @@ class CoverStore(private val context: Context) {
                         return af
                 }
                 return null
-        }
-
-        private fun newCoverFileName(prefix: String): String {
-                val id = UUID.randomUUID().toString().replace("-", "").take(12)
-                return "${prefix}_$id.jpg"
         }
 
         private fun extractEmbeddedPictureBytes(audioPath: String): ByteArray? {

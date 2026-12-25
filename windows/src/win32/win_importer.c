@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * Windows 端视频链接导入引擎：
- * - B 站视频优先走原生 HTTP API 直连快路径（view + playurl + 纯 DASH AAC 音轨直下
- *   + ffmpeg -c:a copy 毫秒级封装，跳过 yt-dlp 冷启动与无谓重编码）；
- * - 抖音、快手或受限/番剧链接无缝回退至提速配置后的 yt-dlp；
+ * - B 站视频走原生 HTTP API 直连快路径（view + playurl + DASH 纯音轨直下 + 可选 CC 字幕）；
+ * - 抖音走原生 iesdouyin 移动端分享页直连快路径（免 Cookies，自动提取无水印音视频与封面）；
+ * - 快手走原生 m.gifshow 移动端直连快路径（免 Cookies/免验证码，提取直链音视频与封面）；
+ * - YouTube、TikTok 或受限/番剧链接无缝回退至提速配置后的 yt-dlp（自动转 JPEG 封面 + 字幕）；
  * - 支持任意阶段即时取消，取消时曲库保持干净、临时残留留于 tmp 缓存目录供“清理缓存”清理。
  */
 #include <objbase.h>
@@ -23,11 +24,21 @@
 #define BILI_UA_W	L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) " \
 			L"AppleWebKit/537.36 (KHTML, like Gecko) " \
 			L"Chrome/131.0.0.0 Safari/537.36"
+#define MOBILE_UA_W	L"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) " \
+			L"AppleWebKit/605.1.15 (KHTML, like Gecko) " \
+			L"Version/17.0 Mobile/15E148 Safari/604.1"
 #define BILI_REF_W	L"https://www.bilibili.com/"
+#define DY_REF_W	L"https://www.iesdouyin.com/"
+#define KS_REF_W	L"https://m.gifshow.com/"
 
 static const wchar_t *const supported_hosts[] = {
-	L"bilibili.com", L"b23.tv", L"douyin.com", L"iesdouyin.com",
-	L"kuaishou.com", L"chenzhongtv.com", NULL,
+	L"bilibili.com", L"b23.tv",
+	L"douyin.com", L"iesdouyin.com",
+	L"kuaishou.com", L"chenzhongtv.com", L"chenzhongtech.com",
+	L"gifshow.com", L"kwai.com",
+	L"youtube.com", L"youtu.be",
+	L"tiktok.com",
+	NULL,
 };
 
 struct import_job {
@@ -56,6 +67,32 @@ static bool host_matches(const wchar_t *host, size_t len,
 	if (len < dlen || _wcsnicmp(host + len - dlen, domain, dlen) != 0)
 		return false;
 	return len == dlen || host[len - dlen - 1] == L'.';
+}
+
+static bool is_public_hostname(const wchar_t *host, size_t len)
+{
+	size_t i;
+	bool has_alpha = false;
+
+	if (!host || len == 0)
+		return false;
+	if (host[0] == L'[' || host[len - 1] == L']')
+		return false;
+	if ((len == 9 && _wcsnicmp(host, L"localhost", 9) == 0) ||
+	    (len > 6 && _wcsnicmp(host + len - 6, L".local", 6) == 0) ||
+	    (len > 9 && _wcsnicmp(host + len - 9, L".internal", 9) == 0) ||
+	    (len > 10 && _wcsnicmp(host + len - 10, L".localhost", 10) == 0))
+		return false;
+	for (i = 0; i < len; ++i) {
+		wchar_t c = host[i];
+
+		if ((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'))
+			has_alpha = true;
+		else if (!((c >= L'0' && c <= L'9') || c == L'.' || c == L'-'))
+			return false;
+	}
+	/* 拒绝纯数字 IP 字面量（防 127.0.0.1 / 10.x / 169.254.x 等 SSRF） */
+	return has_alpha && wmemchr(host, L'.', len) != NULL;
 }
 
 /*
@@ -105,6 +142,8 @@ static bool extract_url_host(const wchar_t *url, const wchar_t **out_host,
 				return false;
 		}
 	}
+	if (!is_public_hostname(auth, host_len))
+		return false;
 	*out_host = auth;
 	*out_len = host_len;
 	return true;
@@ -171,7 +210,9 @@ static bool is_short_link(const wchar_t *url)
 		return false;
 	return (len == 6 && _wcsnicmp(host, L"b23.tv", 6) == 0) ||
 	       (len == 12 && _wcsnicmp(host, L"v.douyin.com", 12) == 0) ||
-	       (len == 14 && _wcsnicmp(host, L"v.kuaishou.com", 14) == 0);
+	       (len == 14 && _wcsnicmp(host, L"v.kuaishou.com", 14) == 0) ||
+	       (len == 13 && _wcsnicmp(host, L"vm.tiktok.com", 13) == 0) ||
+	       (len == 13 && _wcsnicmp(host, L"vt.tiktok.com", 13) == 0);
 }
 
 static void post_progress(struct import_job *job, double frac,
@@ -202,38 +243,56 @@ static void set_job_error(struct import_job *job, const wchar_t *prefix,
 	}
 }
 
+/* 逐跳解析短链重定向，每跳校验公网主机与平台白名单，封堵中间跳 SSRF */
 static void resolve_short_link(struct import_job *job)
 {
-	const wchar_t *argv[] = {
-		L"curl", L"-sL", L"--proto", L"=http,https",
-		L"--proto-redir", L"=http,https", L"--max-redirs", L"5",
-		L"-o", L"NUL", L"-w", L"%{url_effective}", L"--max-time", L"12",
-		L"--", job->url, NULL,
-	};
-	char *out = NULL;
-	char *line = NULL;
-	wchar_t *wurl = NULL;
+	int hop;
 
 	if (!is_short_link(job->url))
 		return;
-	if (win_run_command_cancelable(argv, &out) && out && *out) {
-		line = win_last_line_utf8(out);
-		wurl = line && *line ? win_utf8_to_wide(line) : NULL;
-		if (wurl &&
-		    (_wcsnicmp(wurl, L"https://", 8) == 0 ||
-		     _wcsnicmp(wurl, L"http://", 7) == 0) &&
-		    host_supported(wurl)) {
-			free(job->url);
-			job->url = wurl;
-			wurl = NULL;
+	for (hop = 0; hop < 5; ++hop) {
+		const wchar_t *argv[] = {
+			L"curl", L"-sS", L"--proto", L"=http,https",
+			L"--max-redirs", L"0", L"-o", L"NUL",
+			L"-w", L"%{redirect_url}", L"--max-time", L"10",
+			L"-A", MOBILE_UA_W, L"--", job->url, NULL,
+		};
+		char *out = NULL;
+		char *line = NULL;
+		wchar_t *wurl = NULL;
+		bool moved = false;
+
+		if (win_run_is_cancelled())
+			return;
+		if (win_run_command_cancelable(argv, &out) && out && *out) {
+			line = win_last_line_utf8(out);
+			if (line && *line) {
+				if (_strnicmp(line, "http://", 7) == 0) {
+					char https_u[2048];
+
+					snprintf(https_u, sizeof(https_u),
+						 "https://%s", line + 7);
+					wurl = win_utf8_to_wide(https_u);
+				} else {
+					wurl = win_utf8_to_wide(line);
+				}
+			}
+			if (wurl && host_supported(wurl)) {
+				free(job->url);
+				job->url = wurl;
+				wurl = NULL;
+				moved = true;
+			}
 		}
+		free(wurl);
+		free(line);
+		free(out);
+		if (!moved)
+			break;
 	}
-	free(wurl);
-	free(line);
-	free(out);
 }
 
-/* ---------- 轻量 JSON 提取与 B 站原生直连快路径 ---------- */
+/* ---------- 轻量 JSON 提取与通用安全下载辅助 ---------- */
 
 static int hex_val(char c)
 {
@@ -405,44 +464,6 @@ static const char *find_matching_bracket(const char *open_pos, char open_ch,
 	return NULL;
 }
 
-static bool extract_bvid_and_page(const wchar_t *url, wchar_t bvid[16],
-				  int *page_out)
-{
-	const wchar_t *host = NULL;
-	size_t hlen = 0;
-	const wchar_t *v;
-	const wchar_t *pq;
-	int i;
-
-	if (!extract_url_host(url, &host, &hlen) ||
-	    !host_matches(host, hlen, L"bilibili.com"))
-		return false;
-	v = wcsstr(url, L"/video/BV");
-	if (!v)
-		return false;
-	v += 7;
-	for (i = 0; i < 12; ++i) {
-		wchar_t c = v[i];
-
-		if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
-		      (c >= L'a' && c <= L'z')))
-			return false;
-		bvid[i] = c;
-	}
-	bvid[12] = L'\0';
-	*page_out = 1;
-	pq = wcsstr(v, L"?p=");
-	if (!pq)
-		pq = wcsstr(v, L"&p=");
-	if (pq) {
-		int p = _wtoi(pq + 3);
-
-		if (p > 1)
-			*page_out = p;
-	}
-	return true;
-}
-
 static bool safe_https_url(const char *raw, wchar_t *out, size_t cap)
 {
 	char tmp[2048];
@@ -452,7 +473,9 @@ static bool safe_https_url(const char *raw, wchar_t *out, size_t cap)
 
 	if (!raw || !*raw)
 		return false;
-	if (_strnicmp(raw, "http://", 7) == 0)
+	if (strncmp(raw, "//", 2) == 0)
+		snprintf(tmp, sizeof(tmp), "https:%s", raw);
+	else if (_strnicmp(raw, "http://", 7) == 0)
 		snprintf(tmp, sizeof(tmp), "https://%s", raw + 7);
 	else if (_strnicmp(raw, "https://", 8) == 0)
 		snprintf(tmp, sizeof(tmp), "%s", raw);
@@ -471,29 +494,38 @@ static bool safe_https_url(const char *raw, wchar_t *out, size_t cap)
 	return true;
 }
 
-static bool curl_fetch_json(const wchar_t *url, const wchar_t *cookies,
-			    char **out_json)
+static bool curl_fetch_text(const wchar_t *url, const wchar_t *ua,
+			    const wchar_t *ref, const wchar_t *cookies,
+			    char **out_text)
 {
 	const wchar_t *argv[28];
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
 	int n = 0;
 
+	if (!extract_url_host(url, &host, &hlen))
+		return false;
 	argv[n++] = L"curl";
-	argv[n++] = L"-sS";
+	argv[n++] = L"-sSL";
 	argv[n++] = L"--compressed";
 	argv[n++] = L"--proto";
 	argv[n++] = L"=https";
 	argv[n++] = L"--proto-redir";
 	argv[n++] = L"=https";
 	argv[n++] = L"--max-redirs";
-	argv[n++] = L"3";
+	argv[n++] = L"4";
 	argv[n++] = L"--connect-timeout";
 	argv[n++] = L"8";
 	argv[n++] = L"--max-time";
-	argv[n++] = L"12";
+	argv[n++] = L"14";
+	argv[n++] = L"--max-filesize";
+	argv[n++] = L"4194304";
 	argv[n++] = L"-A";
-	argv[n++] = BILI_UA_W;
-	argv[n++] = L"-e";
-	argv[n++] = BILI_REF_W;
+	argv[n++] = ua ? ua : BILI_UA_W;
+	if (ref && *ref) {
+		argv[n++] = L"-e";
+		argv[n++] = ref;
+	}
 	if (cookies && *cookies) {
 		argv[n++] = L"-b";
 		argv[n++] = cookies;
@@ -501,8 +533,8 @@ static bool curl_fetch_json(const wchar_t *url, const wchar_t *cookies,
 	argv[n++] = L"--";
 	argv[n++] = url;
 	argv[n] = NULL;
-	return win_run_command_cancelable(argv, out_json) && *out_json &&
-	       **out_json;
+	return win_run_command_cancelable(argv, out_text) && *out_text &&
+	       **out_text;
 }
 
 static bool parse_percent(const char *s, double *out)
@@ -543,6 +575,148 @@ static void on_curl_prog_line(const char *line, void *data)
 	frac = 0.14 + 0.72 * (pct / 100.0);
 	_snwprintf(text, 128, L"下载音频 %.1f%%", pct);
 	post_progress(job, frac, text);
+}
+
+static bool curl_download_stream(struct import_job *job, const wchar_t *url,
+				 const wchar_t *dst_path, const wchar_t *ua,
+				 const wchar_t *ref, const wchar_t *cookies)
+{
+	const wchar_t *argv[32];
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+	char *tail = NULL;
+	int n = 0;
+	bool ok;
+
+	if (!extract_url_host(url, &host, &hlen))
+		return false;
+	argv[n++] = L"curl";
+	argv[n++] = L"-#";
+	argv[n++] = L"-L";
+	argv[n++] = L"--fail";
+	argv[n++] = L"--proto";
+	argv[n++] = L"=https";
+	argv[n++] = L"--proto-redir";
+	argv[n++] = L"=https";
+	argv[n++] = L"--max-redirs";
+	argv[n++] = L"5";
+	argv[n++] = L"--connect-timeout";
+	argv[n++] = L"10";
+	argv[n++] = L"--max-time";
+	argv[n++] = L"180";
+	argv[n++] = L"-A";
+	argv[n++] = ua ? ua : BILI_UA_W;
+	if (ref && *ref) {
+		argv[n++] = L"-e";
+		argv[n++] = ref;
+	}
+	if (cookies && *cookies) {
+		argv[n++] = L"-b";
+		argv[n++] = cookies;
+	}
+	argv[n++] = L"-o";
+	argv[n++] = dst_path;
+	argv[n++] = L"--";
+	argv[n++] = url;
+	argv[n] = NULL;
+
+	ok = win_run_streamed(argv, on_curl_prog_line, job, &tail) &&
+	     win_is_regular_file(dst_path);
+	free(tail);
+	return ok;
+}
+
+static void download_cover_best_effort(const char *raw_url,
+				       const wchar_t *vdir,
+				       const wchar_t *prefix,
+				       const wchar_t *ua,
+				       const wchar_t *ref,
+				       wchar_t *out_cover, size_t ccap)
+{
+	wchar_t pic_url[2048] = { 0 };
+	wchar_t cpath[WIN_PATH_CAP];
+	const wchar_t *cargv[26];
+	char *cout = NULL;
+	int n = 0;
+
+	if (!raw_url || !*raw_url || !safe_https_url(raw_url, pic_url, 2048))
+		return;
+	_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls_%08lx_cov.img",
+		   vdir, prefix, (unsigned long)GetTickCount());
+	cpath[WIN_PATH_CAP - 1] = L'\0';
+	cargv[n++] = L"curl";
+	cargv[n++] = L"-sSL";
+	cargv[n++] = L"--fail";
+	cargv[n++] = L"--proto";
+	cargv[n++] = L"=https";
+	cargv[n++] = L"--proto-redir";
+	cargv[n++] = L"=https";
+	cargv[n++] = L"--max-redirs";
+	cargv[n++] = L"3";
+	cargv[n++] = L"--max-time";
+	cargv[n++] = L"8";
+	cargv[n++] = L"--max-filesize";
+	cargv[n++] = L"8388608";
+	cargv[n++] = L"-A";
+	cargv[n++] = ua ? ua : BILI_UA_W;
+	if (ref && *ref) {
+		cargv[n++] = L"-e";
+		cargv[n++] = ref;
+	}
+	cargv[n++] = L"-o";
+	cargv[n++] = cpath;
+	cargv[n++] = L"--";
+	cargv[n++] = pic_url;
+	cargv[n] = NULL;
+
+	if (win_run_command_cancelable(cargv, &cout) &&
+	    win_is_regular_file(cpath)) {
+		_snwprintf(out_cover, ccap, L"%ls", cpath);
+		out_cover[ccap - 1] = L'\0';
+	} else {
+		DeleteFileW(cpath);
+	}
+	free(cout);
+}
+
+/* ---------- 1. B 站原生直连快路径（音轨 + 封面 + 可选 CC 字幕） ---------- */
+
+static bool extract_bvid_and_page(const wchar_t *url, wchar_t bvid[16],
+				  int *page_out)
+{
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+	const wchar_t *v;
+	const wchar_t *pq;
+	int i;
+
+	if (!extract_url_host(url, &host, &hlen) ||
+	    !host_matches(host, hlen, L"bilibili.com"))
+		return false;
+	v = wcsstr(url, L"/video/BV");
+	if (!v)
+		return false;
+	v += 7;
+	for (i = 0; i < 12; ++i) {
+		wchar_t c = v[i];
+
+		if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
+		      (c >= L'a' && c <= L'z')))
+			return false;
+		bvid[i] = c;
+	}
+	bvid[12] = L'\0';
+	*page_out = 1;
+	pq = wcsstr(v, L"?p=");
+	if (!pq)
+		pq = wcsstr(v, L"&p=");
+	if (pq) {
+		int p = _wtoi(pq + 3);
+
+		if (p > 1)
+			*page_out = p;
+	}
+	return true;
 }
 
 static bool pick_bili_audio_url(const char *play_json, int target_kbps,
@@ -599,20 +773,56 @@ static bool pick_bili_audio_url(const char *play_json, int target_kbps,
 	return false;
 }
 
+static bool extract_first_bili_sub_url(const char *json, wchar_t *out_url,
+				       size_t cap)
+{
+	const char *skey = strstr(json, "\"subtitles\"");
+	const char *arr;
+	const char *aend;
+	const char *p;
+
+	if (!skey)
+		skey = strstr(json, "\"subtitle\"");
+	arr = skey ? strchr(skey, '[') : NULL;
+	aend = arr ? find_matching_bracket(arr, '[', ']') : NULL;
+	if (!aend)
+		return false;
+	p = arr + 1;
+	while (p < aend) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+		char surl[1024] = { 0 };
+
+		if (!obj || obj >= aend)
+			break;
+		oend = find_matching_bracket(obj, '{', '}');
+		if (!oend || oend > aend)
+			break;
+		if (json_find_str(obj, oend, "subtitle_url", surl,
+				  sizeof(surl)) && surl[0]) {
+			if (safe_https_url(surl, out_url, cap))
+				return true;
+		}
+		p = oend + 1;
+	}
+	return false;
+}
+
 static bool try_bilibili_fast_import(struct import_job *job,
 				     wchar_t *out_media, size_t mcap,
 				     wchar_t *out_name, size_t ncap,
-				     wchar_t *out_cover, size_t ccap)
+				     wchar_t *out_cover, size_t ccap,
+				     char **out_bili_sub_json)
 {
 	wchar_t bvid[16] = { 0 };
 	wchar_t cookies[WIN_PATH_CAP] = { 0 };
 	wchar_t api_url[512];
 	wchar_t audio_url[2048] = { 0 };
-	wchar_t pic_url[2048] = { 0 };
+	wchar_t sub_url[1024] = { 0 };
 	wchar_t vdir[WIN_PATH_CAP];
 	char *view_json = NULL;
 	char *play_json = NULL;
-	char *tail = NULL;
+	char *p2_json = NULL;
 	char title_u8[512] = { 0 };
 	char pic_u8[2048] = { 0 };
 	wchar_t *wtitle = NULL;
@@ -632,7 +842,8 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	_snwprintf(api_url, 512,
 		   L"https://api.bilibili.com/x/web-interface/view?bvid=%ls",
 		   bvid);
-	if (!curl_fetch_json(api_url, has_cookies ? cookies : NULL, &view_json))
+	if (!curl_fetch_text(api_url, BILI_UA_W, BILI_REF_W,
+			     has_cookies ? cookies : NULL, &view_json))
 		goto out;
 	if (win_run_is_cancelled())
 		goto out;
@@ -681,7 +892,8 @@ static bool try_bilibili_fast_import(struct import_job *job,
 		   L"https://api.bilibili.com/x/player/playurl"
 		   L"?bvid=%ls&cid=%lld&fnval=16&fnver=0&fourk=1",
 		   bvid, (long long)cid);
-	if (!curl_fetch_json(api_url, has_cookies ? cookies : NULL, &play_json))
+	if (!curl_fetch_text(api_url, BILI_UA_W, BILI_REF_W,
+			     has_cookies ? cookies : NULL, &play_json))
 		goto out;
 	if (win_run_is_cancelled())
 		goto out;
@@ -692,67 +904,37 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	_snwprintf(out_media, mcap, L"%ls\\bili_%ls_%08lx.m4s", vdir, bvid,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
-	{
-		const wchar_t *argv[28];
-		int n = 0;
-
-		argv[n++] = L"curl";
-		argv[n++] = L"-#";
-		argv[n++] = L"--fail";
-		argv[n++] = L"--proto";
-		argv[n++] = L"=https";
-		argv[n++] = L"--proto-redir";
-		argv[n++] = L"=https";
-		argv[n++] = L"--max-redirs";
-		argv[n++] = L"5";
-		argv[n++] = L"--connect-timeout";
-		argv[n++] = L"10";
-		argv[n++] = L"--max-time";
-		argv[n++] = L"180";
-		argv[n++] = L"-A";
-		argv[n++] = BILI_UA_W;
-		argv[n++] = L"-e";
-		argv[n++] = BILI_REF_W;
-		if (has_cookies) {
-			argv[n++] = L"-b";
-			argv[n++] = cookies;
-		}
-		argv[n++] = L"-o";
-		argv[n++] = out_media;
-		argv[n++] = L"--";
-		argv[n++] = audio_url;
-		argv[n] = NULL;
-
-		if (!win_run_streamed(argv, on_curl_prog_line, job, &tail) ||
-		    !win_is_regular_file(out_media))
-			goto out;
-	}
+	if (!curl_download_stream(job, audio_url, out_media, BILI_UA_W,
+				  BILI_REF_W, has_cookies ? cookies : NULL))
+		goto out;
 	if (win_run_is_cancelled())
 		goto out;
 
-	/* 顺带直下封面图（失败不影响音频导入） */
-	if (pic_u8[0] && safe_https_url(pic_u8, pic_url, 2048)) {
-		wchar_t cpath[WIN_PATH_CAP];
-		const wchar_t *cargv[] = {
-			L"curl", L"-sS", L"--fail", L"--proto", L"=https",
-			L"--proto-redir", L"=https", L"--max-redirs", L"3",
-			L"--max-time", L"8", L"--max-filesize", L"8388608",
-			L"-A", BILI_UA_W, L"-e", BILI_REF_W,
-			L"-o", cpath, L"--", pic_url, NULL,
-		};
-		char *cout = NULL;
+	download_cover_best_effort(pic_u8, vdir, L"bili", BILI_UA_W, BILI_REF_W,
+				   out_cover, ccap);
 
-		_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\bili_%ls_cov.jpg",
-			   vdir, bvid);
-		cpath[WIN_PATH_CAP - 1] = L'\0';
-		if (win_run_command_cancelable(cargv, &cout) &&
-		    win_is_regular_file(cpath)) {
-			_snwprintf(out_cover, ccap, L"%ls", cpath);
-			out_cover[ccap - 1] = L'\0';
-		} else {
-			DeleteFileW(cpath);
+	/* 尝试顺带拉取 B 站 CC 字幕 JSON（非裁剪模式，失败静默跳过） */
+	if (out_bili_sub_json && job->start_sec <= 0.0 && !win_run_is_cancelled()) {
+		if (!extract_first_bili_sub_url(view_json, sub_url, 1024)) {
+			_snwprintf(api_url, 512,
+				   L"https://api.bilibili.com/x/player/v2"
+				   L"?bvid=%ls&cid=%lld",
+				   bvid, (long long)cid);
+			if (curl_fetch_text(api_url, BILI_UA_W, BILI_REF_W,
+					    has_cookies ? cookies : NULL,
+					    &p2_json))
+				extract_first_bili_sub_url(p2_json, sub_url,
+							   1024);
 		}
-		free(cout);
+		if (sub_url[0]) {
+			char *sj = NULL;
+
+			if (curl_fetch_text(sub_url, BILI_UA_W, BILI_REF_W,
+					    NULL, &sj))
+				*out_bili_sub_json = sj;
+			else
+				free(sj);
+		}
 	}
 
 	wtitle = win_utf8_to_wide(title_u8);
@@ -767,13 +949,297 @@ out:
 		out_media[0] = L'\0';
 	}
 	free(wtitle);
-	free(tail);
+	free(p2_json);
 	free(play_json);
 	free(view_json);
 	return ok;
 }
 
-/* ---------- yt-dlp 回退链路（抖音 / 快手 / 番剧 / 受限链接） ---------- */
+/* ---------- 2. 抖音原生免 Cookies 直连快路径（iesdouyin _ROUTER_DATA） ---------- */
+
+static bool extract_douyin_id(const wchar_t *url, wchar_t id_out[32])
+{
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+	const wchar_t *p = NULL;
+	size_t n = 0;
+
+	if (!extract_url_host(url, &host, &hlen))
+		return false;
+	if (!host_matches(host, hlen, L"douyin.com") &&
+	    !host_matches(host, hlen, L"iesdouyin.com"))
+		return false;
+	p = wcsstr(url, L"/video/");
+	if (p)
+		p += 7;
+	else if ((p = wcsstr(url, L"/note/")) != NULL)
+		p += 6;
+	else if ((p = wcsstr(url, L"modal_id=")) != NULL)
+		p += 9;
+	else
+		return false;
+	while (p[n] >= L'0' && p[n] <= L'9' && n < 30) {
+		id_out[n] = p[n];
+		++n;
+	}
+	id_out[n] = L'\0';
+	return n >= 10;
+}
+
+static bool extract_first_array_str(const char *s, const char *end,
+				    const char *key, char *out, size_t cap)
+{
+	char needle[64];
+	const char *hit;
+	const char *arr;
+	const char *aend;
+	const char *q;
+
+	snprintf(needle, sizeof(needle), "\"%s\"", key);
+	hit = strstr(s, needle);
+	if (!hit || hit >= end)
+		return false;
+	arr = strchr(hit + strlen(needle), '[');
+	if (!arr || arr >= end)
+		return false;
+	aend = find_matching_bracket(arr, '[', ']');
+	if (!aend || aend > end)
+		return false;
+	q = strchr(arr + 1, '"');
+	if (!q || q >= aend)
+		return false;
+	return decode_json_str(q, out, cap) != NULL;
+}
+
+static void clean_social_title(char *s)
+{
+	char *hash = strstr(s, " #");
+
+	if (hash && hash > s + 2)
+		*hash = '\0';
+}
+
+static bool try_douyin_fast_import(struct import_job *job,
+				   wchar_t *out_media, size_t mcap,
+				   wchar_t *out_name, size_t ncap,
+				   wchar_t *out_cover, size_t ccap)
+{
+	wchar_t dy_id[32] = { 0 };
+	wchar_t page_url[256];
+	wchar_t media_url[2048] = { 0 };
+	wchar_t vdir[WIN_PATH_CAP];
+	char *html = NULL;
+	const char *rd;
+	const char *obj;
+	const char *oend;
+	const char *pa;
+	const char *cov;
+	char play_u8[2048] = { 0 };
+	char fixed_u8[2048] = { 0 };
+	char pic_u8[2048] = { 0 };
+	char desc_u8[512] = { 0 };
+	wchar_t *wtitle = NULL;
+	bool ok = false;
+
+	if (!extract_douyin_id(job->url, dy_id))
+		return false;
+	if (!win_tmp_video_dir(vdir, WIN_PATH_CAP))
+		return false;
+
+	post_progress(job, 0.08, L"解析抖音视频流");
+	_snwprintf(page_url, 256,
+		   L"https://www.iesdouyin.com/share/video/%ls/", dy_id);
+	if (!curl_fetch_text(page_url, MOBILE_UA_W, DY_REF_W, NULL, &html))
+		goto out;
+	if (win_run_is_cancelled())
+		goto out;
+
+	rd = strstr(html, "_ROUTER_DATA");
+	obj = rd ? strchr(rd, '{') : NULL;
+	oend = obj ? find_matching_bracket(obj, '{', '}') : NULL;
+	if (!oend)
+		goto out;
+
+	pa = strstr(obj, "\"play_addr\"");
+	if (!pa || pa >= oend ||
+	    !extract_first_array_str(pa, oend, "url_list", play_u8,
+				     sizeof(play_u8)) || !play_u8[0])
+		goto out;
+	{
+		const char *wm = strstr(play_u8, "/playwm/");
+
+		if (wm) {
+			size_t pre = (size_t)(wm - play_u8);
+
+			snprintf(fixed_u8, sizeof(fixed_u8), "%.*s/play/%s",
+				 (int)pre, play_u8, wm + 8);
+		} else {
+			snprintf(fixed_u8, sizeof(fixed_u8), "%s", play_u8);
+		}
+	}
+	if (!safe_https_url(fixed_u8, media_url, 2048))
+		goto out;
+
+	json_find_str(obj, oend, "desc", desc_u8, sizeof(desc_u8));
+	clean_social_title(desc_u8);
+	cov = strstr(obj, "\"cover\"");
+	if (cov && cov < oend)
+		extract_first_array_str(cov, oend, "url_list", pic_u8,
+					sizeof(pic_u8));
+
+	_snwprintf(out_media, mcap, L"%ls\\dy_%ls_%08lx.mp4", vdir, dy_id,
+		   (unsigned long)GetTickCount());
+	out_media[mcap - 1] = L'\0';
+	if (!curl_download_stream(job, media_url, out_media, MOBILE_UA_W,
+				  DY_REF_W, NULL))
+		goto out;
+	if (win_run_is_cancelled())
+		goto out;
+
+	download_cover_best_effort(pic_u8, vdir, L"dy", MOBILE_UA_W, DY_REF_W,
+				   out_cover, ccap);
+
+	wtitle = desc_u8[0] ? win_utf8_to_wide(desc_u8) : NULL;
+	if (wtitle)
+		win_sanitize_filename(wtitle, out_name, ncap);
+	if (!out_name[0])
+		_snwprintf(out_name, ncap, L"抖音_%ls", dy_id);
+	ok = true;
+out:
+	if (!ok && !win_run_is_cancelled() && out_media[0]) {
+		DeleteFileW(out_media);
+		out_media[0] = L'\0';
+	}
+	free(wtitle);
+	free(html);
+	return ok;
+}
+
+/* ---------- 3. 快手原生免 Cookies 直连快路径（m.gifshow.com） ---------- */
+
+static bool extract_kuaishou_id(const wchar_t *url, wchar_t id_out[64])
+{
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+	const wchar_t *p = NULL;
+	size_t n = 0;
+
+	if (!extract_url_host(url, &host, &hlen))
+		return false;
+	if (!host_matches(host, hlen, L"kuaishou.com") &&
+	    !host_matches(host, hlen, L"gifshow.com") &&
+	    !host_matches(host, hlen, L"chenzhongtech.com") &&
+	    !host_matches(host, hlen, L"chenzhongtv.com") &&
+	    !host_matches(host, hlen, L"kwai.com"))
+		return false;
+	if ((p = wcsstr(url, L"/short-video/")) != NULL)
+		p += 13;
+	else if ((p = wcsstr(url, L"/fw/photo/")) != NULL)
+		p += 10;
+	else if ((p = wcsstr(url, L"photoId=")) != NULL)
+		p += 8;
+	else
+		return false;
+	while (p[n] && n < 60 &&
+	       ((p[n] >= L'0' && p[n] <= L'9') ||
+		(p[n] >= L'A' && p[n] <= L'Z') ||
+		(p[n] >= L'a' && p[n] <= L'z') ||
+		p[n] == L'_' || p[n] == L'-')) {
+		id_out[n] = p[n];
+		++n;
+	}
+	id_out[n] = L'\0';
+	return n >= 6;
+}
+
+static bool try_kuaishou_fast_import(struct import_job *job,
+				     wchar_t *out_media, size_t mcap,
+				     wchar_t *out_name, size_t ncap,
+				     wchar_t *out_cover, size_t ccap)
+{
+	wchar_t ks_id[64] = { 0 };
+	wchar_t page_url[256];
+	wchar_t media_url[2048] = { 0 };
+	wchar_t vdir[WIN_PATH_CAP];
+	char *html = NULL;
+	const char *hend;
+	const char *mv;
+	const char *cv;
+	char mv_u8[2048] = { 0 };
+	char pic_u8[2048] = { 0 };
+	char cap_u8[512] = { 0 };
+	wchar_t *wtitle = NULL;
+	bool ok = false;
+
+	if (!extract_kuaishou_id(job->url, ks_id))
+		return false;
+	if (!win_tmp_video_dir(vdir, WIN_PATH_CAP))
+		return false;
+
+	post_progress(job, 0.08, L"解析快手视频流");
+	_snwprintf(page_url, 256,
+		   L"https://m.gifshow.com/fw/photo/%ls", ks_id);
+	if (!curl_fetch_text(page_url, MOBILE_UA_W, KS_REF_W, NULL, &html))
+		goto out;
+	if (win_run_is_cancelled())
+		goto out;
+
+	hend = html + strlen(html);
+	mv = strstr(html, "\"mainMvUrls\"");
+	if (mv && mv < hend) {
+		const char *arr = strchr(mv, '[');
+		const char *aend = arr ? find_matching_bracket(arr, '[', ']')
+				       : NULL;
+
+		if (aend)
+			json_find_str(arr, aend, "url", mv_u8, sizeof(mv_u8));
+	}
+	if (!mv_u8[0])
+		json_find_str(html, hend, "photoUrl", mv_u8, sizeof(mv_u8));
+	if (!mv_u8[0] || !safe_https_url(mv_u8, media_url, 2048))
+		goto out;
+
+	json_find_str(html, hend, "caption", cap_u8, sizeof(cap_u8));
+	clean_social_title(cap_u8);
+	cv = strstr(html, "\"coverUrls\"");
+	if (cv && cv < hend) {
+		const char *arr = strchr(cv, '[');
+		const char *aend = arr ? find_matching_bracket(arr, '[', ']')
+				       : NULL;
+
+		if (aend)
+			json_find_str(arr, aend, "url", pic_u8, sizeof(pic_u8));
+	}
+
+	_snwprintf(out_media, mcap, L"%ls\\ks_%ls_%08lx.mp4", vdir, ks_id,
+		   (unsigned long)GetTickCount());
+	out_media[mcap - 1] = L'\0';
+	if (!curl_download_stream(job, media_url, out_media, MOBILE_UA_W,
+				  KS_REF_W, NULL))
+		goto out;
+	if (win_run_is_cancelled())
+		goto out;
+
+	download_cover_best_effort(pic_u8, vdir, L"ks", MOBILE_UA_W, KS_REF_W,
+				   out_cover, ccap);
+
+	wtitle = cap_u8[0] ? win_utf8_to_wide(cap_u8) : NULL;
+	if (wtitle)
+		win_sanitize_filename(wtitle, out_name, ncap);
+	if (!out_name[0])
+		_snwprintf(out_name, ncap, L"快手_%ls", ks_id);
+	ok = true;
+out:
+	if (!ok && !win_run_is_cancelled() && out_media[0]) {
+		DeleteFileW(out_media);
+		out_media[0] = L'\0';
+	}
+	free(wtitle);
+	free(html);
+	return ok;
+}
+
+/* ---------- 4. yt-dlp 通用链路（YouTube / TikTok / 番剧 / 受限链接） ---------- */
 
 static void on_ytdlp_line(const char *line, void *data)
 {
@@ -842,7 +1308,7 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	wchar_t tmpl[WIN_PATH_CAP];
 	wchar_t pathfile[WIN_PATH_CAP];
 	wchar_t cookies[WIN_PATH_CAP];
-	const wchar_t *argv[40];
+	const wchar_t *argv[48];
 	char *tail = NULL;
 	char *content = NULL;
 	char *vutf8 = NULL;
@@ -879,6 +1345,13 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	argv[n++] = L"--socket-timeout";
 	argv[n++] = L"15";
 	argv[n++] = L"--write-thumbnail";
+	argv[n++] = L"--convert-thumbnails";
+	argv[n++] = L"jpg";
+	argv[n++] = L"--write-subs";
+	argv[n++] = L"--sub-langs";
+	argv[n++] = L"zh-Hans,zh-CN,zh,ja,en,ko";
+	argv[n++] = L"--sub-format";
+	argv[n++] = L"vtt/srt/best";
 	argv[n++] = L"-f";
 	argv[n++] = L"ba[ext=m4a]/ba/bv*+ba/b";
 	argv[n++] = L"--print-to-file";
@@ -963,7 +1436,8 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 }
 
 static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
-					 const wchar_t *audio_path)
+					 const wchar_t *audio_path,
+					 bool want_lyrics)
 {
 	wchar_t base[WIN_PATH_CAP];
 	wchar_t dir[WIN_PATH_CAP];
@@ -1032,7 +1506,7 @@ static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
 			     _wcsicmp(ext, L".webp") == 0)) {
 				got_cover = win_covers_set_auto(audio_fname,
 								full);
-			} else if (!got_lyrics &&
+			} else if (want_lyrics && !got_lyrics &&
 				   (_wcsicmp(ext, L".srt") == 0 ||
 				    _wcsicmp(ext, L".vtt") == 0)) {
 				got_lyrics = win_lyrics_convert_srt_to_lrc(
@@ -1079,6 +1553,7 @@ static bool run_import(struct import_job *job)
 	wchar_t name[WIN_PATH_CAP] = { 0 };
 	wchar_t fast_cover[WIN_PATH_CAP] = { 0 };
 	wchar_t dir[WIN_PATH_CAP] = { 0 };
+	char *bili_sub_json = NULL;
 	bool used_fast = false;
 	bool fast_remux = false;
 
@@ -1103,18 +1578,31 @@ static bool run_import(struct import_job *job)
 
 	used_fast = try_bilibili_fast_import(job, video, WIN_PATH_CAP,
 					     name, WIN_PATH_CAP,
-					     fast_cover, WIN_PATH_CAP);
+					     fast_cover, WIN_PATH_CAP,
+					     &bili_sub_json);
+	if (!used_fast && !win_run_is_cancelled())
+		used_fast = try_douyin_fast_import(job, video, WIN_PATH_CAP,
+						   name, WIN_PATH_CAP,
+						   fast_cover, WIN_PATH_CAP);
+	if (!used_fast && !win_run_is_cancelled())
+		used_fast = try_kuaishou_fast_import(job, video, WIN_PATH_CAP,
+						     name, WIN_PATH_CAP,
+						     fast_cover, WIN_PATH_CAP);
 	if (win_run_is_cancelled()) {
 		/* 取消导入时保留 tmp\video 残留作为缓存供设置页清理 */
+		free(bili_sub_json);
 		_snwprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 	if (used_fast) {
 		fast_remux = true;
 	} else {
-		if (!download_video(job, video, WIN_PATH_CAP))
+		if (!download_video(job, video, WIN_PATH_CAP)) {
+			free(bili_sub_json);
 			return false;
+		}
 		if (win_run_is_cancelled()) {
+			free(bili_sub_json);
 			_snwprintf(job->message, 512, L"已取消导入");
 			return false;
 		}
@@ -1123,7 +1611,8 @@ static bool run_import(struct import_job *job)
 			const wchar_t *dot = wcsrchr(video, L'.');
 
 			fast_remux = dot && (_wcsicmp(dot, L".m4a") == 0 ||
-					     _wcsicmp(dot, L".m4s") == 0);
+					     _wcsicmp(dot, L".m4s") == 0 ||
+					     _wcsicmp(dot, L".mp4") == 0);
 		}
 	}
 
@@ -1131,6 +1620,7 @@ static bool run_import(struct import_job *job)
 		DeleteFileW(video);
 		if (fast_cover[0])
 			DeleteFileW(fast_cover);
+		free(bili_sub_json);
 		_snwprintf(job->message, 512, L"无法创建音频目录");
 		return false;
 	}
@@ -1148,49 +1638,39 @@ static bool run_import(struct import_job *job)
 			if (fast_cover[0])
 				DeleteFileW(fast_cover);
 		}
+		free(bili_sub_json);
 		return false;
 	}
 	if (win_run_is_cancelled()) {
 		DeleteFileW(job->audio_path);
 		job->audio_path[0] = L'\0';
+		free(bili_sub_json);
 		_snwprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 
-	if (used_fast) {
-		if (fast_cover[0]) {
-			const wchar_t *af = wcsrchr(job->audio_path, L'\\');
+	{
+		const wchar_t *af = wcsrchr(job->audio_path, L'\\');
+		const wchar_t *fname = af ? af + 1 : job->audio_path;
 
-			if (af)
-				win_covers_set_auto(af + 1, fast_cover);
-			DeleteFileW(fast_cover);
-		}
-	} else if (job->start_sec <= 0.0) {
-		harvest_sidecars_and_cleanup(video, job->audio_path);
-	} else {
-		wchar_t dir_tmp[WIN_PATH_CAP];
-		wchar_t base_tmp[WIN_PATH_CAP];
-		wchar_t *dot_tmp;
-		const wchar_t *s1 = wcsrchr(video, L'\\');
+		/* 记录曲目来源视频链接，供后续“匹配歌词”直取平台字幕 */
+		win_lyrics_set_source(fname, job->url);
 
-		if (s1) {
-			wchar_t jpg[WIN_PATH_CAP];
-			const wchar_t *af = wcsrchr(job->audio_path, L'\\');
-
-			_snwprintf(dir_tmp, WIN_PATH_CAP, L"%.*ls",
-				   (int)(s1 - video), video);
-			_snwprintf(base_tmp, WIN_PATH_CAP, L"%ls", s1 + 1);
-			dot_tmp = wcsrchr(base_tmp, L'.');
-			if (dot_tmp)
-				*dot_tmp = L'\0';
-			_snwprintf(jpg, WIN_PATH_CAP, L"%ls\\%ls.jpg",
-				   dir_tmp, base_tmp);
-			if (win_is_regular_file(jpg) && af) {
-				win_covers_set_auto(af + 1, jpg);
-				DeleteFileW(jpg);
+		if (used_fast) {
+			if (fast_cover[0]) {
+				win_covers_set_auto(fname, fast_cover);
+				DeleteFileW(fast_cover);
 			}
+			if (bili_sub_json) {
+				win_lyrics_convert_bili_json_to_lrc(
+					bili_sub_json, fname, false);
+			}
+		} else {
+			harvest_sidecars_and_cleanup(video, job->audio_path,
+						     job->start_sec <= 0.0);
 		}
 	}
+	free(bili_sub_json);
 	DeleteFileW(video);
 	win_audio_opt_mark_current(job->audio_path);
 	_snwprintf(job->message, 512, L"已导入: %ls", name);

@@ -111,6 +111,16 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 			   uint32_t max_dim);
 
 /*
+ * win_covers_sha256_file_hex - 计算文件内容的 SHA-256 前 16 字节十六进制摘要（32 字符）
+ * @path:    源文件路径
+ * @out_hex: 输出至少 33 个 wchar_t 的缓冲区
+ *
+ * 用于歌曲封面与歌单封面的内容寻址去重，确保多首歌/歌单共用同一图片仅存一份。
+ * 返回值: true 计算成功；false 文件不可读或超限。
+ */
+bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33]);
+
+/*
  * win_decode_square_cover - 通过 WIC 居中裁切为正方形并缩放到 max_dim
  */
 bool win_decode_square_cover(const wchar_t *path, uint32_t max_dim,

@@ -1,12 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.ui
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -14,12 +9,14 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -62,13 +59,28 @@ fun WavyScrubber(
         val latestCancel by rememberUpdatedState(onSeekCancel)
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
 
-        val waveAmp by animateFloatAsState(
+        val waveAmpState = animateFloatAsState(
                 targetValue = if (isPlaying) 2.8f else 0f,
                 animationSpec = tween(durationMillis = 260),
                 label = "waveAmp",
         )
-        val phase = rememberWavePhase(isPlaying || waveAmp > 0.05f)
+        val phaseState = remember { mutableFloatStateOf(0f) }
         val wavePath = remember { Path() }
+
+        // 仅在播放时按帧推进相位，且只在 Canvas 绘制阶段读取，零 Composable 重组开销
+        LaunchedEffect(isPlaying) {
+                if (!isPlaying) {
+                        return@LaunchedEffect
+                }
+                var lastNs = withFrameNanos { it }
+                while (true) {
+                        val now = withFrameNanos { it }
+                        val dt = ((now - lastNs) / 1e9f).coerceIn(0f, 0.05f)
+                        lastNs = now
+                        phaseState.floatValue = (phaseState.floatValue + dt * 4.2f) %
+                                (2.0 * PI).toFloat()
+                }
+        }
 
         Canvas(
                 modifier = modifier
@@ -98,32 +110,13 @@ fun WavyScrubber(
         ) {
                 drawWavyTrack(
                         shownFrac = shownFrac,
-                        waveAmpDp = waveAmp,
-                        phase = phase,
+                        waveAmpDp = waveAmpState.value,
+                        phase = phaseState.floatValue,
                         activeColor = activeColor,
                         inactiveColor = inactiveColor,
                         path = wavePath,
                 )
         }
-}
-
-@Composable
-private fun rememberWavePhase(active: Boolean): Float {
-        if (!active) {
-                return 0f
-        }
-        val inf = rememberInfiniteTransition(label = "wavePhase")
-        val spec = infiniteRepeatable<Float>(
-                animation = tween(durationMillis = 1500, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-        )
-        val v by inf.animateFloat(
-                initialValue = 0f,
-                targetValue = (2.0 * PI).toFloat(),
-                animationSpec = spec,
-                label = "phase",
-        )
-        return v
 }
 
 private fun Modifier.scrubberPointer(
@@ -250,7 +243,7 @@ private fun DrawScope.drawSineSegment(
 ) {
         val ampPx = waveAmpDp.dp.toPx()
         val freq = (2.0 * PI / 24.dp.toPx()).toFloat()
-        val step = 2.dp.toPx()
+        val step = 3.5.dp.toPx()
         path.rewind()
         var x = x0
         var first = true

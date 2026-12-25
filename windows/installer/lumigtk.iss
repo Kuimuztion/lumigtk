@@ -31,7 +31,7 @@ RestartApplications=no
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
-LicenseFile=..\LICENSE
+LicenseFile=..\..\LICENSE
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
@@ -54,7 +54,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式 (Create a desktop sh
 
 [Files]
 Source: "{#MyAppExe}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
-Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyAppReadme}"; DestDir: "{app}"; DestName: "README.md"; Flags: ignoreversion
 Source: "install_deps.ps1"; DestDir: "{app}"; Flags: ignoreversion
 

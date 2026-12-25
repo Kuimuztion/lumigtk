@@ -2,12 +2,12 @@
 /*
  * 轻量灵活歌词引擎（零本地 AI 模型，对纯音乐/BGM 友好）：
  * - 解析标准 .lrc 时间轴歌词，支持多时间戳合并与排序
- * - 导入视频时可宽松转换平台自带 SRT/VTT 字幕（无字幕或纯音乐安静跳过）
- * - 支持用户手动导入/清除 .lrc，及按需通过 WinHTTP 查询 LRCLIB 公开同步歌词
+ * - 持久化曲目来源链接（sources.tsv），导入/匹配时自动拉取 B 站/YouTube 视频字幕
+ * - 兼容 1.3.0 旧版已导入曲目（无 sources.tsv 时自动检索 B 站字幕 + 网易云音乐 + LRCLIB）
+ * - 支持多行 SRT/VTT 字幕与 B 站 JSON 字幕转换为标准 .lrc
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <winhttp.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,11 +17,50 @@
 #include "win_lyrics.h"
 #include "win_messages.h"
 
+#define LYRICS_UA_W	L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) " \
+			L"AppleWebKit/537.36 (KHTML, like Gecko) " \
+			L"Chrome/131.0.0.0 Safari/537.36"
+#define SOURCES_HEADER	"# lumigtk-sources v1"
+
 struct fetch_job {
 	HWND	hwnd;
 	wchar_t	track_fname[WIN_PATH_CAP];
 	wchar_t	title[WIN_PATH_CAP];
 };
+
+struct source_rec {
+	wchar_t	fname[WIN_PATH_CAP];
+	wchar_t	url[1024];
+};
+
+struct source_table {
+	struct source_rec	*items;
+	int			count;
+	int			cap;
+};
+
+static CRITICAL_SECTION g_src_cs;
+static INIT_ONCE g_src_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_src_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void)once;
+	(void)param;
+	(void)ctx;
+	InitializeCriticalSection(&g_src_cs);
+	return TRUE;
+}
+
+static void lock_src(void)
+{
+	InitOnceExecuteOnce(&g_src_once, init_src_cs, NULL, NULL);
+	EnterCriticalSection(&g_src_cs);
+}
+
+static void unlock_src(void)
+{
+	LeaveCriticalSection(&g_src_cs);
+}
 
 bool win_lyrics_dir(wchar_t *out, size_t cap)
 {
@@ -34,6 +73,17 @@ bool win_lyrics_dir(wchar_t *out, size_t cap)
 	if (n <= 0 || (size_t)n >= cap)
 		return false;
 	return win_ensure_dir(out);
+}
+
+static bool sources_file_path(wchar_t *out, size_t cap)
+{
+	wchar_t base[WIN_PATH_CAP];
+	int n;
+
+	if (!win_config_dir(base, WIN_PATH_CAP))
+		return false;
+	n = _snwprintf(out, cap, L"%ls\\sources.tsv", base);
+	return n > 0 && (size_t)n < cap;
 }
 
 static void extract_stem(const wchar_t *fname, wchar_t *stem, size_t cap)
@@ -74,6 +124,209 @@ static bool managed_lrc_path(const wchar_t *track_fname, wchar_t *out,
 	n = _snwprintf(out, cap, L"%ls\\%ls.lrc", dir, safe);
 	return n > 0 && (size_t)n < cap;
 }
+
+/* ---------- 曲目来源链接持久化（sources.tsv） ---------- */
+
+static void src_table_free(struct source_table *t)
+{
+	free(t->items);
+	memset(t, 0, sizeof(*t));
+}
+
+static int src_table_find(const struct source_table *t, const wchar_t *fname)
+{
+	int i;
+
+	for (i = 0; i < t->count; ++i) {
+		if (_wcsicmp(t->items[i].fname, fname) == 0)
+			return i;
+	}
+	return -1;
+}
+
+static void src_table_upsert(struct source_table *t, const wchar_t *fname,
+			     const wchar_t *url)
+{
+	int idx = src_table_find(t, fname);
+	struct source_rec *r;
+
+	if (idx >= 0) {
+		r = &t->items[idx];
+	} else {
+		if (t->count >= t->cap) {
+			int ncap = t->cap ? t->cap * 2 : 32;
+			struct source_rec *ni = realloc(
+				t->items, (size_t)ncap * sizeof(*ni));
+
+			if (!ni)
+				return;
+			t->items = ni;
+			t->cap = ncap;
+		}
+		r = &t->items[t->count++];
+		memset(r, 0, sizeof(*r));
+		_snwprintf(r->fname, WIN_PATH_CAP, L"%ls", fname);
+		r->fname[WIN_PATH_CAP - 1] = L'\0';
+	}
+	_snwprintf(r->url, 1024, L"%ls", url);
+	r->url[1023] = L'\0';
+}
+
+static void src_table_load_locked(struct source_table *t)
+{
+	wchar_t path[WIN_PATH_CAP];
+	char line[WIN_PATH_CAP * 4 + 1200];
+	FILE *fp;
+
+	memset(t, 0, sizeof(*t));
+	if (!sources_file_path(path, WIN_PATH_CAP))
+		return;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *tab;
+		size_t len = strlen(line);
+		wchar_t *wf;
+		wchar_t *wu;
+
+		while (len > 0 && (line[len - 1] == '\n' ||
+				   line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (!line[0] || line[0] == '#')
+			continue;
+		tab = strchr(line, '\t');
+		if (!tab || !tab[1])
+			continue;
+		*tab++ = '\0';
+		wf = win_utf8_to_wide(line);
+		wu = win_utf8_to_wide(tab);
+		if (wf && *wf && wu && *wu)
+			src_table_upsert(t, wf, wu);
+		free(wf);
+		free(wu);
+	}
+	fclose(fp);
+}
+
+static bool src_table_save_locked(const struct source_table *t)
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+	int i;
+
+	if (!sources_file_path(path, WIN_PATH_CAP))
+		return false;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fprintf(fp, "%s\n", SOURCES_HEADER);
+	for (i = 0; i < t->count; ++i) {
+		char *uf = win_wide_to_utf8(t->items[i].fname);
+		char *uu = win_wide_to_utf8(t->items[i].url);
+
+		if (uf && *uf && uu && *uu)
+			fprintf(fp, "%s\t%s\n", uf, uu);
+		free(uf);
+		free(uu);
+	}
+	fclose(fp);
+	if (!MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	return true;
+}
+
+bool win_lyrics_set_source(const wchar_t *track_fname,
+			   const wchar_t *source_url)
+{
+	struct source_table t;
+	bool ok;
+
+	if (!track_fname || !*track_fname || !source_url || !*source_url)
+		return false;
+	if (_wcsnicmp(source_url, L"https://", 8) != 0 &&
+	    _wcsnicmp(source_url, L"http://", 7) != 0)
+		return false;
+	lock_src();
+	src_table_load_locked(&t);
+	src_table_upsert(&t, track_fname, source_url);
+	ok = src_table_save_locked(&t);
+	src_table_free(&t);
+	unlock_src();
+	return ok;
+}
+
+bool win_lyrics_get_source(const wchar_t *track_fname, wchar_t *out_url,
+			   size_t cap)
+{
+	struct source_table t;
+	int idx;
+	bool found = false;
+
+	if (!track_fname || !*track_fname || !out_url || cap == 0)
+		return false;
+	out_url[0] = L'\0';
+	lock_src();
+	src_table_load_locked(&t);
+	idx = src_table_find(&t, track_fname);
+	if (idx >= 0 && t.items[idx].url[0]) {
+		_snwprintf(out_url, cap, L"%ls", t.items[idx].url);
+		out_url[cap - 1] = L'\0';
+		found = true;
+	}
+	src_table_free(&t);
+	unlock_src();
+	return found;
+}
+
+static void sources_on_rename(const wchar_t *old_fname,
+			      const wchar_t *new_fname)
+{
+	struct source_table t;
+	int idx;
+
+	if (!old_fname || !*old_fname || !new_fname || !*new_fname ||
+	    _wcsicmp(old_fname, new_fname) == 0)
+		return;
+	lock_src();
+	src_table_load_locked(&t);
+	idx = src_table_find(&t, old_fname);
+	if (idx >= 0) {
+		_snwprintf(t.items[idx].fname, WIN_PATH_CAP, L"%ls", new_fname);
+		t.items[idx].fname[WIN_PATH_CAP - 1] = L'\0';
+		src_table_save_locked(&t);
+	}
+	src_table_free(&t);
+	unlock_src();
+}
+
+static void sources_on_delete(const wchar_t *track_fname)
+{
+	struct source_table t;
+	int idx;
+	int i;
+
+	if (!track_fname || !*track_fname)
+		return;
+	lock_src();
+	src_table_load_locked(&t);
+	idx = src_table_find(&t, track_fname);
+	if (idx >= 0) {
+		for (i = idx; i + 1 < t.count; ++i)
+			t.items[i] = t.items[i + 1];
+		--t.count;
+		src_table_save_locked(&t);
+	}
+	src_table_free(&t);
+	unlock_src();
+}
+
+/* ---------- LRC 解析与管理 ---------- */
 
 void win_lyrics_free(struct win_lyrics_doc *doc)
 {
@@ -170,70 +423,138 @@ static bool parse_lrc_tag(const char *s, int64_t *out_ms, const char **out_end)
 	return true;
 }
 
-static bool parse_lrc_file(const wchar_t *path, struct win_lyrics_doc *out)
+static bool parse_lrc_text(const char *text, struct win_lyrics_doc *out)
 {
-	WIN32_FILE_ATTRIBUTE_DATA fad;
-	FILE *fp;
-	char line[2048];
+	const char *p = text;
 	bool first = true;
 
-	if (!path || !GetFileAttributesExW(path, GetFileExInfoStandard, &fad) ||
-	    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+	if (!p || !*p)
 		return false;
-	/* 限制单个歌词文件上限 4 MB，防异常超大文件导致高内存占用 */
-	if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow > 4U * 1024U * 1024U)
-		return false;
-	fp = _wfopen(path, L"rb");
-	if (!fp)
-		return false;
-	while (fgets(line, sizeof(line), fp)) {
-		char *p = line;
+	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+	    (unsigned char)p[2] == 0xBF)
+		p += 3;
+	while (*p) {
+		const char *eol = p;
+		char line[2048];
+		size_t len;
+		char *s;
 		int64_t tags[16];
 		int ntags = 0;
-		size_t len;
 		wchar_t *wt;
 		int i;
 
-		if (first && (unsigned char)p[0] == 0xEF &&
-		    (unsigned char)p[1] == 0xBB &&
-		    (unsigned char)p[2] == 0xBF)
-			p += 3;
+		while (*eol && *eol != '\n' && *eol != '\r')
+			++eol;
+		len = (size_t)(eol - p);
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1;
+		memcpy(line, p, len);
+		line[len] = '\0';
+		p = eol;
+		while (*p == '\r' || *p == '\n')
+			++p;
+
+		s = line;
+		if (first && (unsigned char)s[0] == 0xEF &&
+		    (unsigned char)s[1] == 0xBB &&
+		    (unsigned char)s[2] == 0xBF)
+			s += 3;
 		first = false;
 
-		len = strlen(p);
-		while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r' ||
-				   p[len - 1] == ' ' || p[len - 1] == '\t'))
-			p[--len] = '\0';
+		len = strlen(s);
+		while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+			s[--len] = '\0';
 
-		while (*p == '[' && ntags < 16) {
+		while (*s == '[' && ntags < 16) {
 			int64_t ms = 0;
 			const char *next = NULL;
 
-			if (!parse_lrc_tag(p, &ms, &next))
+			if (!parse_lrc_tag(s, &ms, &next))
 				break;
 			tags[ntags++] = ms;
-			p = (char *)next;
+			s = (char *)next;
 		}
 		if (ntags == 0)
 			continue;
-		while (*p == ' ' || *p == '\t')
-			++p;
-		if (!*p)
+		while (*s == ' ' || *s == '\t')
+			++s;
+		if (!*s)
 			continue;
-		wt = win_utf8_to_wide(p);
+		wt = win_utf8_to_wide(s);
 		if (!wt)
 			continue;
 		for (i = 0; i < ntags; ++i)
 			doc_push(out, tags[i], wt);
 		free(wt);
 	}
-	fclose(fp);
 	if (out->count < 2) {
 		win_lyrics_free(out);
 		return false;
 	}
 	qsort(out->lines, (size_t)out->count, sizeof(*out->lines),
 	      cmp_lyric_lines);
+	return true;
+}
+
+static bool parse_lrc_file(const wchar_t *path, struct win_lyrics_doc *out)
+{
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	FILE *fp;
+	char *buf;
+	size_t sz;
+	bool ok;
+
+	if (!path || !GetFileAttributesExW(path, GetFileExInfoStandard, &fad) ||
+	    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		return false;
+	/* 限制单个歌词文件上限 4 MB，防异常超大文件导致高内存占用 */
+	if (fad.nFileSizeHigh != 0 || fad.nFileSizeLow == 0 ||
+	    fad.nFileSizeLow > 4U * 1024U * 1024U)
+		return false;
+	sz = (size_t)fad.nFileSizeLow;
+	buf = malloc(sz + 1);
+	if (!buf)
+		return false;
+	fp = _wfopen(path, L"rb");
+	if (!fp) {
+		free(buf);
+		return false;
+	}
+	if (fread(buf, 1, sz, fp) != sz) {
+		fclose(fp);
+		free(buf);
+		return false;
+	}
+	fclose(fp);
+	buf[sz] = '\0';
+	ok = parse_lrc_text(buf, out);
+	free(buf);
+	return ok;
+}
+
+static bool write_managed_lrc_atomic(const wchar_t *track_fname,
+				     const char *lrc_utf8, bool overwrite)
+{
+	wchar_t dst[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+
+	if (!track_fname || !lrc_utf8 || !*lrc_utf8 ||
+	    !managed_lrc_path(track_fname, dst, WIN_PATH_CAP))
+		return false;
+	if (!overwrite && win_is_regular_file(dst))
+		return false;
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", dst);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fwrite(lrc_utf8, 1, strlen(lrc_utf8), fp);
+	fclose(fp);
+	if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		return false;
+	}
 	return true;
 }
 
@@ -321,6 +642,7 @@ void win_lyrics_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 	wchar_t old_lrc[WIN_PATH_CAP];
 	wchar_t new_lrc[WIN_PATH_CAP];
 
+	sources_on_rename(old_fname, new_fname);
 	if (!managed_lrc_path(old_fname, old_lrc, WIN_PATH_CAP) ||
 	    !managed_lrc_path(new_fname, new_lrc, WIN_PATH_CAP))
 		return;
@@ -332,10 +654,11 @@ void win_lyrics_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 
 void win_lyrics_on_delete(const wchar_t *track_fname)
 {
+	sources_on_delete(track_fname);
 	win_lyrics_clear(track_fname);
 }
 
-/* ---------- SRT / VTT 视频字幕宽松转 LRC ---------- */
+/* ---------- SRT / VTT 视频字幕转 LRC（完整保留多行字幕） ---------- */
 
 static bool parse_srt_timestamp(const char *s, int64_t *out_ms)
 {
@@ -390,22 +713,49 @@ static void strip_subtitle_markup(const char *src, char *dst, size_t cap)
 	dst[o] = '\0';
 }
 
-bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
-				   const wchar_t *track_fname)
+static void flush_srt_cue(FILE *out, int64_t cur_ms, char *cue,
+			  int *written)
+{
+	char *s = cue;
+	size_t len;
+	int min, sec, cs;
+
+	if (cur_ms < 0 || !cue[0])
+		return;
+	while (*s == ' ' || *s == '\t')
+		++s;
+	len = strlen(s);
+	while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+		s[--len] = '\0';
+	if (len == 0 || len > 220) {
+		cue[0] = '\0';
+		return;
+	}
+	min = (int)(cur_ms / 60000LL);
+	sec = (int)((cur_ms % 60000LL) / 1000LL);
+	cs = (int)((cur_ms % 1000LL) / 10LL);
+	fprintf(out, "[%02d:%02d.%02d]%s\n", min, sec, cs, s);
+	++(*written);
+	cue[0] = '\0';
+}
+
+bool win_lyrics_convert_srt_to_lrc_ex(const wchar_t *srt_path,
+				      const wchar_t *track_fname,
+				      bool overwrite)
 {
 	FILE *in;
 	FILE *out;
 	wchar_t dst[WIN_PATH_CAP];
 	wchar_t tmp[WIN_PATH_CAP];
 	char line[1024];
+	char cue[512] = { 0 };
 	int64_t cur_ms = -1;
 	int written = 0;
 
 	if (!srt_path || !track_fname || !managed_lrc_path(track_fname, dst,
 							   WIN_PATH_CAP))
 		return false;
-	/* 若已有歌词则不覆盖 */
-	if (win_is_regular_file(dst))
+	if (!overwrite && win_is_regular_file(dst))
 		return false;
 	in = _wfopen(srt_path, L"rb");
 	if (!in)
@@ -422,41 +772,46 @@ bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
 		size_t len = strlen(line);
 		char *p = line;
 
-		while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r'))
-			p[--len] = '\0';
+		if (written == 0 && cur_ms < 0 &&
+		    (unsigned char)p[0] == 0xEF &&
+		    (unsigned char)p[1] == 0xBB &&
+		    (unsigned char)p[2] == 0xBF)
+			p += 3;
+		while (len > 0 && (line[len - 1] == '\n' ||
+				   line[len - 1] == '\r'))
+			line[--len] = '\0';
 		if (strstr(p, "-->") != NULL) {
-			parse_srt_timestamp(p, &cur_ms);
+			flush_srt_cue(out, cur_ms, cue, &written);
+			if (!parse_srt_timestamp(p, &cur_ms))
+				cur_ms = -1;
 			continue;
 		}
 		if (!*p) {
+			flush_srt_cue(out, cur_ms, cue, &written);
 			cur_ms = -1;
 			continue;
 		}
 		if (cur_ms >= 0) {
 			char clean[512];
 			char *s;
-			int min;
-			int sec;
-			int cs;
+			size_t cur_len;
 
 			strip_subtitle_markup(p, clean, sizeof(clean));
 			s = clean;
 			while (*s == ' ' || *s == '\t')
 				++s;
-			if (!*s || strlen(s) > 220)
+			if (!*s)
 				continue;
-			min = (int)(cur_ms / 60000LL);
-			sec = (int)((cur_ms % 60000LL) / 1000LL);
-			cs = (int)((cur_ms % 1000LL) / 10LL);
-			fprintf(out, "[%02d:%02d.%02d]%s\n", min, sec, cs, s);
-			++written;
-			cur_ms = -1;
+			cur_len = strlen(cue);
+			if (cur_len > 0 && cur_len + 1 < sizeof(cue))
+				cue[cur_len++] = ' ';
+			snprintf(cue + cur_len, sizeof(cue) - cur_len, "%s", s);
 		}
 	}
+	flush_srt_cue(out, cur_ms, cue, &written);
 	fclose(in);
 	fclose(out);
 
-	/* 少于 3 行有效时间轴时大概率不是完整歌词/可能为纯音乐水印，安静丢弃 */
 	if (written < 3) {
 		DeleteFileW(tmp);
 		return false;
@@ -468,7 +823,293 @@ bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
 	return true;
 }
 
-/* ---------- 可选在线歌词轻量查询（LRCLIB 公开只读接口，零本地模型） ---------- */
+bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
+				   const wchar_t *track_fname)
+{
+	return win_lyrics_convert_srt_to_lrc_ex(srt_path, track_fname, false);
+}
+
+/* ---------- 轻量 JSON 提取与 B 站字幕 JSON 转 LRC ---------- */
+
+static int hex_val(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+static size_t append_utf8_cp(char *dst, size_t pos, size_t cap, unsigned int cp)
+{
+	if (cp < 0x80 && pos + 1 < cap) {
+		dst[pos++] = (char)cp;
+	} else if (cp < 0x800 && pos + 2 < cap) {
+		dst[pos++] = (char)(0xC0 | (cp >> 6));
+		dst[pos++] = (char)(0x80 | (cp & 0x3F));
+	} else if (cp < 0x10000 && pos + 3 < cap) {
+		dst[pos++] = (char)(0xE0 | (cp >> 12));
+		dst[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+		dst[pos++] = (char)(0x80 | (cp & 0x3F));
+	}
+	return pos;
+}
+
+static const char *decode_json_str_dyn(const char *q, char **out_buf)
+{
+	const char *p = q;
+	size_t cap = 512;
+	size_t len = 0;
+	char *buf;
+
+	*out_buf = NULL;
+	if (!p || *p != '"')
+		return NULL;
+	buf = malloc(cap);
+	if (!buf)
+		return NULL;
+	++p;
+	while (*p && *p != '"') {
+		if (len + 8 >= cap) {
+			char *nb;
+
+			cap *= 2;
+			if (cap > 512 * 1024) {
+				free(buf);
+				return NULL;
+			}
+			nb = realloc(buf, cap);
+			if (!nb) {
+				free(buf);
+				return NULL;
+			}
+			buf = nb;
+		}
+		if (*p != '\\') {
+			buf[len++] = *p++;
+			continue;
+		}
+		++p;
+		if (!*p) {
+			free(buf);
+			return NULL;
+		}
+		if (*p == 'n') {
+			buf[len++] = '\n';
+			++p;
+		} else if (*p == 'r') {
+			++p;
+		} else if (*p == 't') {
+			buf[len++] = '\t';
+			++p;
+		} else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+			int a = hex_val(p[1]);
+			int b = hex_val(p[2]);
+			int c = hex_val(p[3]);
+			int d = hex_val(p[4]);
+
+			if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+				unsigned int cp = (unsigned int)((a << 12) |
+								 (b << 8) |
+								 (c << 4) | d);
+
+				if (cp < 0xD800 || cp > 0xDFFF)
+					len = append_utf8_cp(buf, len, cap, cp);
+			}
+			p += 5;
+		} else {
+			buf[len++] = *p++;
+		}
+	}
+	if (*p != '"') {
+		free(buf);
+		return NULL;
+	}
+	buf[len] = '\0';
+	*out_buf = buf;
+	return p + 1;
+}
+
+static bool json_find_str_in(const char *s, const char *end, const char *key,
+			     char *out, size_t cap)
+{
+	char needle[64];
+	size_t nlen;
+	const char *p = s;
+
+	snprintf(needle, sizeof(needle), "\"%s\"", key);
+	nlen = strlen(needle);
+	while (p && p < end) {
+		const char *hit = strstr(p, needle);
+
+		if (!hit || hit >= end)
+			return false;
+		p = hit + nlen;
+		while (p < end && isspace((unsigned char)*p))
+			++p;
+		if (p >= end || *p != ':')
+			continue;
+		++p;
+		while (p < end && isspace((unsigned char)*p))
+			++p;
+		if (p < end && *p == '"') {
+			char *dec = NULL;
+			const char *next = decode_json_str_dyn(p, &dec);
+
+			if (!next || !dec)
+				return false;
+			snprintf(out, cap, "%s", dec);
+			free(dec);
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool json_find_num_in(const char *s, const char *end, const char *key,
+			     double *out)
+{
+	char needle[64];
+	size_t nlen;
+	const char *p = s;
+
+	snprintf(needle, sizeof(needle), "\"%s\"", key);
+	nlen = strlen(needle);
+	while (p && p < end) {
+		const char *hit = strstr(p, needle);
+		char *ep = NULL;
+
+		if (!hit || hit >= end)
+			return false;
+		p = hit + nlen;
+		while (p < end && isspace((unsigned char)*p))
+			++p;
+		if (p >= end || *p != ':')
+			continue;
+		++p;
+		while (p < end && isspace((unsigned char)*p))
+			++p;
+		if (p < end && (*p == '-' || isdigit((unsigned char)*p))) {
+			double v = strtod(p, &ep);
+
+			if (ep && ep > p) {
+				*out = v;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static const char *match_bracket(const char *open_pos, char oc, char cc)
+{
+	const char *p = open_pos;
+	int depth = 0;
+	bool in_str = false;
+
+	while (p && *p) {
+		if (in_str) {
+			if (*p == '\\' && p[1]) {
+				p += 2;
+				continue;
+			}
+			if (*p == '"')
+				in_str = false;
+		} else {
+			if (*p == '"')
+				in_str = true;
+			else if (*p == oc)
+				++depth;
+			else if (*p == cc && --depth == 0)
+				return p;
+		}
+		++p;
+	}
+	return NULL;
+}
+
+bool win_lyrics_convert_bili_json_to_lrc(const char *json_text,
+					 const wchar_t *track_fname,
+					 bool overwrite)
+{
+	const char *bkey;
+	const char *arr;
+	const char *aend;
+	const char *p;
+	wchar_t dst[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *out;
+	int written = 0;
+
+	if (!json_text || !*json_text || !track_fname ||
+	    !managed_lrc_path(track_fname, dst, WIN_PATH_CAP))
+		return false;
+	if (!overwrite && win_is_regular_file(dst))
+		return false;
+	bkey = strstr(json_text, "\"body\"");
+	arr = bkey ? strchr(bkey, '[') : NULL;
+	aend = arr ? match_bracket(arr, '[', ']') : NULL;
+	if (!aend)
+		return false;
+
+	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", dst);
+	tmp[WIN_PATH_CAP - 1] = L'\0';
+	out = _wfopen(tmp, L"wb");
+	if (!out)
+		return false;
+
+	p = arr + 1;
+	while (p < aend) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+		double from_sec = -1.0;
+		char content[512] = { 0 };
+		char *c;
+		int64_t ms;
+
+		if (!obj || obj >= aend)
+			break;
+		oend = match_bracket(obj, '{', '}');
+		if (!oend || oend > aend)
+			break;
+		if (json_find_num_in(obj, oend, "from", &from_sec) &&
+		    from_sec >= 0.0 &&
+		    json_find_str_in(obj, oend, "content", content,
+				     sizeof(content))) {
+			for (c = content; *c; ++c) {
+				if (*c == '\n' || *c == '\r')
+					*c = ' ';
+			}
+			c = content;
+			while (*c == ' ' || *c == '\t')
+				++c;
+			if (*c && strlen(c) <= 220) {
+				ms = (int64_t)(from_sec * 1000.0 + 0.5);
+				fprintf(out, "[%02d:%02d.%02d]%s\n",
+					(int)(ms / 60000LL),
+					(int)((ms % 60000LL) / 1000LL),
+					(int)((ms % 1000LL) / 10LL), c);
+				++written;
+			}
+		}
+		p = oend + 1;
+	}
+	fclose(out);
+
+	if (written < 3) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	return true;
+}
+
+/* ---------- 多源在线同步歌词匹配（B站字幕 / YouTube字幕 / 网易云 / LRCLIB） ---------- */
 
 static void clean_query_title(const wchar_t *src, wchar_t *dst, size_t cap)
 {
@@ -480,20 +1121,22 @@ static void clean_query_title(const wchar_t *src, wchar_t *dst, size_t cap)
 		wchar_t c = src[i];
 
 		if (c == L'(' || c == L'[' || c == L'【' || c == L'（' ||
-		    c == L'「') {
+		    c == L'「' || c == L'『') {
 			++depth;
 			continue;
 		}
 		if (c == L')' || c == L']' || c == L'】' || c == L'）' ||
-		    c == L'」') {
+		    c == L'」' || c == L'』') {
 			if (depth > 0)
 				--depth;
 			continue;
 		}
 		if (depth > 0)
 			continue;
-		if (c == L'|')
-			break;
+		if (c == L'|' || c == L'_')
+			c = L' ';
+		if (c == L' ' && (o == 0 || dst[o - 1] == L' '))
+			continue;
 		dst[o++] = c;
 	}
 	while (o > 0 && (dst[o - 1] == L' ' || dst[o - 1] == L'-'))
@@ -526,180 +1169,605 @@ static void url_encode_utf8(const char *s, wchar_t *out, size_t cap)
 	out[o] = L'\0';
 }
 
-static bool extract_json_synced_lyrics(const char *json, char **out_lrc)
+static bool is_safe_public_https(const wchar_t *url)
 {
-	const char *p = json;
+	const wchar_t *auth;
+	const wchar_t *p;
+	size_t len = 0;
+	bool all_ip = true;
 
-	*out_lrc = NULL;
-	while (p && (p = strstr(p, "\"syncedLyrics\"")) != NULL) {
-		const char *q;
-		char *buf;
-		size_t cap = 4096;
-		size_t len = 0;
-
-		p += 14;
-		while (*p && (*p == ' ' || *p == ':' || *p == '\t'))
-			++p;
-		if (strncmp(p, "null", 4) == 0)
-			continue;
-		if (*p != '"')
-			continue;
-		++p;
-		buf = malloc(cap);
-		if (!buf)
+	if (!url || _wcsnicmp(url, L"https://", 8) != 0)
+		return false;
+	for (p = url; *p; ++p) {
+		if (*p <= 0x20 || *p == L'\\')
 			return false;
-		for (q = p; *q && *q != '"'; ++q) {
-			if (len + 8 >= cap) {
-				char *nb;
-
-				cap *= 2;
-				if (cap > 512 * 1024) {
-					free(buf);
-					return false;
-				}
-				nb = realloc(buf, cap);
-				if (!nb) {
-					free(buf);
-					return false;
-				}
-				buf = nb;
-			}
-			if (*q == '\\' && q[1]) {
-				++q;
-				if (*q == 'n') {
-					buf[len++] = '\n';
-				} else if (*q == 'r') {
-					buf[len++] = '\r';
-				} else if (*q == 't') {
-					buf[len++] = '\t';
-				} else if (*q == 'u' && isxdigit((unsigned char)q[1]) &&
-					   isxdigit((unsigned char)q[2]) &&
-					   isxdigit((unsigned char)q[3]) &&
-					   isxdigit((unsigned char)q[4])) {
-					unsigned int cp = 0;
-					char hex4[5] = { q[1], q[2], q[3], q[4], '\0' };
-
-					cp = (unsigned int)strtoul(hex4, NULL, 16);
-					q += 4;
-					/* 跳过孤立 UTF-16 代理码点，避免写入非法 UTF-8 序列 */
-					if (cp >= 0xD800 && cp <= 0xDFFF)
-						continue;
-					if (cp < 0x80) {
-						buf[len++] = (char)cp;
-					} else if (cp < 0x800) {
-						buf[len++] = (char)(0xC0 | (cp >> 6));
-						buf[len++] = (char)(0x80 | (cp & 0x3F));
-					} else {
-						buf[len++] = (char)(0xE0 | (cp >> 12));
-						buf[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-						buf[len++] = (char)(0x80 | (cp & 0x3F));
-					}
-				} else {
-					buf[len++] = *q;
-				}
-			} else {
-				buf[len++] = *q;
-			}
-		}
-		buf[len] = '\0';
-		if (len >= 16 && strchr(buf, '[') && strchr(buf, ']')) {
-			*out_lrc = buf;
-			return true;
-		}
-		free(buf);
 	}
-	return false;
+	auth = url + 8;
+	while (auth[len] && !wcschr(L"/?#:", auth[len])) {
+		if (auth[len] == L'@')
+			return false;
+		if (!((auth[len] >= L'0' && auth[len] <= L'9') ||
+		      auth[len] == L'.' || auth[len] == L'[' ||
+		      auth[len] == L']'))
+			all_ip = false;
+		++len;
+	}
+	if (len == 0 || all_ip)
+		return false;
+	if ((len == 9 && _wcsnicmp(auth, L"localhost", 9) == 0) ||
+	    (len > 6 && _wcsnicmp(auth + len - 6, L".local", 6) == 0) ||
+	    (len > 9 && _wcsnicmp(auth + len - 9, L".internal", 9) == 0))
+		return false;
+	return true;
 }
 
-static char *http_get_lrclib(const wchar_t *query_title)
+static char *curl_https_get(const wchar_t *url, const wchar_t *referer,
+			    const wchar_t *cookies)
 {
-	char *u8 = win_wide_to_utf8(query_title);
-	wchar_t enc[1024];
-	wchar_t path[1200];
-	HINTERNET h_sess = NULL;
-	HINTERNET h_conn = NULL;
-	HINTERNET h_req = NULL;
-	char *body = NULL;
-	size_t len = 0;
-	size_t cap = 0;
-	DWORD status = 0;
-	DWORD status_sz = sizeof(status);
+	const wchar_t *argv[28];
+	char *out = NULL;
+	int n = 0;
+
+	if (!is_safe_public_https(url))
+		return NULL;
+	argv[n++] = L"curl";
+	argv[n++] = L"-sS";
+	argv[n++] = L"--fail";
+	argv[n++] = L"--compressed";
+	argv[n++] = L"--proto";
+	argv[n++] = L"=https";
+	argv[n++] = L"--proto-redir";
+	argv[n++] = L"=https";
+	argv[n++] = L"--max-redirs";
+	argv[n++] = L"3";
+	argv[n++] = L"--connect-timeout";
+	argv[n++] = L"8";
+	argv[n++] = L"--max-time";
+	argv[n++] = L"12";
+	argv[n++] = L"--max-filesize";
+	argv[n++] = L"2097152";
+	argv[n++] = L"-A";
+	argv[n++] = LYRICS_UA_W;
+	if (referer && *referer) {
+		argv[n++] = L"-e";
+		argv[n++] = referer;
+	}
+	if (cookies && *cookies) {
+		argv[n++] = L"-b";
+		argv[n++] = cookies;
+	}
+	argv[n++] = L"--";
+	argv[n++] = url;
+	argv[n] = NULL;
+	if (!win_run_command(argv, &out) || !out || !*out) {
+		free(out);
+		return NULL;
+	}
+	return out;
+}
+
+static bool extract_bvid_from_url(const wchar_t *url, wchar_t bvid[16],
+				  int *page_out)
+{
+	const wchar_t *v;
+	const wchar_t *pq;
+	int i;
+
+	if (!url || !*url)
+		return false;
+	v = wcsstr(url, L"/video/BV");
+	if (!v)
+		return false;
+	v += 7;
+	for (i = 0; i < 12; ++i) {
+		wchar_t c = v[i];
+
+		if (!((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') ||
+		      (c >= L'a' && c <= L'z')))
+			return false;
+		bvid[i] = c;
+	}
+	bvid[12] = L'\0';
+	*page_out = 1;
+	pq = wcsstr(v, L"?p=");
+	if (!pq)
+		pq = wcsstr(v, L"&p=");
+	if (pq) {
+		int p = _wtoi(pq + 3);
+
+		if (p > 1)
+			*page_out = p;
+	}
+	return true;
+}
+
+static int bili_lang_priority(const char *lan)
+{
+	if (!lan)
+		return 100;
+	if (strstr(lan, "zh-Hans") || strstr(lan, "zh-CN") ||
+	    strcmp(lan, "zh") == 0)
+		return 1;
+	if (strstr(lan, "zh"))
+		return 2;
+	if (strstr(lan, "ja"))
+		return 3;
+	if (strstr(lan, "en"))
+		return 4;
+	if (strstr(lan, "ko"))
+		return 5;
+	return 10;
+}
+
+static bool pick_bili_subtitle_url(const char *json, wchar_t *out_url,
+				   size_t cap, bool *has_locked_sub)
+{
+	const char *skey = strstr(json, "\"subtitles\"");
+	const char *arr;
+	const char *aend;
+	const char *p;
+	int best_prio = 999;
+	char best_u[1024] = { 0 };
+
+	if (!skey)
+		skey = strstr(json, "\"subtitle\"");
+	arr = skey ? strchr(skey, '[') : NULL;
+	aend = arr ? match_bracket(arr, '[', ']') : NULL;
+	if (!aend)
+		return false;
+	p = arr + 1;
+	while (p < aend) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+		char lan[64] = { 0 };
+		char surl[1024] = { 0 };
+
+		if (!obj || obj >= aend)
+			break;
+		oend = match_bracket(obj, '{', '}');
+		if (!oend || oend > aend)
+			break;
+		json_find_str_in(obj, oend, "lan", lan, sizeof(lan));
+		if (json_find_str_in(obj, oend, "subtitle_url", surl,
+				     sizeof(surl))) {
+			if (surl[0]) {
+				int pr = bili_lang_priority(lan);
+
+				if (pr < best_prio) {
+					best_prio = pr;
+					snprintf(best_u, sizeof(best_u), "%s",
+						 surl);
+				}
+			} else if (has_locked_sub) {
+				*has_locked_sub = true;
+			}
+		}
+		p = oend + 1;
+	}
+	if (!best_u[0])
+		return false;
+	{
+		char norm[1100];
+		wchar_t *w;
+
+		if (strncmp(best_u, "//", 2) == 0)
+			snprintf(norm, sizeof(norm), "https:%s", best_u);
+		else if (_strnicmp(best_u, "http://", 7) == 0)
+			snprintf(norm, sizeof(norm), "https://%s", best_u + 7);
+		else
+			snprintf(norm, sizeof(norm), "%s", best_u);
+		w = win_utf8_to_wide(norm);
+		if (!w || !is_safe_public_https(w)) {
+			free(w);
+			return false;
+		}
+		_snwprintf(out_url, cap, L"%ls", w);
+		out_url[cap - 1] = L'\0';
+		free(w);
+	}
+	return true;
+}
+
+static bool try_fetch_bili_sub_by_bvid(const wchar_t *bvid, int page,
+				       const wchar_t *track_fname,
+				       bool *out_needs_cookie)
+{
+	wchar_t cookies[WIN_PATH_CAP] = { 0 };
+	wchar_t url[1024];
+	wchar_t sub_url[1024] = { 0 };
+	char *view_json = NULL;
+	char *p2_json = NULL;
+	char *sub_json = NULL;
+	double cid_d = 0.0;
+	int64_t cid = 0;
+	bool has_cookies = win_cookies_path(cookies, WIN_PATH_CAP);
+	bool ok = false;
+
+	_snwprintf(url, 1024,
+		   L"https://api.bilibili.com/x/web-interface/view?bvid=%ls",
+		   bvid);
+	view_json = curl_https_get(url, L"https://www.bilibili.com/",
+				   has_cookies ? cookies : NULL);
+	if (!view_json)
+		return false;
+
+	if (!pick_bili_subtitle_url(view_json, sub_url, 1024,
+				    out_needs_cookie)) {
+		const char *vend = view_json + strlen(view_json);
+
+		if (page > 1) {
+			const char *pages = strstr(view_json, "\"pages\"");
+			const char *arr = pages ? strchr(pages, '[') : NULL;
+			const char *aend = arr ? match_bracket(arr, '[', ']')
+					       : NULL;
+			const char *p = arr ? arr + 1 : NULL;
+
+			while (p && aend && p < aend) {
+				const char *obj = strchr(p, '{');
+				const char *oend;
+				double pnum = 0.0;
+
+				if (!obj || obj >= aend)
+					break;
+				oend = match_bracket(obj, '{', '}');
+				if (!oend || oend > aend)
+					break;
+				if (json_find_num_in(obj, oend, "page", &pnum) &&
+				    (int)pnum == page &&
+				    json_find_num_in(obj, oend, "cid", &cid_d)) {
+					cid = (int64_t)cid_d;
+					break;
+				}
+				p = oend + 1;
+			}
+		}
+		if (cid <= 0 &&
+		    json_find_num_in(view_json, vend, "cid", &cid_d))
+			cid = (int64_t)cid_d;
+		if (cid > 0) {
+			_snwprintf(url, 1024,
+				   L"https://api.bilibili.com/x/player/v2"
+				   L"?bvid=%ls&cid=%lld",
+				   bvid, (long long)cid);
+			p2_json = curl_https_get(url,
+						 L"https://www.bilibili.com/",
+						 has_cookies ? cookies : NULL);
+			if (p2_json)
+				pick_bili_subtitle_url(p2_json, sub_url, 1024,
+						       out_needs_cookie);
+		}
+	}
+
+	if (sub_url[0]) {
+		sub_json = curl_https_get(sub_url, L"https://www.bilibili.com/",
+					  NULL);
+		if (sub_json)
+			ok = win_lyrics_convert_bili_json_to_lrc(
+				sub_json, track_fname, true);
+	}
+	free(sub_json);
+	free(p2_json);
+	free(view_json);
+	return ok;
+}
+
+/* 兼容 1.3.0 旧版导入曲目：无 sources.tsv 时按标题检索 B 站视频字幕 */
+static bool try_fetch_bili_sub_by_search(const wchar_t *query,
+					 const wchar_t *track_fname,
+					 bool *out_needs_cookie)
+{
+	char *u8 = win_wide_to_utf8(query);
+	wchar_t enc[512];
+	wchar_t url[1024];
+	wchar_t cookies[WIN_PATH_CAP] = { 0 };
+	char *sjson = NULL;
+	const char *p;
+	int tried = 0;
+	bool has_cookies = win_cookies_path(cookies, WIN_PATH_CAP);
+	bool ok = false;
 
 	if (!u8 || !*u8) {
 		free(u8);
-		return NULL;
+		return false;
 	}
-	url_encode_utf8(u8, enc, 1024);
+	url_encode_utf8(u8, enc, 512);
 	free(u8);
-	_snwprintf(path, 1200, L"/api/search?q=%ls", enc);
-	path[1199] = L'\0';
+	_snwprintf(url, 1024,
+		   L"https://api.bilibili.com/x/web-interface/search/type"
+		   L"?search_type=video&keyword=%ls", enc);
+	sjson = curl_https_get(url, L"https://www.bilibili.com/",
+			       has_cookies ? cookies : NULL);
+	if (!sjson)
+		return false;
 
-	h_sess = WinHttpOpen(L"LumiGTK/" WIN_APP_VERSION,
-			     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-			     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	if (!h_sess)
-		return NULL;
-	WinHttpSetTimeouts(h_sess, 6000, 6000, 8000, 8000);
-	h_conn = WinHttpConnect(h_sess, L"lrclib.net",
-				INTERNET_DEFAULT_HTTPS_PORT, 0);
-	if (!h_conn)
-		goto out;
-	h_req = WinHttpOpenRequest(h_conn, L"GET", path, NULL,
-				   WINHTTP_NO_REFERER,
-				   WINHTTP_DEFAULT_ACCEPT_TYPES,
-				   WINHTTP_FLAG_SECURE);
-	if (!h_req)
-		goto out;
-	if (!WinHttpSendRequest(h_req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-				WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-	    !WinHttpReceiveResponse(h_req, NULL))
-		goto out;
-	if (!WinHttpQueryHeaders(h_req,
-				 WINHTTP_QUERY_STATUS_CODE |
-				 WINHTTP_QUERY_FLAG_NUMBER,
-				 WINHTTP_HEADER_NAME_BY_INDEX, &status,
-				 &status_sz, WINHTTP_NO_HEADER_INDEX) ||
-	    status != 200)
-		goto out;
+	p = sjson;
+	while (tried < 3 && (p = strstr(p, "\"bvid\"")) != NULL) {
+		char b_u8[24] = { 0 };
+		wchar_t *wb;
 
-	for (;;) {
-		DWORD avail = 0;
-		DWORD got = 0;
-		char *nb;
+		if (json_find_str_in(p, p + 64, "bvid", b_u8, sizeof(b_u8)) &&
+		    strncmp(b_u8, "BV", 2) == 0 && strlen(b_u8) == 12) {
+			wb = win_utf8_to_wide(b_u8);
+			if (wb) {
+				++tried;
+				if (try_fetch_bili_sub_by_bvid(
+					    wb, 1, track_fname,
+					    out_needs_cookie)) {
+					wchar_t src_u[128];
 
-		if (!WinHttpQueryDataAvailable(h_req, &avail) || avail == 0)
-			break;
-		if (len + avail + 1 > 512 * 1024)
-			break;
-		if (len + avail + 1 > cap) {
-			size_t ncap = cap ? cap * 2 : 8192;
-
-			while (ncap < len + avail + 1)
-				ncap *= 2;
-			nb = realloc(body, ncap);
-			if (!nb) {
-				free(body);
-				body = NULL;
-				goto out;
+					_snwprintf(src_u, 128,
+						   L"https://www.bilibili.com"
+						   L"/video/%ls", wb);
+					win_lyrics_set_source(track_fname,
+							      src_u);
+					free(wb);
+					ok = true;
+					break;
+				}
+				free(wb);
 			}
-			body = nb;
-			cap = ncap;
 		}
-		if (!WinHttpReadData(h_req, body + len, avail, &got) ||
-		    got == 0)
-			break;
-		len += got;
-		body[len] = '\0';
+		p += 6;
 	}
+	free(sjson);
+	return ok;
+}
 
-out:
-	if (h_req)
-		WinHttpCloseHandle(h_req);
-	if (h_conn)
-		WinHttpCloseHandle(h_conn);
-	if (h_sess)
-		WinHttpCloseHandle(h_sess);
-	return body;
+static bool try_fetch_yt_sub_by_url(const wchar_t *src_url,
+				    const wchar_t *track_fname)
+{
+	wchar_t wdir[WIN_PATH_CAP];
+	wchar_t sub_dir[WIN_PATH_CAP];
+	wchar_t tmpl[WIN_PATH_CAP];
+	wchar_t cookies[WIN_PATH_CAP] = { 0 };
+	wchar_t pat[WIN_PATH_CAP];
+	const wchar_t *argv[32];
+	char *out = NULL;
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	int n = 0;
+	bool has_cookies = win_cookies_path(cookies, WIN_PATH_CAP);
+	bool ok = false;
+
+	if (!src_url || (!wcsstr(src_url, L"youtube.com") &&
+			 !wcsstr(src_url, L"youtu.be")))
+		return false;
+	if (!win_tmp_work_dir(wdir, WIN_PATH_CAP))
+		return false;
+	_snwprintf(sub_dir, WIN_PATH_CAP, L"%ls\\sub_%08lx_%08lx", wdir,
+		   (unsigned long)GetCurrentProcessId(),
+		   (unsigned long)GetTickCount());
+	sub_dir[WIN_PATH_CAP - 1] = L'\0';
+	if (!win_ensure_dir(sub_dir))
+		return false;
+	_snwprintf(tmpl, WIN_PATH_CAP, L"%ls\\sub.%%(ext)s", sub_dir);
+
+	argv[n++] = L"yt-dlp";
+	argv[n++] = L"--no-playlist";
+	argv[n++] = L"--skip-download";
+	argv[n++] = L"--no-warnings";
+	argv[n++] = L"--socket-timeout";
+	argv[n++] = L"12";
+	argv[n++] = L"--write-subs";
+	argv[n++] = L"--write-auto-subs";
+	argv[n++] = L"--sub-langs";
+	argv[n++] = L"zh-Hans,zh-CN,zh,ja,en,ko";
+	argv[n++] = L"--sub-format";
+	argv[n++] = L"vtt/srt/best";
+	argv[n++] = L"-o";
+	argv[n++] = tmpl;
+	if (has_cookies) {
+		argv[n++] = L"--cookies";
+		argv[n++] = cookies;
+	}
+	argv[n++] = L"--";
+	argv[n++] = src_url;
+	argv[n] = NULL;
+
+	win_run_command(argv, &out);
+	free(out);
+
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", sub_dir);
+	h = FindFirstFileW(pat, &fd);
+	if (h != INVALID_HANDLE_VALUE) {
+		do {
+			wchar_t full[WIN_PATH_CAP];
+			const wchar_t *ext;
+
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", sub_dir,
+				   fd.cFileName);
+			ext = wcsrchr(fd.cFileName, L'.');
+			if (!ok && ext &&
+			    (_wcsicmp(ext, L".vtt") == 0 ||
+			     _wcsicmp(ext, L".srt") == 0))
+				ok = win_lyrics_convert_srt_to_lrc_ex(
+					full, track_fname, true);
+			DeleteFileW(full);
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+	RemoveDirectoryW(sub_dir);
+	return ok;
+}
+
+static bool try_fetch_netease(const wchar_t *query, const wchar_t *track_fname,
+			      int *out_lines)
+{
+	char *u8 = win_wide_to_utf8(query);
+	wchar_t enc[512];
+	wchar_t url[1024];
+	char *sjson = NULL;
+	const char *songs;
+	const char *arr;
+	const char *aend;
+	const char *p;
+	int tried = 0;
+	bool ok = false;
+
+	if (!u8 || !*u8) {
+		free(u8);
+		return false;
+	}
+	url_encode_utf8(u8, enc, 512);
+	free(u8);
+	_snwprintf(url, 1024,
+		   L"https://music.163.com/api/search/get/web"
+		   L"?s=%ls&type=1&limit=5", enc);
+	sjson = curl_https_get(url, L"https://music.163.com/", NULL);
+	if (!sjson)
+		return false;
+
+	songs = strstr(sjson, "\"songs\"");
+	arr = songs ? strchr(songs, '[') : NULL;
+	aend = arr ? match_bracket(arr, '[', ']') : NULL;
+	p = arr ? arr + 1 : NULL;
+	while (p && aend && p < aend && tried < 5) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+		double id_d = 0.0;
+		int64_t sid;
+		char *ljson;
+		const char *lrc_key;
+		const char *ly_key;
+
+		if (!obj || obj >= aend)
+			break;
+		oend = match_bracket(obj, '{', '}');
+		if (!oend || oend > aend)
+			break;
+		/* 取歌曲顶层 id：网易云 song 对象末尾包含 "id":<songId> */
+		if (json_find_num_in(obj, oend, "id", &id_d)) {
+			const char *scan = obj;
+
+			/* 跳过嵌套 album/artists 中的 id，取最后一个外层 id */
+			while (scan < oend) {
+				const char *hit = strstr(scan, "\"id\"");
+
+				if (!hit || hit >= oend)
+					break;
+				{
+					int depth = 0;
+					bool in_s = false;
+					const char *q;
+
+					for (q = obj; q < hit; ++q) {
+						if (in_s) {
+							if (*q == '\\' && q[1])
+								++q;
+							else if (*q == '"')
+								in_s = false;
+						} else if (*q == '"') {
+							in_s = true;
+						} else if (*q == '{' ||
+							   *q == '[') {
+							++depth;
+						} else if (*q == '}' ||
+							   *q == ']') {
+							--depth;
+						}
+					}
+					if (depth == 1) {
+						json_find_num_in(hit, oend,
+								 "id", &id_d);
+						break;
+					}
+				}
+				scan = hit + 4;
+			}
+		}
+		sid = (int64_t)id_d;
+		p = oend + 1;
+		if (sid <= 0)
+			continue;
+		++tried;
+
+		_snwprintf(url, 1024,
+			   L"https://music.163.com/api/song/lyric"
+			   L"?os=pc&id=%lld&lv=-1&kv=-1&tv=-1",
+			   (long long)sid);
+		ljson = curl_https_get(url, L"https://music.163.com/", NULL);
+		if (!ljson)
+			continue;
+		lrc_key = strstr(ljson, "\"lrc\"");
+		ly_key = lrc_key ? strstr(lrc_key, "\"lyric\"") : NULL;
+		if (ly_key) {
+			const char *q = ly_key + 7;
+
+			while (*q && (*q == ' ' || *q == ':' || *q == '\t'))
+				++q;
+			if (*q == '"') {
+				char *lrc = NULL;
+
+				if (decode_json_str_dyn(q, &lrc) && lrc) {
+					struct win_lyrics_doc check = { 0 };
+
+					if (parse_lrc_text(lrc, &check) &&
+					    check.count >= 3 &&
+					    write_managed_lrc_atomic(
+						    track_fname, lrc, true)) {
+						*out_lines = check.count;
+						ok = true;
+					}
+					win_lyrics_free(&check);
+					free(lrc);
+				}
+			}
+		}
+		free(ljson);
+		if (ok)
+			break;
+	}
+	free(sjson);
+	return ok;
+}
+
+static bool try_fetch_lrclib(const wchar_t *query, const wchar_t *track_fname,
+			     int *out_lines)
+{
+	char *u8 = win_wide_to_utf8(query);
+	wchar_t enc[512];
+	wchar_t url[1024];
+	char *json = NULL;
+	const char *p;
+	bool ok = false;
+
+	if (!u8 || !*u8) {
+		free(u8);
+		return false;
+	}
+	url_encode_utf8(u8, enc, 512);
+	free(u8);
+	_snwprintf(url, 1024, L"https://lrclib.net/api/search?q=%ls", enc);
+	json = curl_https_get(url, NULL, NULL);
+	if (!json)
+		return false;
+
+	p = json;
+	while (p && (p = strstr(p, "\"syncedLyrics\"")) != NULL) {
+		const char *q = p + 14;
+		char *lrc = NULL;
+
+		while (*q == ' ' || *q == ':' || *q == '\t')
+			++q;
+		if (*q == '"' && decode_json_str_dyn(q, &lrc) && lrc) {
+			struct win_lyrics_doc check = { 0 };
+
+			if (parse_lrc_text(lrc, &check) && check.count >= 3 &&
+			    write_managed_lrc_atomic(track_fname, lrc, true)) {
+				*out_lines = check.count;
+				ok = true;
+			}
+			win_lyrics_free(&check);
+			free(lrc);
+			if (ok)
+				break;
+		}
+		p += 14;
+	}
+	free(json);
+	return ok;
 }
 
 static DWORD WINAPI lyrics_fetch_worker(LPVOID arg)
@@ -707,42 +1775,75 @@ static DWORD WINAPI lyrics_fetch_worker(LPVOID arg)
 	struct fetch_job *job = arg;
 	struct win_lyrics_fetch_res *res = calloc(1, sizeof(*res));
 	wchar_t query[WIN_PATH_CAP];
-	wchar_t dst[WIN_PATH_CAP];
-	char *json = NULL;
-	char *lrc = NULL;
+	wchar_t src_url[1024] = { 0 };
+	wchar_t bvid[16] = { 0 };
+	int page = 1;
+	int lines = 0;
 	bool ok = false;
+	bool bili_needs_cookie = false;
+	const wchar_t *source_label = NULL;
 
 	if (!res)
 		goto out;
 	_snwprintf(res->track_fname, WIN_PATH_CAP, L"%ls", job->track_fname);
 	res->track_fname[WIN_PATH_CAP - 1] = L'\0';
-
 	clean_query_title(job->title, query, WIN_PATH_CAP);
-	json = http_get_lrclib(query);
-	if (json && extract_json_synced_lyrics(json, &lrc) && lrc &&
-	    managed_lrc_path(job->track_fname, dst, WIN_PATH_CAP)) {
-		wchar_t tmp[WIN_PATH_CAP];
-		FILE *fp;
 
-		_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", dst);
-		tmp[WIN_PATH_CAP - 1] = L'\0';
-		fp = _wfopen(tmp, L"wb");
-		if (fp) {
-			fwrite(lrc, 1, strlen(lrc), fp);
-			fclose(fp);
-			if (MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING))
-				ok = true;
-			else
-				DeleteFileW(tmp);
+	/* 1. 优先尝试曲目来源视频的平台字幕（B 站 CC / YouTube 字幕） */
+	if (win_lyrics_get_source(job->track_fname, src_url, 1024)) {
+		if (extract_bvid_from_url(src_url, bvid, &page)) {
+			ok = try_fetch_bili_sub_by_bvid(
+				bvid, page, job->track_fname,
+				&bili_needs_cookie);
+		} else {
+			ok = try_fetch_yt_sub_by_url(src_url, job->track_fname);
 		}
+		if (ok)
+			source_label = L"视频字幕";
+	} else {
+		/* 2. 兼容 1.3.0 旧版导入曲目：无来源记录时尝试按标题检索 B 站字幕 */
+		ok = try_fetch_bili_sub_by_search(query, job->track_fname,
+						  &bili_needs_cookie);
+		if (ok)
+			source_label = L"视频字幕";
 	}
-	free(lrc);
-	free(json);
+
+	/* 3. 网易云音乐公开同步歌词接口（中文/日文/游戏原声/翻唱高命中） */
+	if (!ok && try_fetch_netease(query, job->track_fname, &lines)) {
+		ok = true;
+		source_label = L"网易云音乐";
+	}
+	if (!ok && _wcsicmp(query, job->title) != 0 &&
+	    try_fetch_netease(job->title, job->track_fname, &lines)) {
+		ok = true;
+		source_label = L"网易云音乐";
+	}
+
+	/* 4. 回退 LRCLIB 国际公开同步歌词库 */
+	if (!ok && try_fetch_lrclib(query, job->track_fname, &lines)) {
+		ok = true;
+		source_label = L"LRCLIB";
+	}
 
 	res->ok = ok;
-	_snwprintf(res->message, 256, L"%ls",
-		   ok ? L"已匹配到同步歌词"
-		      : L"未匹配到在线歌词（纯音乐或小众曲目可手动导入 .lrc）");
+	if (ok) {
+		if (lines > 0)
+			_snwprintf(res->message, 256,
+				   L"已匹配同步歌词（%ls，%d 句）",
+				   source_label ? source_label : L"在线",
+				   lines);
+		else
+			_snwprintf(res->message, 256,
+				   L"已匹配同步歌词（%ls）",
+				   source_label ? source_label : L"视频字幕");
+	} else if (bili_needs_cookie) {
+		_snwprintf(res->message, 256,
+			   L"该 B 站视频含 CC 字幕，请先在设置中导入 B 站 "
+			   L"cookies.txt 后重试，或手动导入 .lrc");
+	} else {
+		_snwprintf(res->message, 256,
+			   L"未匹配到同步歌词（纯音乐或小众曲目可手动导入 .lrc）");
+	}
 	res->message[255] = L'\0';
 	if (!PostMessageW(job->hwnd, WM_APP_LYRICS_FETCH_DONE,
 			  (WPARAM)(ok ? 1 : 0), (LPARAM)res))

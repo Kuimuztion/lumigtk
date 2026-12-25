@@ -44,8 +44,12 @@ try {
 
         Copy-Item -LiteralPath $exe.FullName `
                 -Destination (Join-Path $distDir "lumigtk.exe") -Force
-        Copy-Item -LiteralPath (Join-Path $root "LICENSE") `
-                -Destination $distDir -Force
+        $licPath = Join-Path $root "..\LICENSE"
+        if (-not (Test-Path -LiteralPath $licPath)) {
+                $licPath = Join-Path $root "LICENSE"
+        }
+        Copy-Item -LiteralPath $licPath `
+                -Destination (Join-Path $distDir "LICENSE") -Force
         Copy-Item -LiteralPath (Join-Path $root "README.md") `
                 -Destination $distDir -Force
 

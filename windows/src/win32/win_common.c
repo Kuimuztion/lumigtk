@@ -1230,30 +1230,107 @@ static uint64_t measure_dir_bytes(const wchar_t *dir)
 	return total;
 }
 
+static bool is_leftover_tmp_name(const wchar_t *name)
+{
+	size_t len;
+
+	if (!name || !*name)
+		return false;
+	len = wcslen(name);
+	if (len >= 4 && _wcsicmp(name + len - 4, L".tmp") == 0)
+		return true;
+	return wcsstr(name, L".tmp-") != NULL;
+}
+
+static uint64_t scan_dir_tmp_files(const wchar_t *dir, bool remove_files)
+{
+	wchar_t pat[WIN_PATH_CAP];
+	wchar_t child[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE h;
+	uint64_t bytes = 0;
+
+	if (!dir || !*dir)
+		return 0;
+	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	pat[WIN_PATH_CAP - 1] = L'\0';
+	h = FindFirstFileW(pat, &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return 0;
+	do {
+		uint64_t sz;
+
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			continue;
+		if (!is_leftover_tmp_name(fd.cFileName))
+			continue;
+		sz = ((uint64_t)fd.nFileSizeHigh << 32) |
+		     (uint64_t)fd.nFileSizeLow;
+		if (!remove_files) {
+			bytes += sz;
+			continue;
+		}
+		_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
+		child[WIN_PATH_CAP - 1] = L'\0';
+		if (DeleteFileW(child))
+			bytes += sz;
+	} while (FindNextFileW(h, &fd));
+	FindClose(h);
+	return bytes;
+}
+
 uint64_t win_temp_cache_bytes(void)
 {
 	wchar_t root[WIN_PATH_CAP];
 	wchar_t app_tmp[WIN_PATH_CAP];
+	wchar_t cfg[WIN_PATH_CAP];
+	wchar_t aud[WIN_PATH_CAP];
+	wchar_t lyr[WIN_PATH_CAP];
+	uint64_t total = 0;
 
-	if (!get_tmp_root(root, WIN_PATH_CAP))
-		return 0;
-	_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls", root, WIN_APP_NAME);
-	app_tmp[WIN_PATH_CAP - 1] = L'\0';
-	if (!win_file_exists(app_tmp))
-		return 0;
-	return measure_dir_bytes(app_tmp);
+	if (get_tmp_root(root, WIN_PATH_CAP)) {
+		_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
+			   root, WIN_APP_NAME);
+		app_tmp[WIN_PATH_CAP - 1] = L'\0';
+		if (win_file_exists(app_tmp))
+			total += measure_dir_bytes(app_tmp);
+	}
+	if (win_config_dir(cfg, WIN_PATH_CAP)) {
+		total += scan_dir_tmp_files(cfg, false);
+		_snwprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
+		lyr[WIN_PATH_CAP - 1] = L'\0';
+		if (win_file_exists(lyr))
+			total += scan_dir_tmp_files(lyr, false);
+	}
+	if (win_audio_dir(aud, WIN_PATH_CAP))
+		total += scan_dir_tmp_files(aud, false);
+	return total;
 }
 
 uint64_t win_clear_temp_cache(void)
 {
 	wchar_t root[WIN_PATH_CAP];
 	wchar_t app_tmp[WIN_PATH_CAP];
+	wchar_t cfg[WIN_PATH_CAP];
+	wchar_t aud[WIN_PATH_CAP];
+	wchar_t lyr[WIN_PATH_CAP];
+	uint64_t freed = 0;
 
-	if (!get_tmp_root(root, WIN_PATH_CAP))
-		return 0;
-	_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls", root, WIN_APP_NAME);
-	app_tmp[WIN_PATH_CAP - 1] = L'\0';
-	if (!win_file_exists(app_tmp))
-		return 0;
-	return delete_dir_contents(app_tmp, false);
+	if (get_tmp_root(root, WIN_PATH_CAP)) {
+		_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
+			   root, WIN_APP_NAME);
+		app_tmp[WIN_PATH_CAP - 1] = L'\0';
+		if (win_file_exists(app_tmp))
+			freed += delete_dir_contents(app_tmp, false);
+	}
+	if (win_config_dir(cfg, WIN_PATH_CAP)) {
+		freed += scan_dir_tmp_files(cfg, true);
+		_snwprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
+		lyr[WIN_PATH_CAP - 1] = L'\0';
+		if (win_file_exists(lyr))
+			freed += scan_dir_tmp_files(lyr, true);
+	}
+	if (win_audio_dir(aud, WIN_PATH_CAP))
+		freed += scan_dir_tmp_files(aud, true);
+	return freed;
 }

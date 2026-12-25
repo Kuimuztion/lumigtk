@@ -21,9 +21,9 @@
 #include "win_messages.h"
 
 #define COVERS_HEADER_LINE	"# lumigtk-covers v1"
-#define COVER_SAVE_DIM		1280
-#define COVER_DISPLAY_DIM	400
-#define BLUR_GRID_DIM		320
+#define COVER_SAVE_DIM		1024
+#define COVER_DISPLAY_DIM	384
+#define BLUR_GRID_DIM		192
 #define BLUR_RADIUS		4
 
 struct cover_rec {
@@ -92,21 +92,6 @@ static bool index_file_path(wchar_t *out, size_t cap)
 		return false;
 	n = _snwprintf(out, cap, L"%ls\\covers.tsv", base);
 	return n > 0 && (size_t)n < cap;
-}
-
-static uint64_t fnv1a_wide_ci(const wchar_t *s)
-{
-	uint64_t h = 1469598103934665603ULL;
-
-	while (s && *s) {
-		wchar_t c = *s++;
-
-		if (c >= L'A' && c <= L'Z')
-			c = (wchar_t)(c - L'A' + L'a');
-		h ^= (uint64_t)(unsigned short)c;
-		h *= 1099511628211ULL;
-	}
-	return h;
 }
 
 static int table_find(const struct cover_table *t, const wchar_t *fname)
@@ -426,11 +411,294 @@ out_wic:
 	return ok;
 }
 
+static uint32_t sha_rotr(uint32_t x, unsigned int n)
+{
+	return (x >> n) | (x << (32U - n));
+}
+
+struct sha256_ctx {
+	uint32_t	st[8];
+	uint64_t	bits;
+	uint8_t		buf[64];
+	size_t		len;
+};
+
+static const uint32_t sha256_k[64] = {
+	0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+	0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+	0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+	0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+	0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+	0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+	0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+	0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+	0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+	0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+	0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+	0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+	0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+	0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+	0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+	0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+};
+
+static void sha256_init(struct sha256_ctx *c)
+{
+	c->st[0] = 0x6a09e667U;
+	c->st[1] = 0xbb67ae85U;
+	c->st[2] = 0x3c6ef372U;
+	c->st[3] = 0xa54ff53aU;
+	c->st[4] = 0x510e527fU;
+	c->st[5] = 0x9b05688cU;
+	c->st[6] = 0x1f83d9abU;
+	c->st[7] = 0x5be0cd19U;
+	c->bits = 0;
+	c->len = 0;
+}
+
+static void sha256_block(struct sha256_ctx *c, const uint8_t b[64])
+{
+	uint32_t w[64];
+	uint32_t a, bb, cc, d, e, f, g, h;
+	int i;
+
+	for (i = 0; i < 16; ++i) {
+		w[i] = ((uint32_t)b[i * 4] << 24) |
+		       ((uint32_t)b[i * 4 + 1] << 16) |
+		       ((uint32_t)b[i * 4 + 2] << 8) |
+		       (uint32_t)b[i * 4 + 3];
+	}
+	for (i = 16; i < 64; ++i) {
+		uint32_t s0 = sha_rotr(w[i - 15], 7) ^
+			      sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+		uint32_t s1 = sha_rotr(w[i - 2], 17) ^
+			      sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+	}
+	a = c->st[0];
+	bb = c->st[1];
+	cc = c->st[2];
+	d = c->st[3];
+	e = c->st[4];
+	f = c->st[5];
+	g = c->st[6];
+	h = c->st[7];
+	for (i = 0; i < 64; ++i) {
+		uint32_t s1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+		uint32_t ch = (e & f) ^ ((~e) & g);
+		uint32_t t1 = h + s1 + ch + sha256_k[i] + w[i];
+		uint32_t s0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+		uint32_t maj = (a & bb) ^ (a & cc) ^ (bb & cc);
+		uint32_t t2 = s0 + maj;
+
+		h = g;
+		g = f;
+		f = e;
+		e = d + t1;
+		d = cc;
+		cc = bb;
+		bb = a;
+		a = t1 + t2;
+	}
+	c->st[0] += a;
+	c->st[1] += bb;
+	c->st[2] += cc;
+	c->st[3] += d;
+	c->st[4] += e;
+	c->st[5] += f;
+	c->st[6] += g;
+	c->st[7] += h;
+}
+
+static void sha256_update(struct sha256_ctx *c, const uint8_t *p, size_t n)
+{
+	while (n > 0) {
+		size_t take = 64 - c->len;
+
+		if (take > n)
+			take = n;
+		memcpy(c->buf + c->len, p, take);
+		c->len += take;
+		c->bits += (uint64_t)take * 8ULL;
+		p += take;
+		n -= take;
+		if (c->len == 64) {
+			sha256_block(c, c->buf);
+			c->len = 0;
+		}
+	}
+}
+
+static void sha256_final(struct sha256_ctx *c, uint8_t out[32])
+{
+	uint64_t bits = c->bits;
+	int i;
+
+	c->buf[c->len++] = 0x80;
+	if (c->len > 56) {
+		while (c->len < 64)
+			c->buf[c->len++] = 0;
+		sha256_block(c, c->buf);
+		c->len = 0;
+	}
+	while (c->len < 56)
+		c->buf[c->len++] = 0;
+	for (i = 0; i < 8; ++i)
+		c->buf[56 + i] = (uint8_t)(bits >> (56 - i * 8));
+	sha256_block(c, c->buf);
+	for (i = 0; i < 8; ++i) {
+		out[i * 4] = (uint8_t)(c->st[i] >> 24);
+		out[i * 4 + 1] = (uint8_t)(c->st[i] >> 16);
+		out[i * 4 + 2] = (uint8_t)(c->st[i] >> 8);
+		out[i * 4 + 3] = (uint8_t)c->st[i];
+	}
+}
+
+bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33])
+{
+	static const wchar_t hex[] = L"0123456789abcdef";
+	FILE *fp;
+	uint8_t buf[8192];
+	uint8_t dig[32];
+	struct sha256_ctx ctx;
+	size_t n;
+	size_t total = 0;
+	int i;
+
+	if (!path || !*path || !out_hex)
+		return false;
+	out_hex[0] = L'\0';
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return false;
+	sha256_init(&ctx);
+	while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+		total += n;
+		if (total > 64U * 1024U * 1024U) {
+			fclose(fp);
+			return false;
+		}
+		sha256_update(&ctx, buf, n);
+	}
+	fclose(fp);
+	if (total == 0)
+		return false;
+	sha256_final(&ctx, dig);
+	for (i = 0; i < 16; ++i) {
+		out_hex[i * 2] = hex[dig[i] >> 4];
+		out_hex[i * 2 + 1] = hex[dig[i] & 0x0FU];
+	}
+	out_hex[32] = L'\0';
+	return true;
+}
+
+static void dedup_and_prune_locked(bool prune_missing_audio)
+{
+	wchar_t cdir[WIN_PATH_CAP];
+	wchar_t adir[WIN_PATH_CAP];
+	bool has_adir;
+	bool dirty = false;
+	int i;
+
+	if (!win_covers_dir(cdir, WIN_PATH_CAP))
+		return;
+	has_adir = prune_missing_audio && win_audio_dir(adir, WIN_PATH_CAP);
+
+	for (i = g_cov_cache.count - 1; i >= 0; --i) {
+		struct cover_rec *r = &g_cov_cache.items[i];
+		wchar_t *slot;
+		wchar_t old_name[256];
+		wchar_t old_full[WIN_PATH_CAP];
+		wchar_t hex[33];
+		wchar_t canon[256];
+		wchar_t canon_full[WIN_PATH_CAP];
+
+		if (has_adir) {
+			wchar_t afull[WIN_PATH_CAP];
+
+			_snwprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
+				   adir, r->track_fname);
+			afull[WIN_PATH_CAP - 1] = L'\0';
+			if (!win_is_regular_file(afull)) {
+				wchar_t oa[256];
+				wchar_t oc[256];
+
+				_snwprintf(oa, 256, L"%ls", r->auto_file);
+				_snwprintf(oc, 256, L"%ls", r->custom_file);
+				table_remove_idx(&g_cov_cache, i);
+				delete_cover_file_if_unused(&g_cov_cache,
+							    oa, -1);
+				delete_cover_file_if_unused(&g_cov_cache,
+							    oc, -1);
+				dirty = true;
+				continue;
+			}
+		}
+
+		if (r->custom_file[0] && r->auto_file[0]) {
+			wchar_t oa[256];
+
+			_snwprintf(oa, 256, L"%ls", r->auto_file);
+			r->auto_file[0] = L'\0';
+			delete_cover_file_if_unused(&g_cov_cache, oa, -1);
+			dirty = true;
+		}
+
+		slot = r->custom_file[0] ? r->custom_file : r->auto_file;
+		if (!slot[0] || !win_is_safe_basename(slot))
+			continue;
+		if (_wcsnicmp(slot, L"img_", 4) == 0 && wcslen(slot) == 40)
+			continue;
+
+		_snwprintf(old_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, slot);
+		old_full[WIN_PATH_CAP - 1] = L'\0';
+		if (!win_covers_sha256_file_hex(old_full, hex))
+			continue;
+		_snwprintf(canon, 256, L"img_%ls.jpg", hex);
+		canon[255] = L'\0';
+		_snwprintf(canon_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, canon);
+		canon_full[WIN_PATH_CAP - 1] = L'\0';
+
+		if (!win_is_regular_file(canon_full)) {
+			if (!MoveFileExW(old_full, canon_full,
+					 MOVEFILE_REPLACE_EXISTING)) {
+				if (!CopyFileW(old_full, canon_full, FALSE))
+					continue;
+			}
+		}
+		_snwprintf(old_name, 256, L"%ls", slot);
+		old_name[255] = L'\0';
+		_snwprintf(slot, 256, L"%ls", canon);
+		dirty = true;
+		if (_wcsicmp(old_name, canon) != 0) {
+			int j;
+
+			for (j = 0; j < g_cov_cache.count; ++j) {
+				if (_wcsicmp(g_cov_cache.items[j].custom_file,
+					     old_name) == 0)
+					_snwprintf(g_cov_cache.items[j]
+							   .custom_file,
+						   256, L"%ls", canon);
+				if (_wcsicmp(g_cov_cache.items[j].auto_file,
+					     old_name) == 0)
+					_snwprintf(g_cov_cache.items[j]
+							   .auto_file,
+						   256, L"%ls", canon);
+			}
+			delete_cover_file_if_unused(&g_cov_cache, old_name, -1);
+		}
+	}
+	if (dirty)
+		table_save_locked(&g_cov_cache);
+}
+
 static void ensure_cache_locked(void)
 {
 	if (!g_cov_cache_loaded) {
 		table_load_locked(&g_cov_cache);
 		g_cov_cache_loaded = true;
+		dedup_and_prune_locked(false);
 	}
 }
 
@@ -486,31 +754,53 @@ static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
 			bool is_custom)
 {
 	wchar_t cdir[WIN_PATH_CAP];
+	wchar_t tmp_path[WIN_PATH_CAP];
+	wchar_t hex[33];
 	wchar_t fname[256];
 	wchar_t dst[WIN_PATH_CAP];
 	wchar_t old_file[256] = { 0 };
 	wchar_t old_auto[256] = { 0 };
 	struct cover_rec *r;
-	uint64_t h;
+	static volatile LONG cov_seq;
 
 	if (!track_fname || !*track_fname || !src_image || !*src_image)
 		return false;
 	if (!win_covers_dir(cdir, WIN_PATH_CAP))
 		return false;
 
-	static volatile LONG cov_seq;
-	h = fnv1a_wide_ci(track_fname);
-	_snwprintf(fname, 256, L"%ls_%016llx_%08lx_%ld.jpg",
-		   is_custom ? L"custom" : L"auto",
-		   (unsigned long long)h,
-		   (unsigned long)GetTickCount(),
+	if (!is_custom) {
+		wchar_t existing[WIN_PATH_CAP];
+		bool cur_custom = false;
+
+		if (win_covers_get_path(track_fname, existing, WIN_PATH_CAP,
+					&cur_custom) && cur_custom)
+			return true;
+	}
+
+	_snwprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.cov_%08lx_%ld.tmp",
+		   cdir, (unsigned long)GetCurrentProcessId(),
 		   (long)InterlockedIncrement(&cov_seq));
+	tmp_path[WIN_PATH_CAP - 1] = L'\0';
+
+	if (!win_covers_save_image(src_image, tmp_path, COVER_SAVE_DIM))
+		return false;
+	if (!win_covers_sha256_file_hex(tmp_path, hex)) {
+		DeleteFileW(tmp_path);
+		return false;
+	}
+
+	/* 基于内容 SHA-256 去重：多首歌共用同一封面图时磁盘仅存一份 */
+	_snwprintf(fname, 256, L"img_%ls.jpg", hex);
 	fname[255] = L'\0';
 	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", cdir, fname);
 	dst[WIN_PATH_CAP - 1] = L'\0';
 
-	if (!win_covers_save_image(src_image, dst, COVER_SAVE_DIM))
+	if (win_is_regular_file(dst)) {
+		DeleteFileW(tmp_path);
+	} else if (!MoveFileExW(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp_path);
 		return false;
+	}
 
 	lock_cov();
 	ensure_cache_locked();
@@ -618,7 +908,8 @@ void win_covers_on_delete(const wchar_t *track_fname)
 }
 
 static bool file_is_active_cover_locked(const struct cover_table *t,
-					const wchar_t *fname)
+					const wchar_t *fname,
+					const wchar_t *adir)
 {
 	int i;
 
@@ -630,8 +921,18 @@ static bool file_is_active_cover_locked(const struct cover_table *t,
 				     ? t->items[i].custom_file
 				     : t->items[i].auto_file;
 
-		if (act[0] && _wcsicmp(act, fname) == 0)
-			return true;
+		if (!act[0] || _wcsicmp(act, fname) != 0)
+			continue;
+		if (adir && *adir) {
+			wchar_t afull[WIN_PATH_CAP];
+
+			_snwprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
+				   adir, t->items[i].track_fname);
+			afull[WIN_PATH_CAP - 1] = L'\0';
+			if (!win_is_regular_file(afull))
+				continue;
+		}
+		return true;
 	}
 	return false;
 }
@@ -639,31 +940,22 @@ static bool file_is_active_cover_locked(const struct cover_table *t,
 static uint64_t scan_orphan_covers(bool remove_files)
 {
 	wchar_t cdir[WIN_PATH_CAP];
+	wchar_t adir[WIN_PATH_CAP] = { 0 };
 	wchar_t pat[WIN_PATH_CAP];
 	WIN32_FIND_DATAW fd;
 	HANDLE h;
 	uint64_t bytes = 0;
-	bool tsv_dirty = false;
-	int i;
 
 	if (!win_covers_dir(cdir, WIN_PATH_CAP))
 		return 0;
+	win_audio_dir(adir, WIN_PATH_CAP);
 	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", cdir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 
 	lock_cov();
 	ensure_cache_locked();
-	if (remove_files) {
-		for (i = 0; i < g_cov_cache.count; ++i) {
-			if (g_cov_cache.items[i].custom_file[0] &&
-			    g_cov_cache.items[i].auto_file[0]) {
-				g_cov_cache.items[i].auto_file[0] = L'\0';
-				tsv_dirty = true;
-			}
-		}
-		if (tsv_dirty)
-			table_save_locked(&g_cov_cache);
-	}
+	if (remove_files)
+		dedup_and_prune_locked(true);
 
 	h = FindFirstFileW(pat, &fd);
 	if (h != INVALID_HANDLE_VALUE) {
@@ -674,7 +966,7 @@ static uint64_t scan_orphan_covers(bool remove_files)
 			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 				continue;
 			if (file_is_active_cover_locked(&g_cov_cache,
-							fd.cFileName))
+							fd.cFileName, adir))
 				continue;
 			fsz = ((uint64_t)fd.nFileSizeHigh << 32) |
 			      (uint64_t)fd.nFileSizeLow;

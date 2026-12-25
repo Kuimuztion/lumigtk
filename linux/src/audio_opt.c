@@ -173,6 +173,8 @@ bool audio_opt_encode_m4a(const char *src_path, const char *dst_path,
 	argv[n++] = "-hide_banner";
 	argv[n++] = "-loglevel";
 	argv[n++] = "error";
+	argv[n++] = "-threads";
+	argv[n++] = "2";
 	argv[n++] = "-y";
 	if (start_sec > 0.0) {
 		g_ascii_formatd(ss_buf, sizeof(ss_buf), "%.3f", start_sec);

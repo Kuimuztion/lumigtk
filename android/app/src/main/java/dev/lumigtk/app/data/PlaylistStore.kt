@@ -145,7 +145,7 @@ class PlaylistStore(private val context: Context) {
                 val updated = current.filterNot { it.id == id }
                 savePlaylists(updated)
                 if (victim != null && victim.coverPath.isNotEmpty()) {
-                        deleteOwnedImage(victim.coverPath)
+                        deleteOwnedImageIfUnused(victim.coverPath, updated)
                 }
                 return updated
         }
@@ -156,7 +156,7 @@ class PlaylistStore(private val context: Context) {
                 uri: Uri,
         ): List<PlaylistItem>? {
                 val target = current.firstOrNull { it.id == id } ?: return null
-                val dst = saveUriImage(uri, "pl_$id", maxDim = 640)
+                val dst = saveUriImageDedup(uri, "pl", maxDim = 640)
                         ?: return null
                 val oldPath = target.coverPath
                 val updated = current.map {
@@ -165,7 +165,7 @@ class PlaylistStore(private val context: Context) {
                 }
                 savePlaylists(updated)
                 if (oldPath.isNotEmpty() && oldPath != dst.absolutePath) {
-                        deleteOwnedImage(oldPath)
+                        deleteOwnedImageIfUnused(oldPath, updated)
                 }
                 return updated
         }
@@ -309,14 +309,14 @@ class PlaylistStore(private val context: Context) {
                 kind: HomeCardKind,
                 uri: Uri,
         ): Map<HomeCardKind, String>? {
-                val dst = saveUriImage(uri, "home_${kind.id}", maxDim = 960)
+                val dst = saveUriImageDedup(uri, "home", maxDim = 960)
                         ?: return null
                 val old = current[kind].orEmpty()
                 val next = current.toMutableMap()
                 next[kind] = dst.absolutePath
                 saveHomeCovers(next)
                 if (old.isNotEmpty() && old != dst.absolutePath) {
-                        deleteOwnedImage(old)
+                        deleteOwnedImageIfUnused(old)
                 }
                 return next
         }
@@ -329,13 +329,31 @@ class PlaylistStore(private val context: Context) {
                 val next = current.toMutableMap()
                 next.remove(kind)
                 saveHomeCovers(next)
-                deleteOwnedImage(old)
+                deleteOwnedImageIfUnused(old)
                 return Pair(next, true)
         }
 
-        private fun deleteOwnedImage(path: String) {
+        private fun deleteOwnedImageIfUnused(
+                path: String,
+                playlistsOverride: List<PlaylistItem>? = null,
+        ) {
                 val target = File(path)
-                if (SafeFileOps.isWithinDir(playlistsDir(), target)) {
+                if (!SafeFileOps.isWithinDir(playlistsDir(), target)) {
+                        return
+                }
+                val live = HashSet<String>()
+                val pls = playlistsOverride ?: loadPlaylists()
+                for (pl in pls) {
+                        if (pl.coverPath.isNotEmpty()) {
+                                live.add(File(pl.coverPath).name)
+                        }
+                }
+                for (hp in loadHomeCovers().values) {
+                        if (hp.isNotEmpty()) {
+                                live.add(File(hp).name)
+                        }
+                }
+                if (target.name !in live) {
                         target.delete()
                 }
         }
@@ -453,14 +471,14 @@ class PlaylistStore(private val context: Context) {
                 return set
         }
 
-        private fun saveUriImage(
+        private fun saveUriImageDedup(
                 uri: Uri,
                 prefix: String,
                 maxDim: Int,
         ): File? {
                 val id = UUID.randomUUID().toString().replace("-", "").take(8)
                 val tmp = File(context.cacheDir, "pl_src_$id.tmp")
-                val dst = File(playlistsDir(), "${prefix}_$id.jpg")
+                val tmpOut = File(playlistsDir(), ".${prefix}_$id.tmp")
                 return try {
                         val copied = context.contentResolver
                                 .openInputStream(uri)
@@ -493,7 +511,7 @@ class PlaylistStore(private val context: Context) {
                                 },
                         ) ?: return null
                         val finalBmp = scaleDownIfNeeded(bmp, maxDim)
-                        dst.outputStream().use { out ->
+                        tmpOut.outputStream().use { out ->
                                 finalBmp.compress(
                                         Bitmap.CompressFormat.JPEG,
                                         88,
@@ -504,9 +522,28 @@ class PlaylistStore(private val context: Context) {
                                 finalBmp.recycle()
                         }
                         bmp.recycle()
-                        if (dst.isFile && dst.length() > 0L) dst else null
+                        if (!tmpOut.isFile || tmpOut.length() <= 0L) {
+                                tmpOut.delete()
+                                return null
+                        }
+                        val hex = SafeFileOps.sha256ShortHex(tmpOut)
+                        if (hex == null) {
+                                tmpOut.delete()
+                                return null
+                        }
+                        val dst = File(playlistsDir(), "${prefix}_$hex.jpg")
+                        if (dst.isFile && dst.length() > 0L) {
+                                tmpOut.delete()
+                                dst
+                        } else if (tmpOut.renameTo(dst)) {
+                                dst
+                        } else {
+                                tmpOut.copyTo(dst, overwrite = true)
+                                tmpOut.delete()
+                                if (dst.isFile && dst.length() > 0L) dst else null
+                        }
                 } catch (_: Throwable) {
-                        dst.delete()
+                        tmpOut.delete()
                         null
                 } finally {
                         tmp.delete()

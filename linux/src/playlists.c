@@ -184,22 +184,45 @@ bool playlists_rename(struct playlist_store *st, int idx, const char *name)
 	return playlists_save(st);
 }
 
+static bool pl_cover_used_elsewhere(const struct playlist_store *st,
+				    const char *cover_file, int skip_idx)
+{
+	guint i;
+
+	if (!st || !st->items || !cover_file || !*cover_file)
+		return false;
+	for (i = 0; i < st->items->len; ++i) {
+		const struct playlist_item *pl;
+
+		if ((int)i == skip_idx)
+			continue;
+		pl = g_ptr_array_index(st->items, i);
+		if (pl->cover_file && strcmp(pl->cover_file, cover_file) == 0)
+			return true;
+	}
+	return false;
+}
+
 bool playlists_delete(struct playlist_store *st, int idx)
 {
 	struct playlist_item *pl;
+	char *old_cov;
 
 	if (!st || idx < 0 || idx >= (int)st->items->len)
 		return false;
 	pl = g_ptr_array_index(st->items, idx);
-	if (is_safe_basename(pl->cover_file)) {
+	old_cov = g_strdup(pl->cover_file);
+	g_ptr_array_remove_index(st->items, (guint)idx);
+	if (is_safe_basename(old_cov) &&
+	    !pl_cover_used_elsewhere(st, old_cov, -1)) {
 		char *dir = playlists_dir();
-		char *full = g_build_filename(dir, pl->cover_file, NULL);
+		char *full = g_build_filename(dir, old_cov, NULL);
 
 		g_unlink(full);
 		g_free(full);
 		g_free(dir);
 	}
-	g_ptr_array_remove_index(st->items, (guint)idx);
+	g_free(old_cov);
 	return playlists_save(st);
 }
 
@@ -208,6 +231,9 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 {
 	struct playlist_item *pl;
 	char *dir;
+	char *tmp_name;
+	char *tmp_path;
+	char *hex;
 	char *new_file;
 	char *dst;
 
@@ -215,16 +241,40 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 		return false;
 	pl = g_ptr_array_index(st->items, idx);
 	dir = playlists_dir();
-	new_file = g_strdup_printf("pl_%s_%08x.jpg", pl->id, g_random_int());
+	tmp_name = g_strdup_printf(".pl_%08x.tmp", g_random_int());
+	tmp_path = g_build_filename(dir, tmp_name, NULL);
+	g_free(tmp_name);
+	if (!covers_save_scaled_jpeg(src_image, tmp_path, 640, true)) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
+		g_free(dir);
+		return false;
+	}
+	hex = covers_sha256_file_hex(tmp_path);
+	if (!hex) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
+		g_free(dir);
+		return false;
+	}
+	/* 歌单封面按内容 SHA-256 去重：多个歌单共用同一封面仅存一份 */
+	new_file = g_strdup_printf("pl_%s.jpg", hex);
+	g_free(hex);
 	dst = g_build_filename(dir, new_file, NULL);
-	if (!covers_save_scaled_jpeg(src_image, dst, 640, true)) {
-		g_unlink(dst);
+	if (g_file_test(dst, G_FILE_TEST_IS_REGULAR)) {
+		g_unlink(tmp_path);
+	} else if (!move_or_copy_replace(tmp_path, dst)) {
+		g_unlink(tmp_path);
+		g_free(tmp_path);
 		g_free(dst);
 		g_free(new_file);
 		g_free(dir);
 		return false;
 	}
-	if (is_safe_basename(pl->cover_file)) {
+	g_free(tmp_path);
+	if (is_safe_basename(pl->cover_file) &&
+	    strcmp(pl->cover_file, new_file) != 0 &&
+	    !pl_cover_used_elsewhere(st, pl->cover_file, idx)) {
 		char *old = g_build_filename(dir, pl->cover_file, NULL);
 
 		g_unlink(old);
