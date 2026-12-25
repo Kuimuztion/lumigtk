@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<full-backup-content>
+  <!-- 禁止将敏感登录态 cookies.txt 随云端或 ADB 备份外泄 -->
+  <exclude domain="file" path="cookies.txt" />
+  <exclude domain="file" path="cookies.txt.tmp" />
+</full-backup-content>

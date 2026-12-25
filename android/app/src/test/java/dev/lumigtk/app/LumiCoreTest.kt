@@ -1,0 +1,464 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+package dev.lumigtk.app
+
+import androidx.compose.ui.geometry.Offset
+import dev.lumigtk.app.data.AudioOptimizer
+import dev.lumigtk.app.data.SafeFileOps
+import dev.lumigtk.app.data.TrackLibrary
+import dev.lumigtk.app.importer.VideoImporter
+import dev.lumigtk.app.model.LumiSettings
+import dev.lumigtk.app.model.PlayMode
+import dev.lumigtk.app.model.RgbColor
+import dev.lumigtk.app.model.TrackItem
+import dev.lumigtk.app.player.QueueNavigator
+import dev.lumigtk.app.theme.MonetEngine
+import dev.lumigtk.app.ui.clampPolarWrap
+import dev.lumigtk.app.ui.formatCacheSize
+import dev.lumigtk.app.ui.hsvToRgb
+import dev.lumigtk.app.ui.parseHexColor
+import dev.lumigtk.app.ui.rawAngleFraction
+import dev.lumigtk.app.ui.rgbToHex
+import dev.lumigtk.app.ui.rgbToHsv
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.File
+import kotlin.random.Random
+
+/**
+ * LumiGTK 核心逻辑单元测试：
+ * Monet OKLCH WCAG AA、纯随机遍历、单曲续播、自定义排序、色盘转换与链接清洗。
+ */
+class LumiCoreTest {
+        @Test
+        fun monetPalettePassesWcagAaAcrossSeedsAndModes() {
+                val seeds = MonetEngine.presets + listOf(
+                        RgbColor(251, 114, 153),
+                        RgbColor(255, 224, 64),
+                )
+                for (seed in seeds) {
+                        for (dark in listOf(false, true)) {
+                                val pal = MonetEngine.computePalette(
+                                        LumiSettings(
+                                                darkMode = dark,
+                                                seedColor = seed,
+                                        ),
+                                )
+                                assertTrue(
+                                        MonetEngine.contrastRatio(
+                                                pal.onPrimary,
+                                                pal.primary,
+                                        ) >= 4.5,
+                                )
+                                assertTrue(
+                                        MonetEngine.contrastRatio(
+                                                pal.onPrimaryContainer,
+                                                pal.primaryContainer,
+                                        ) >= 4.5,
+                                )
+                                assertTrue(
+                                        MonetEngine.contrastRatio(
+                                                pal.onSecondaryContainer,
+                                                pal.secondaryContainer,
+                                        ) >= 4.5,
+                                )
+                                assertTrue(
+                                        MonetEngine.contrastRatio(
+                                                pal.onSurface,
+                                                pal.surface,
+                                        ) >= 4.5,
+                                )
+                                assertTrue(
+                                        MonetEngine.contrastRatio(
+                                                pal.onSurfaceVariant,
+                                                pal.surface,
+                                        ) >= 4.5,
+                                )
+                        }
+                }
+        }
+
+        @Test
+        fun shufflePerformsPureRandomTraversalWithoutFixedCycle() {
+                val tracks = (1..5).map { i ->
+                        TrackItem("/audio/t$i.flac", "t$i", 100L)
+                }
+                val nav = QueueNavigator(Random(42))
+                nav.updateTracks(tracks)
+                nav.onTrackSelected(tracks[3].path)
+                nav.setPlayMode(PlayMode.SHUFFLE)
+
+                // 第一轮剩余 4 首 + 后续 5 轮完整遍历（共 29 次切歌）
+                val played = mutableListOf(tracks[3].path)
+                repeat(29) {
+                        val nxt = nav.nextTrack(naturalEnd = false)
+                        assertNotNull(nxt)
+                        assertNotEquals(played.last(), nxt!!.path)
+                        played.add(nxt.path)
+                }
+                // 每连续 5 首均完整遍历全部 5 首曲目（无重复、无遗漏）
+                val rounds = played.chunked(5)
+                assertEquals(6, rounds.size)
+                rounds.forEach { round ->
+                        assertEquals(5, round.toSet().size)
+                }
+                // 确认不是固定循环序列（至少存在多种不同的随机排列）
+                assertTrue(rounds.toSet().size > 2)
+        }
+
+        @Test
+        fun singleTrackAutoRepeatsInSequentialAndShuffle() {
+                val solo = listOf(TrackItem("/audio/solo.flac", "solo", 100L))
+                val nav = QueueNavigator(Random(7))
+                nav.updateTracks(solo)
+                nav.onTrackSelected(solo[0].path)
+
+                for (mode in listOf(PlayMode.SEQUENTIAL, PlayMode.SHUFFLE)) {
+                        nav.setPlayMode(mode)
+                        assertEquals(
+                                solo[0].path,
+                                nav.nextTrack(naturalEnd = true)?.path,
+                        )
+                        assertEquals(
+                                solo[0].path,
+                                nav.nextTrack(naturalEnd = false)?.path,
+                        )
+                        assertEquals(solo[0].path, nav.prevTrack()?.path)
+                }
+        }
+
+        @Test
+        fun applySavedOrderPreservesCustomOrderAndAppendsNew() {
+                val raw = listOf(
+                        TrackItem("/a/a.flac", "a", 1L),
+                        TrackItem("/a/b.flac", "b", 1L),
+                        TrackItem("/a/c.flac", "c", 1L),
+                        TrackItem("/a/d.flac", "d", 1L),
+                )
+                val ordered = TrackLibrary.applySavedOrder(
+                        raw,
+                        listOf("c.flac", "a.flac"),
+                )
+                assertEquals(
+                        listOf("c", "a", "b", "d"),
+                        ordered.map { it.title },
+                )
+        }
+
+        @Test
+        fun customColorHexAndHsvRoundTrip() {
+                val orig = RgbColor(56, 178, 224)
+                val hsv = rgbToHsv(orig)
+                val back = hsvToRgb(hsv[0], hsv[1], hsv[2])
+                assertTrue(kotlin.math.abs(orig.r - back.r) <= 1)
+                assertTrue(kotlin.math.abs(orig.g - back.g) <= 1)
+                assertTrue(kotlin.math.abs(orig.b - back.b) <= 1)
+                assertEquals("#38B2E0", rgbToHex(orig))
+                assertEquals(orig, parseHexColor("#38b2e0"))
+                assertNull(parseHexColor("not-a-hex"))
+        }
+
+        @Test
+        fun importerExtractsSupportedVideoUrls() {
+                val bili = "【鸣潮3.1神曲】https://www.bilibili.com/video/" +
+                        "BV1ssFZzHE45?p=2&vd_source=abc 分享"
+                assertEquals(
+                        "https://www.bilibili.com/video/BV1ssFZzHE45?p=2&vd_source=abc",
+                        VideoImporter.extractSupportedUrl(bili),
+                )
+                val dy = "复制打开抖音 https://v.douyin.com/iY8abcd/ 看看"
+                assertEquals(
+                        "https://v.douyin.com/iY8abcd/",
+                        VideoImporter.extractSupportedUrl(dy),
+                )
+                val ks = "快手视频 https://v.kuaishou.com/xyz123"
+                assertEquals(
+                        "https://v.kuaishou.com/xyz123",
+                        VideoImporter.extractSupportedUrl(ks),
+                )
+                assertNull(
+                        VideoImporter.extractSupportedUrl(
+                                "https://example.com/watch?v=1",
+                        ),
+                )
+        }
+
+        @Test
+        fun trackTitleAndFilenameSanitizeCorrectly() {
+                assertEquals(
+                        "灼尽如海苍穹_爱弥斯",
+                        VideoImporter.extractTrackTitle(
+                                "灼尽如海苍穹:爱弥斯 [BV1ssFZzHE45].flac",
+                        ),
+                )
+                assertEquals("", TrackLibrary.sanitizeFilename("..."))
+                val tmp = File(
+                        System.getProperty("java.io.tmpdir"),
+                        "lumi-unit-${System.nanoTime()}",
+                ).apply { mkdirs() }
+                try {
+                        val f1 = TrackLibrary.uniqueAudioFile(
+                                tmp, "Song", "flac",
+                        )
+                        f1.writeText("a")
+                        val f2 = TrackLibrary.uniqueAudioFile(
+                                tmp, "Song", "flac",
+                        )
+                        assertEquals("Song (2).flac", f2.name)
+                } finally {
+                        tmp.deleteRecursively()
+                }
+        }
+
+        @Test
+        fun downloadRequestPlacesEndOfOptionsAfterInjectedFlags() {
+                val url = "https://www.bilibili.com/video/BV1ND6jBREV9"
+                val req = VideoImporter.buildDownloadRequest(
+                        url = url,
+                        outputTemplate = "/tmp/%(title)s.%(ext)s",
+                        cookiesFile = null,
+                )
+                // 模拟 YoutubeDL.executeImpl() 在执行前自动追加的内部参数
+                req.addOption("--no-cache-dir")
+                req.addOption("--js-runtimes", "quickjs:/data/app/libqjs.so")
+                req.addOption("--ffmpeg-location", "/data/app/libffmpeg.so")
+
+                val cmd = req.buildCommand()
+                val dashIdx = cmd.indexOf("--")
+                val ffIdx = cmd.indexOf("--ffmpeg-location")
+                val urlIdx = cmd.indexOf(url)
+
+                assertTrue(ffIdx >= 0)
+                assertTrue(dashIdx > ffIdx + 1)
+                assertEquals(cmd.size - 2, dashIdx)
+                assertEquals(cmd.size - 1, urlIdx)
+        }
+
+        @Test
+        fun estimateInFlightSavedBytesTracksLiveCompressionProgress() {
+                val orig = 50L * 1024L * 1024L
+                assertEquals(
+                        0L,
+                        AudioOptimizer.estimateInFlightSavedBytes(
+                                oldSizeBytes = orig,
+                                fraction = 0f,
+                                writtenBytes = 0L,
+                        ),
+                )
+                val midSaved = AudioOptimizer.estimateInFlightSavedBytes(
+                        oldSizeBytes = orig,
+                        fraction = 0.5f,
+                        writtenBytes = 2L * 1024L * 1024L,
+                )
+                assertEquals(23L * 1024L * 1024L, midSaved)
+                // 低码率文件写出大于等于已处理源字节时钳制为 0，不出现负数
+                assertEquals(
+                        0L,
+                        AudioOptimizer.estimateInFlightSavedBytes(
+                                oldSizeBytes = 4L * 1024L * 1024L,
+                                fraction = 0.5f,
+                                writtenBytes = 3L * 1024L * 1024L,
+                        ),
+                )
+        }
+
+        @Test
+        fun formatCacheSizeDisplaysHumanReadableUnits() {
+                assertEquals("0 B", formatCacheSize(0L))
+                assertEquals("0 B", formatCacheSize(-12L))
+                assertEquals("512 B", formatCacheSize(512L))
+                assertEquals("2.5 KB", formatCacheSize(2560L))
+                assertEquals("12.5 MB", formatCacheSize(13_107_200L))
+        }
+
+        @Test
+        fun urlValidationRejectsSpoofedAuthorityAndSchemes() {
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "file://bilibili.com/etc/passwd",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "javascript://bilibili.com/%0aalert(1)",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://bilibili.com@evil.com/steal",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://evil.com@bilibili.com/video/BV1",
+                        ),
+                )
+                assertFalse(
+                        VideoImporter.isSupportedUrl(
+                                "https://evil.com\\@bilibili.com/x",
+                        ),
+                )
+                assertEquals(
+                        "https://b23.tv/abc123",
+                        VideoImporter.extractSupportedUrl(
+                                "看这个 http://b23.tv/abc123",
+                        ),
+                )
+        }
+
+        @Test
+        fun safeFileOpsBlocksPathTraversalAndEnforcesBounds() {
+                val base = File(
+                        System.getProperty("java.io.tmpdir"),
+                        "lumi-safe-${System.nanoTime()}",
+                ).apply { mkdirs() }
+                try {
+                        assertNull(SafeFileOps.safeChildFile(base, "../cookies.txt"))
+                        assertNull(SafeFileOps.safeChildFile(base, "sub/a.jpg"))
+                        assertNull(SafeFileOps.safeChildFile(base, ".."))
+                        assertNull(SafeFileOps.safeChildFile(base, "a\\b.jpg"))
+                        val okChild = SafeFileOps.safeChildFile(base, "cus_1.jpg")
+                        assertNotNull(okChild)
+                        assertTrue(SafeFileOps.isWithinDir(base, okChild!!))
+
+                        val dst = File(base, "bounded.bin")
+                        assertTrue(
+                                SafeFileOps.copyStreamBounded(
+                                        ByteArrayInputStream(ByteArray(128)),
+                                        dst,
+                                        256L,
+                                ),
+                        )
+                        assertTrue(dst.isFile)
+                        assertFalse(
+                                SafeFileOps.copyStreamBounded(
+                                        ByteArrayInputStream(ByteArray(512)),
+                                        dst,
+                                        256L,
+                                ),
+                        )
+                        assertFalse(dst.exists())
+                        assertNull(
+                                SafeFileOps.readTextBounded(
+                                        ByteArrayInputStream(ByteArray(512)),
+                                        128L,
+                                ),
+                        )
+                } finally {
+                        base.deleteRecursively()
+                }
+        }
+
+        @Test
+        fun polarRingAngleAndWrapClampWorkAccurately() {
+                assertEquals(
+                        0f,
+                        rawAngleFraction(Offset(100f, 10f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.25f,
+                        rawAngleFraction(Offset(190f, 100f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.5f,
+                        rawAngleFraction(Offset(100f, 190f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(
+                        0.75f,
+                        rawAngleFraction(Offset(10f, 100f), 200f, 200f),
+                        0.01f,
+                )
+                assertEquals(1f, clampPolarWrap(0.95f, 0.02f), 0.001f)
+                assertEquals(0f, clampPolarWrap(0.05f, 0.98f), 0.001f)
+                assertEquals(0.42f, clampPolarWrap(0.35f, 0.42f), 0.001f)
+        }
+
+        @Test
+        fun bilibiliFastPathParsesBvidPagesAndDashAudioStreams() {
+                val ref1 = VideoImporter.parseBilibiliVideoRef(
+                        "https://www.bilibili.com/video/BV1GJ411x7h7?p=3&vd_source=xyz",
+                )
+                assertNotNull(ref1)
+                assertEquals("BV1GJ411x7h7", ref1!!.bvid)
+                assertEquals(3, ref1.page)
+                assertNull(
+                        VideoImporter.parseBilibiliVideoRef(
+                                "https://www.douyin.com/video/123456",
+                        ),
+                )
+
+                val sampleView = """
+                        {"code":0,"data":{"title":"测试\u6b4c\u66f2 \"A\"","pic":"http:\/\/i1.hdslb.com\/a.jpg","cid":1001,
+                        "pages":[{"cid":1001,"page":1},{"cid":2002,"page":2},{"cid":3003,"page":3}]}}
+                """.trimIndent()
+                assertEquals(
+                        "测试歌曲 \"A\"",
+                        VideoImporter.extractJsonString(sampleView, "title"),
+                )
+                assertEquals(
+                        "http://i1.hdslb.com/a.jpg",
+                        VideoImporter.extractJsonString(sampleView, "pic"),
+                )
+                assertEquals(1001L, VideoImporter.extractBiliCid(sampleView, 1))
+                assertEquals(3003L, VideoImporter.extractBiliCid(sampleView, 3))
+
+                val samplePlay = """
+                        {"code":0,"data":{"dash":{"audio":[
+                          {"id":30216,"bandwidth":44000,"baseUrl":"https://cdn.bilivideo.cn/low.m4s","backupUrl":["https://b1.bilivideo.cn/low.m4s"]},
+                          {"id":30232,"bandwidth":103000,"baseUrl":"https://cdn.bilivideo.cn/mid.m4s","backupUrl":["https://b1.bilivideo.cn/mid.m4s"]},
+                          {"id":30280,"bandwidth":204000,"baseUrl":"https://cdn.bilivideo.cn/hi.m4s","backupUrl":[]}
+                        ]}}}
+                """.trimIndent()
+                val streams = VideoImporter.parseBiliDashAudioStreams(samplePlay)
+                assertEquals(3, streams.size)
+                assertEquals(
+                        30232,
+                        VideoImporter.pickBestBiliStream(streams, 128)?.id,
+                )
+                assertEquals(
+                        30280,
+                        VideoImporter.pickBestBiliStream(streams, 192)?.id,
+                )
+                assertEquals(
+                        2,
+                        VideoImporter.pickBestBiliStream(streams, 128)?.urls?.size,
+                )
+        }
+
+        @Test
+        fun monetTextTokensStayTintedAndHighContrast() {
+                // 绿色主题：深色底应生成明亮浅绿字符，浅色底应生成深沉暗绿字符
+                val green = RgbColor(56, 106, 32)
+                val darkPal = MonetEngine.computePalette(
+                        LumiSettings(darkMode = true, seedColor = green),
+                )
+                val lightPal = MonetEngine.computePalette(
+                        LumiSettings(darkMode = false, seedColor = green),
+                )
+                assertTrue(
+                        MonetEngine.contrastRatio(
+                                darkPal.onSurfaceVariant,
+                                darkPal.surfaceContainer,
+                        ) >= 7.0,
+                )
+                assertTrue(
+                        MonetEngine.contrastRatio(
+                                lightPal.onSurfaceVariant,
+                                lightPal.surfaceContainer,
+                        ) >= 7.0,
+                )
+                // 绿色种子下，字符色绿色通道应高于红/蓝通道（保持同色系着色感）
+                assertTrue(darkPal.onSurfaceVariant.green > darkPal.onSurfaceVariant.red)
+                assertTrue(darkPal.onSurfaceVariant.green > darkPal.onSurfaceVariant.blue)
+                assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.red)
+                assertTrue(lightPal.onSurfaceVariant.green > lightPal.onSurfaceVariant.blue)
+        }
+}

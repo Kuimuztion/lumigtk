@@ -1,0 +1,670 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+package dev.lumigtk.app.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import dev.lumigtk.app.model.RgbColor
+import dev.lumigtk.app.theme.MonetEngine
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.util.UUID
+
+/**
+ * 歌曲封面持久化与氛围模糊管理仓库（与 Windows win_covers.c 行为 1:1 一致）：
+ * - 全量内存缓存 covers_index.json，消除列表滚动时的重复磁盘读取；
+ * - 支持自动抓取视频封面、本地音频内嵌封面提取与用户自定义封面持久记录；
+ * - 更换自定义封面时立即删除被替换的旧自定义封面与被遮盖的自动封面，不留冗余；
+ * - 任何异常残留的孤立封面文件纳入设置页“清缓存”实时统计并支持一键彻底清理。
+ */
+class CoverStore(private val context: Context) {
+        private val lock = Any()
+        private var loaded = false
+        private val entries = LinkedHashMap<String, CoverEntry>()
+
+        private data class CoverEntry(
+                var customFile: String = "",
+                var autoFile: String = "",
+        )
+
+        fun coversDir(): File {
+                return File(context.filesDir, "covers").apply { mkdirs() }
+        }
+
+        private fun indexFile(): File {
+                return File(context.filesDir, "covers_index.json")
+        }
+
+        private fun ensureLoadedLocked() {
+                if (loaded) {
+                        return
+                }
+                loaded = true
+                entries.clear()
+                val f = indexFile()
+                if (!f.isFile) {
+                        return
+                }
+                runCatching {
+                        val root = JSONObject(f.readText(Charsets.UTF_8))
+                        val keys = root.keys()
+                        while (keys.hasNext()) {
+                                val k = keys.next()
+                                val obj = root.optJSONObject(k) ?: continue
+                                entries[k] = CoverEntry(
+                                        customFile = obj.optString("custom", ""),
+                                        autoFile = obj.optString("auto", ""),
+                                )
+                        }
+                }
+        }
+
+        private fun saveIndexLocked() {
+                val root = JSONObject()
+                for ((k, v) in entries) {
+                        if (v.customFile.isEmpty() && v.autoFile.isEmpty()) {
+                                continue
+                        }
+                        val obj = JSONObject()
+                        if (v.customFile.isNotEmpty()) {
+                                obj.put("custom", v.customFile)
+                        }
+                        if (v.autoFile.isNotEmpty()) {
+                                obj.put("auto", v.autoFile)
+                        }
+                        root.put(k, obj)
+                }
+                val dst = indexFile()
+                val tmp = File(context.filesDir, "covers_index.json.tmp")
+                val ok = runCatching {
+                        tmp.writeText(root.toString(), Charsets.UTF_8)
+                        if (!tmp.renameTo(dst)) {
+                                tmp.copyTo(dst, overwrite = true)
+                                tmp.delete()
+                        }
+                }.isSuccess
+                if (!ok) {
+                        tmp.delete()
+                }
+        }
+
+        /**
+         * 返回所有曲目文件名 -> 当前有效封面绝对路径的只读快照。
+         */
+        fun snapshotMap(): Map<String, String> {
+                val dir = coversDir()
+                val out = LinkedHashMap<String, String>()
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        for ((k, e) in entries) {
+                                val chosen = pickValidFile(dir, e)
+                                if (chosen != null) {
+                                        out[k] = chosen.absolutePath
+                                }
+                        }
+                }
+                return out
+        }
+
+        /**
+         * 查询单首曲目当前生效的封面绝对路径。
+         */
+        fun getCoverPath(trackFileName: String): String {
+                if (trackFileName.isEmpty()) {
+                        return ""
+                }
+                val dir = coversDir()
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val e = entries[trackFileName] ?: return ""
+                        return pickValidFile(dir, e)?.absolutePath.orEmpty()
+                }
+        }
+
+        /**
+         * 判断指定曲目当前是否使用用户自定义封面。
+         */
+        fun isCustomCover(trackFileName: String): Boolean {
+                if (trackFileName.isEmpty()) {
+                        return false
+                }
+                val dir = coversDir()
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val cf = entries[trackFileName]?.customFile.orEmpty()
+                        val safe = SafeFileOps.safeChildFile(dir, cf)
+                        return safe != null && safe.isFile
+                }
+        }
+
+        /**
+         * 从图库 Uri 保存用户自定义封面（居中裁剪正方形 640px JPEG，立即清理旧封面）。
+         */
+        fun setCustomCover(trackFileName: String, uri: Uri): String? {
+                if (trackFileName.isEmpty()) {
+                        return null
+                }
+                val dstName = newCoverFileName("cus")
+                val dstFile = File(coversDir(), dstName)
+                val saved = decodeUriToSquareJpeg(uri, dstFile, COVER_MAX_DIM)
+                if (!saved) {
+                        dstFile.delete()
+                        return null
+                }
+                return commitCoverFile(trackFileName, dstName, isCustom = true)
+        }
+
+        /**
+         * 从本地图片文件登记自动抓取的视频/音频封面（不覆盖用户自定义封面）。
+         */
+        fun setAutoCover(trackFileName: String, srcImage: File): String? {
+                if (trackFileName.isEmpty() || !srcImage.isFile) {
+                        return null
+                }
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val cur = entries[trackFileName]
+                        val curCustom = cur?.customFile.orEmpty()
+                        val safeCur = SafeFileOps.safeChildFile(
+                                coversDir(),
+                                curCustom,
+                        )
+                        if (safeCur != null && safeCur.isFile) {
+                                return safeCur.absolutePath
+                        }
+                }
+                val dstName = newCoverFileName("auto")
+                val dstFile = File(coversDir(), dstName)
+                val saved = decodeFileToSquareJpeg(
+                        srcImage,
+                        dstFile,
+                        COVER_MAX_DIM,
+                )
+                if (!saved) {
+                        dstFile.delete()
+                        return null
+                }
+                return commitCoverFile(trackFileName, dstName, isCustom = false)
+        }
+
+        /**
+         * 清除用户自定义封面（若有自动封面则回退，否则无封面），并立即删除旧自定义文件。
+         */
+        fun clearCustomCover(trackFileName: String): Boolean {
+                if (trackFileName.isEmpty()) {
+                        return false
+                }
+                var oldCustom = ""
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val e = entries[trackFileName] ?: return false
+                        if (e.customFile.isEmpty()) {
+                                return false
+                        }
+                        oldCustom = e.customFile
+                        e.customFile = ""
+                        if (e.autoFile.isEmpty()) {
+                                entries.remove(trackFileName)
+                        }
+                        saveIndexLocked()
+                }
+                deleteIfUnreferenced(oldCustom)
+                return true
+        }
+
+        /**
+         * 若曲目尚无封面，尝试从音频文件内嵌专辑标签提取封面。
+         */
+        fun extractEmbeddedCoverIfMissing(
+                audioPath: String,
+                trackFileName: String,
+        ): String? {
+                if (audioPath.isEmpty() || trackFileName.isEmpty()) {
+                        return null
+                }
+                val existing = getCoverPath(trackFileName)
+                if (existing.isNotEmpty()) {
+                        return existing
+                }
+                val bytes = extractEmbeddedPictureBytes(audioPath)
+                        ?: return null
+                val dstName = newCoverFileName("emb")
+                val dstFile = File(coversDir(), dstName)
+                val ok = decodeBytesToSquareJpeg(bytes, dstFile, COVER_MAX_DIM)
+                if (!ok) {
+                        dstFile.delete()
+                        return null
+                }
+                return commitCoverFile(trackFileName, dstName, isCustom = false)
+        }
+
+        /**
+         * 曲目重命名或音频优化换扩展名时同步迁移封面索引。
+         */
+        fun onTrackRename(oldFileName: String, newFileName: String) {
+                if (oldFileName.isEmpty() || newFileName.isEmpty() ||
+                        oldFileName == newFileName
+                ) {
+                        return
+                }
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val old = entries.remove(oldFileName) ?: return
+                        entries[newFileName] = old
+                        saveIndexLocked()
+                }
+        }
+
+        /**
+         * 删除曲目时清理封面索引并删除孤立封面文件。
+         */
+        fun onTrackDelete(trackFileName: String) {
+                if (trackFileName.isEmpty()) {
+                        return
+                }
+                var oldCustom = ""
+                var oldAuto = ""
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val old = entries.remove(trackFileName) ?: return
+                        oldCustom = old.customFile
+                        oldAuto = old.autoFile
+                        saveIndexLocked()
+                }
+                deleteIfUnreferenced(oldCustom)
+                deleteIfUnreferenced(oldAuto)
+        }
+
+        /**
+         * 统计 covers 目录中已被替换或未被引用的残留封面字节数。
+         */
+        fun getOrphanBytes(): Long {
+                val dir = coversDir()
+                val files = dir.listFiles() ?: return 0L
+                val live = referencedFileNames()
+                var total = 0L
+                for (f in files) {
+                        if (f.isFile && f.name !in live) {
+                                total += f.length()
+                        }
+                }
+                return total
+        }
+
+        /**
+         * 彻底清理 covers 目录中未被引用的残留封面文件，返回释放字节数。
+         */
+        fun gcOrphans(): Long {
+                val dir = coversDir()
+                val files = dir.listFiles() ?: return 0L
+                val live = referencedFileNames()
+                var freed = 0L
+                for (f in files) {
+                        if (f.isFile && f.name !in live) {
+                                val sz = f.length()
+                                if (f.delete()) {
+                                        freed += sz
+                                }
+                        }
+                }
+                return freed
+        }
+
+        /**
+         * 为全屏播放页生成柔和的封面氛围模糊底图与独立 Monet 种子色。
+         */
+        fun loadBackdropAndSeed(
+                coverPath: String,
+        ): Pair<Bitmap?, RgbColor?> {
+                if (coverPath.isEmpty()) {
+                        return Pair(null, null)
+                }
+                val file = File(coverPath)
+                if (!file.isFile) {
+                        return Pair(null, null)
+                }
+                val small = decodeSampledBitmap(file, 160) ?: return Pair(null, null)
+                val seed = MonetEngine.extractSeedFromBitmap(small)
+                val blurred = fastBoxBlur(small, radius = 14, passes = 3)
+                if (blurred !== small) {
+                        small.recycle()
+                }
+                return Pair(blurred, seed)
+        }
+
+        private fun commitCoverFile(
+                trackFileName: String,
+                newFileName: String,
+                isCustom: Boolean,
+        ): String {
+                val toDelete = ArrayList<String>(2)
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val e = entries.getOrPut(trackFileName) { CoverEntry() }
+                        if (isCustom) {
+                                if (e.customFile.isNotEmpty() &&
+                                        e.customFile != newFileName
+                                ) {
+                                        toDelete.add(e.customFile)
+                                }
+                                // 更换自定义封面时同步清理被遮盖的自动封面，不留磁盘垃圾
+                                if (e.autoFile.isNotEmpty() &&
+                                        e.autoFile != newFileName
+                                ) {
+                                        toDelete.add(e.autoFile)
+                                        e.autoFile = ""
+                                }
+                                e.customFile = newFileName
+                        } else {
+                                if (e.autoFile.isNotEmpty() &&
+                                        e.autoFile != newFileName
+                                ) {
+                                        toDelete.add(e.autoFile)
+                                }
+                                e.autoFile = newFileName
+                        }
+                        saveIndexLocked()
+                }
+                toDelete.forEach(::deleteIfUnreferenced)
+                return File(coversDir(), newFileName).absolutePath
+        }
+
+        private fun referencedFileNames(): Set<String> {
+                val set = HashSet<String>()
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        for (e in entries.values) {
+                                if (e.customFile.isNotEmpty()) {
+                                        set.add(e.customFile)
+                                }
+                                if (e.autoFile.isNotEmpty()) {
+                                        set.add(e.autoFile)
+                                }
+                        }
+                }
+                return set
+        }
+
+        private fun deleteIfUnreferenced(fileName: String) {
+                if (fileName.isEmpty()) {
+                        return
+                }
+                if (fileName !in referencedFileNames()) {
+                        SafeFileOps.safeChildFile(coversDir(), fileName)
+                                ?.delete()
+                }
+        }
+
+        private fun pickValidFile(dir: File, e: CoverEntry): File? {
+                val cf = SafeFileOps.safeChildFile(dir, e.customFile)
+                if (cf != null && cf.isFile) {
+                        return cf
+                }
+                val af = SafeFileOps.safeChildFile(dir, e.autoFile)
+                if (af != null && af.isFile) {
+                        return af
+                }
+                return null
+        }
+
+        private fun newCoverFileName(prefix: String): String {
+                val id = UUID.randomUUID().toString().replace("-", "").take(12)
+                return "${prefix}_$id.jpg"
+        }
+
+        private fun extractEmbeddedPictureBytes(audioPath: String): ByteArray? {
+                val mmr = MediaMetadataRetriever()
+                return try {
+                        mmr.setDataSource(audioPath)
+                        mmr.embeddedPicture
+                } catch (_: Throwable) {
+                        null
+                } finally {
+                        runCatching { mmr.release() }
+                }
+        }
+
+        private fun decodeUriToSquareJpeg(
+                uri: Uri,
+                dst: File,
+                maxDim: Int,
+        ): Boolean {
+                val tmp = File(
+                        context.cacheDir,
+                        "cov_${UUID.randomUUID().toString().take(8)}.tmp",
+                )
+                return try {
+                        val copied = context.contentResolver
+                                .openInputStream(uri)
+                                ?.use { ins: InputStream ->
+                                        SafeFileOps.copyStreamBounded(
+                                                ins,
+                                                tmp,
+                                                SafeFileOps.MAX_IMAGE_BYTES,
+                                        )
+                                } ?: false
+                        if (!copied || !tmp.isFile || tmp.length() == 0L) {
+                                false
+                        } else {
+                                decodeFileToSquareJpeg(tmp, dst, maxDim)
+                        }
+                } catch (_: Throwable) {
+                        false
+                } finally {
+                        tmp.delete()
+                }
+        }
+
+        private fun decodeFileToSquareJpeg(
+                src: File,
+                dst: File,
+                maxDim: Int,
+        ): Boolean {
+                val raw = decodeSampledBitmap(src, maxDim * 2) ?: return false
+                return writeSquareJpeg(raw, dst, maxDim)
+        }
+
+        private fun decodeBytesToSquareJpeg(
+                bytes: ByteArray,
+                dst: File,
+                maxDim: Int,
+        ): Boolean {
+                val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val sample = calcInSampleSize(
+                        bounds.outWidth,
+                        bounds.outHeight,
+                        maxDim * 2,
+                )
+                val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                }
+                val raw = BitmapFactory.decodeByteArray(
+                        bytes,
+                        0,
+                        bytes.size,
+                        opts,
+                ) ?: return false
+                return writeSquareJpeg(raw, dst, maxDim)
+        }
+
+        private fun decodeSampledBitmap(file: File, targetMax: Int): Bitmap? {
+                val bounds = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        return null
+                }
+                val opts = BitmapFactory.Options().apply {
+                        inSampleSize = calcInSampleSize(
+                                bounds.outWidth,
+                                bounds.outHeight,
+                                targetMax,
+                        )
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                return BitmapFactory.decodeFile(file.absolutePath, opts)
+        }
+
+        private fun calcInSampleSize(w: Int, h: Int, maxSide: Int): Int {
+                var sample = 1
+                val longest = maxOf(w, h)
+                while (longest / (sample * 2) >= maxSide) {
+                        sample *= 2
+                }
+                return sample
+        }
+
+        private fun writeSquareJpeg(
+                raw: Bitmap,
+                dst: File,
+                maxDim: Int,
+        ): Boolean {
+                var cropped: Bitmap? = null
+                var scaled: Bitmap? = null
+                return try {
+                        val side = minOf(raw.width, raw.height)
+                        if (side <= 0) {
+                                return false
+                        }
+                        val x = (raw.width - side) / 2
+                        val y = (raw.height - side) / 2
+                        cropped = Bitmap.createBitmap(raw, x, y, side, side)
+                        val outDim = minOf(side, maxDim)
+                        val finalBmp = if (outDim < side) {
+                                scaled = Bitmap.createScaledBitmap(
+                                        cropped,
+                                        outDim,
+                                        outDim,
+                                        true,
+                                )
+                                scaled
+                        } else {
+                                cropped
+                        }
+                        dst.outputStream().use { out ->
+                                finalBmp.compress(
+                                        Bitmap.CompressFormat.JPEG,
+                                        88,
+                                        out,
+                                )
+                        }
+                        dst.isFile && dst.length() > 0L
+                } catch (_: Throwable) {
+                        false
+                } finally {
+                        if (scaled != null && scaled !== cropped) {
+                                scaled.recycle()
+                        }
+                        if (cropped != null && cropped !== raw) {
+                                cropped.recycle()
+                        }
+                        raw.recycle()
+                }
+        }
+
+        /**
+         * 轻量可分离多通盒式模糊（O(W*H) 滑动窗口，兼容全版本 Android 零 RenderScript）。
+         */
+        private fun fastBoxBlur(
+                src: Bitmap,
+                radius: Int,
+                passes: Int,
+        ): Bitmap {
+                val w = src.width
+                val h = src.height
+                if (w < 4 || h < 4 || radius < 1) {
+                        return src
+                }
+                val r = radius.coerceAtMost(minOf(w, h) / 3)
+                var cur = IntArray(w * h)
+                var tmp = IntArray(w * h)
+                src.getPixels(cur, 0, w, 0, 0, w, h)
+                repeat(passes) {
+                        boxBlurHorizontal(cur, tmp, w, h, r)
+                        boxBlurVertical(tmp, cur, w, h, r)
+                }
+                val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                out.setPixels(cur, 0, w, 0, 0, w, h)
+                return out
+        }
+
+        private fun boxBlurHorizontal(
+                src: IntArray,
+                dst: IntArray,
+                w: Int,
+                h: Int,
+                r: Int,
+        ) {
+                val div = r * 2 + 1
+                for (y in 0 until h) {
+                        val row = y * w
+                        var sr = 0
+                        var sg = 0
+                        var sb = 0
+                        for (i in -r..r) {
+                                val px = src[row + i.coerceIn(0, w - 1)]
+                                sr += (px shr 16) and 0xFF
+                                sg += (px shr 8) and 0xFF
+                                sb += px and 0xFF
+                        }
+                        for (x in 0 until w) {
+                                dst[row + x] = (0xFF shl 24) or
+                                        ((sr / div) shl 16) or
+                                        ((sg / div) shl 8) or
+                                        (sb / div)
+                                val outPx = src[row + (x - r).coerceIn(0, w - 1)]
+                                val inPx = src[row + (x + r + 1).coerceIn(0, w - 1)]
+                                sr += ((inPx shr 16) and 0xFF) -
+                                        ((outPx shr 16) and 0xFF)
+                                sg += ((inPx shr 8) and 0xFF) -
+                                        ((outPx shr 8) and 0xFF)
+                                sb += (inPx and 0xFF) - (outPx and 0xFF)
+                        }
+                }
+        }
+
+        private fun boxBlurVertical(
+                src: IntArray,
+                dst: IntArray,
+                w: Int,
+                h: Int,
+                r: Int,
+        ) {
+                val div = r * 2 + 1
+                for (x in 0 until w) {
+                        var sr = 0
+                        var sg = 0
+                        var sb = 0
+                        for (i in -r..r) {
+                                val px = src[i.coerceIn(0, h - 1) * w + x]
+                                sr += (px shr 16) and 0xFF
+                                sg += (px shr 8) and 0xFF
+                                sb += px and 0xFF
+                        }
+                        for (y in 0 until h) {
+                                dst[y * w + x] = (0xFF shl 24) or
+                                        ((sr / div) shl 16) or
+                                        ((sg / div) shl 8) or
+                                        (sb / div)
+                                val outPx = src[(y - r).coerceIn(0, h - 1) * w + x]
+                                val inPx = src[(y + r + 1).coerceIn(0, h - 1) * w + x]
+                                sr += ((inPx shr 16) and 0xFF) -
+                                        ((outPx shr 16) and 0xFF)
+                                sg += ((inPx shr 8) and 0xFF) -
+                                        ((outPx shr 8) and 0xFF)
+                                sb += (inPx and 0xFF) - (outPx and 0xFF)
+                        }
+                }
+        }
+
+        companion object {
+                private const val COVER_MAX_DIM = 640
+        }
+}
