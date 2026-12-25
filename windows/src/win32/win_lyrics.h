@@ -1,0 +1,106 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#ifndef LUMIGTK_WIN_LYRICS_H
+#define LUMIGTK_WIN_LYRICS_H
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "win_common.h"
+
+/*
+ * struct win_lyric_line - 单条带时间轴歌词
+ * @time_ms: 歌词触发时间戳（毫秒）
+ * @text:    宽字符歌词文本（单行）
+ */
+struct win_lyric_line {
+	int64_t	time_ms;
+	wchar_t	text[256];
+};
+
+/*
+ * struct win_lyrics_doc - 曲目完整歌词文档（纯音乐时 count == 0）
+ */
+struct win_lyrics_doc {
+	struct win_lyric_line	*lines;
+	int			count;
+	int			cap;
+};
+
+/*
+ * struct win_lyrics_fetch_res - 异步在线匹配歌词结果（主线程释放）
+ */
+struct win_lyrics_fetch_res {
+	bool	ok;
+	wchar_t	track_fname[WIN_PATH_CAP];
+	wchar_t	message[256];
+};
+
+/*
+ * win_lyrics_dir - 获取并确保创建 %LOCALAPPDATA%\lumigtk\lyrics
+ */
+bool win_lyrics_dir(wchar_t *out, size_t cap);
+
+/*
+ * win_lyrics_free - 释放歌词文档内存
+ */
+void win_lyrics_free(struct win_lyrics_doc *doc);
+
+/*
+ * win_lyrics_load - 为曲目加载歌词（优先 lyrics 目录，其次音频同目录同名 .lrc）
+ *
+ * 对纯音乐友好：未找到或无有效时间轴行时安静返回 false，不报错。
+ */
+bool win_lyrics_load(const wchar_t *audio_path, const wchar_t *track_fname,
+		     struct win_lyrics_doc *out);
+
+/*
+ * win_lyrics_active_index - 按当前播放毫秒数查找正在高亮的歌词行下标
+ *
+ * 返回值: 有效行下标 [0, count)；若尚未到达首句或无歌词则返回 -1。
+ */
+int win_lyrics_active_index(const struct win_lyrics_doc *doc, int64_t pos_ms);
+
+/*
+ * win_lyrics_import_lrc - 复制用户选择的 .lrc 文件到程序 lyrics 目录
+ */
+bool win_lyrics_import_lrc(const wchar_t *track_fname,
+			   const wchar_t *src_lrc_path);
+
+/*
+ * win_lyrics_clear - 删除指定曲目的托管 .lrc 歌词文件
+ */
+bool win_lyrics_clear(const wchar_t *track_fname);
+
+/*
+ * win_lyrics_on_rename - 曲目重命名或音频优化换扩展名时同步迁移 .lrc
+ */
+void win_lyrics_on_rename(const wchar_t *old_fname, const wchar_t *new_fname);
+
+/*
+ * win_lyrics_on_delete - 曲目删除时同步清理对应托管 .lrc
+ */
+void win_lyrics_on_delete(const wchar_t *track_fname);
+
+/*
+ * win_lyrics_convert_srt_to_lrc - 将视频字幕（SRT/VTT）智能转为 .lrc 并过滤噪声
+ * @srt_path:    临时字幕文件路径
+ * @track_fname: 目标曲目文件名（不含目录）
+ *
+ * 宽松策略：若字幕过短或无有效语句则静默跳过，不强行污染纯音乐。
+ */
+bool win_lyrics_convert_srt_to_lrc(const wchar_t *srt_path,
+				   const wchar_t *track_fname);
+
+/*
+ * win_lyrics_fetch_online_async - 可选按需在线查询同步歌词（零本地模型）
+ * @hwnd:        接收 WM_APP_LYRICS_FETCH_DONE 的主窗口句柄
+ * @track_fname: 曲目文件名（不含目录）
+ * @title:       曲目标题（自动清理括号/版本号噪声）
+ */
+bool win_lyrics_fetch_online_async(HWND hwnd, const wchar_t *track_fname,
+				   const wchar_t *title);
+
+#endif /* LUMIGTK_WIN_LYRICS_H */

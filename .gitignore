@@ -1,2 +1,5 @@
 *.o
-/lumigtk
+*.res
+/lumigtk.exe
+/build/
+/dist/
