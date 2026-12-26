@@ -643,47 +643,20 @@ static bool curl_fetch_text(const wchar_t *url, const wchar_t *ua,
 			    const wchar_t *ref, const wchar_t *cookies,
 			    char **out_text)
 {
-	const wchar_t *argv[28];
-	wchar_t final_url[2048];
-	const wchar_t *host = NULL;
-	size_t hlen = 0;
-	int n = 0;
+	struct win_http_opts opts = {
+		.ua = ua ? ua : BILI_UA_W,
+		.referer = ref,
+		.cookies = cookies,
+		.cookie_domain = L"bilibili.com",
+		.max_bytes = 4U * 1024U * 1024U,
+		.max_hops = 5,
+		.timeout_sec = 14,
+		.cancelable = true,
+		.show_progress = false,
+		.compressed = true,
+	};
 
-	if (!win_resolve_public_https_redirects(url, ua ? ua : BILI_UA_W, ref,
-						cookies, L"bilibili.com",
-						4, true, final_url, 2048))
-		return false;
-	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
-		return false;
-	argv[n++] = L"curl";
-	argv[n++] = L"-sS";
-	argv[n++] = L"--compressed";
-	argv[n++] = L"--proto";
-	argv[n++] = L"=https";
-	argv[n++] = L"--max-redirs";
-	argv[n++] = L"0";
-	argv[n++] = L"--connect-timeout";
-	argv[n++] = L"8";
-	argv[n++] = L"--max-time";
-	argv[n++] = L"14";
-	argv[n++] = L"--max-filesize";
-	argv[n++] = L"4194304";
-	argv[n++] = L"-A";
-	argv[n++] = ua ? ua : BILI_UA_W;
-	if (ref && *ref) {
-		argv[n++] = L"-e";
-		argv[n++] = ref;
-	}
-	if (cookies && *cookies &&
-	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
-		argv[n++] = L"-b";
-		argv[n++] = cookies;
-	}
-	argv[n++] = L"--";
-	argv[n++] = final_url;
-	argv[n] = NULL;
-	return win_run_command_cancelable(argv, out_text) && *out_text &&
-	       **out_text;
+	return win_http_fetch_text(url, &opts, out_text);
 }
 
 static bool parse_percent(const char *s, double *out)
@@ -730,52 +703,28 @@ static bool curl_download_stream(struct import_job *job, const wchar_t *url,
 				 const wchar_t *dst_path, const wchar_t *ua,
 				 const wchar_t *ref, const wchar_t *cookies)
 {
-	const wchar_t *argv[32];
-	wchar_t final_url[2048];
-	const wchar_t *host = NULL;
-	size_t hlen = 0;
-	char *tail = NULL;
-	int n = 0;
-	bool ok;
+	struct win_http_opts opts = {
+		.ua = ua ? ua : BILI_UA_W,
+		.referer = ref,
+		.cookies = cookies,
+		.cookie_domain = L"bilibili.com",
+		.max_bytes = 200U * 1024U * 1024U,
+		.max_hops = 5,
+		.timeout_sec = 180,
+		.cancelable = true,
+		.show_progress = true,
+		.compressed = false,
+	};
 
-	if (!win_resolve_public_https_redirects(url, ua ? ua : BILI_UA_W, ref,
-						cookies, L"bilibili.com",
-						5, true, final_url, 2048))
+	if (!win_http_download_file(url, dst_path, &opts, on_curl_prog_line,
+				    job))
 		return false;
-	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
+	if (!win_is_valid_media_file(dst_path)) {
+		if (!win_run_is_cancelled())
+			DeleteFileW(dst_path);
 		return false;
-	argv[n++] = L"curl";
-	argv[n++] = L"-#";
-	argv[n++] = L"--fail";
-	argv[n++] = L"--proto";
-	argv[n++] = L"=https";
-	argv[n++] = L"--max-redirs";
-	argv[n++] = L"0";
-	argv[n++] = L"--connect-timeout";
-	argv[n++] = L"10";
-	argv[n++] = L"--max-time";
-	argv[n++] = L"180";
-	argv[n++] = L"-A";
-	argv[n++] = ua ? ua : BILI_UA_W;
-	if (ref && *ref) {
-		argv[n++] = L"-e";
-		argv[n++] = ref;
 	}
-	if (cookies && *cookies &&
-	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
-		argv[n++] = L"-b";
-		argv[n++] = cookies;
-	}
-	argv[n++] = L"-o";
-	argv[n++] = dst_path;
-	argv[n++] = L"--";
-	argv[n++] = final_url;
-	argv[n] = NULL;
-
-	ok = win_run_streamed(argv, on_curl_prog_line, job, &tail) &&
-	     win_is_regular_file(dst_path);
-	free(tail);
-	return ok;
+	return true;
 }
 
 static void download_cover_best_effort(const char *raw_url,
@@ -786,50 +735,30 @@ static void download_cover_best_effort(const char *raw_url,
 				       wchar_t *out_cover, size_t ccap)
 {
 	wchar_t pic_url[2048] = { 0 };
-	wchar_t final_url[2048] = { 0 };
 	wchar_t cpath[WIN_PATH_CAP];
-	const wchar_t *cargv[26];
-	char *cout = NULL;
-	int n = 0;
+	struct win_http_opts opts = {
+		.ua = ua ? ua : BILI_UA_W,
+		.referer = ref,
+		.cookies = NULL,
+		.cookie_domain = NULL,
+		.max_bytes = 8U * 1024U * 1024U,
+		.max_hops = 4,
+		.timeout_sec = 10,
+		.cancelable = true,
+		.show_progress = false,
+		.compressed = false,
+	};
 
 	if (!raw_url || !*raw_url || !safe_https_url(raw_url, pic_url, 2048))
 		return;
-	if (!win_resolve_public_https_redirects(pic_url, ua ? ua : BILI_UA_W,
-						ref, NULL, NULL, 3, true,
-						final_url, 2048))
-		return;
 	win_swprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls_%08lx_cov.img",
 		     vdir, prefix, (unsigned long)GetTickCount());
-	cargv[n++] = L"curl";
-	cargv[n++] = L"-sS";
-	cargv[n++] = L"--fail";
-	cargv[n++] = L"--proto";
-	cargv[n++] = L"=https";
-	cargv[n++] = L"--max-redirs";
-	cargv[n++] = L"0";
-	cargv[n++] = L"--max-time";
-	cargv[n++] = L"8";
-	cargv[n++] = L"--max-filesize";
-	cargv[n++] = L"8388608";
-	cargv[n++] = L"-A";
-	cargv[n++] = ua ? ua : BILI_UA_W;
-	if (ref && *ref) {
-		cargv[n++] = L"-e";
-		cargv[n++] = ref;
-	}
-	cargv[n++] = L"-o";
-	cargv[n++] = cpath;
-	cargv[n++] = L"--";
-	cargv[n++] = final_url;
-	cargv[n] = NULL;
-
-	if (win_run_command_cancelable(cargv, &cout) &&
-	    win_is_regular_file(cpath)) {
+	if (win_http_download_file(pic_url, cpath, &opts, NULL, NULL) &&
+	    win_is_safe_image_file(cpath)) {
 		win_swprintf(out_cover, ccap, L"%ls", cpath);
 	} else {
 		DeleteFileW(cpath);
 	}
-	free(cout);
 }
 
 /* ---------- 1. B 站原生直连快路径（音轨 + 封面 + 可选 CC 字幕） ---------- */
@@ -872,20 +801,146 @@ static bool extract_bvid_and_page(const wchar_t *url, wchar_t bvid[16],
 	return true;
 }
 
-static bool pick_bili_audio_url(const char *play_json, int target_kbps,
-				wchar_t *out_url, size_t cap)
+#define BILI_CAND_MAX	8
+
+struct bili_url_list {
+	wchar_t	*urls[BILI_CAND_MAX];
+	int	count;
+};
+
+static void url_list_free(struct bili_url_list *list)
+{
+	int i;
+
+	if (!list)
+		return;
+	for (i = 0; i < list->count; ++i) {
+		free(list->urls[i]);
+		list->urls[i] = NULL;
+	}
+	list->count = 0;
+}
+
+static bool is_pcdn_url_w(const wchar_t *url)
+{
+	const wchar_t *host = NULL;
+	size_t hlen = 0;
+
+	if (!extract_url_host(url, &host, &hlen))
+		return false;
+	return win_host_matches_domain(host, hlen, L"mcdn.bilivideo.cn") ||
+	       win_host_matches_domain(host, hlen, L"mcdn.bilivideo.com") ||
+	       win_host_matches_domain(host, hlen, L"szbdyd.com");
+}
+
+static void url_list_add_unique(struct bili_url_list *list, const char *raw)
+{
+	wchar_t safe[2048];
+	wchar_t *dup;
+	int i;
+
+	if (!list || list->count >= BILI_CAND_MAX || !raw || !*raw)
+		return;
+	if (!safe_https_url(raw, safe, 2048))
+		return;
+	for (i = 0; i < list->count; ++i) {
+		if (wcscmp(list->urls[i], safe) == 0)
+			return;
+	}
+	dup = _wcsdup(safe);
+	if (!dup)
+		return;
+	list->urls[list->count++] = dup;
+}
+
+static void extract_json_str_array(const char *s, const char *end,
+				   const char *key, struct bili_url_list *out)
+{
+	char needle[64];
+	const char *hit;
+	const char *arr;
+	const char *aend;
+	const char *p;
+
+	snprintf(needle, sizeof(needle), "\"%s\"", key);
+	hit = strstr(s, needle);
+	if (!hit || hit >= end)
+		return;
+	arr = strchr(hit + strlen(needle), '[');
+	if (!arr || arr >= end)
+		return;
+	aend = find_matching_bracket(arr, '[', ']');
+	if (!aend || aend > end)
+		return;
+	p = arr + 1;
+	while (p < aend && out->count < BILI_CAND_MAX) {
+		const char *q = strchr(p, '"');
+		char item[2048] = { 0 };
+		const char *next;
+
+		if (!q || q >= aend)
+			break;
+		next = decode_json_str(q, item, sizeof(item));
+		if (!next || next > aend)
+			break;
+		if (item[0])
+			url_list_add_unique(out, item);
+		p = next;
+	}
+}
+
+static void collect_bili_stream_urls(const char *obj, const char *oend,
+				     struct bili_url_list *out)
+{
+	struct bili_url_list raw = { 0 };
+	char base[2048] = { 0 };
+	int i;
+
+	if (json_find_str(obj, oend, "baseUrl", base, sizeof(base)) ||
+	    json_find_str(obj, oend, "base_url", base, sizeof(base)))
+		url_list_add_unique(&raw, base);
+	extract_json_str_array(obj, oend, "backupUrl", &raw);
+	extract_json_str_array(obj, oend, "backup_url", &raw);
+
+	/* 官方 CDN 优先，PCDN（mcdn.bilivideo.cn）作为兜底 */
+	for (i = 0; i < raw.count && out->count < BILI_CAND_MAX; ++i) {
+		if (!is_pcdn_url_w(raw.urls[i])) {
+			char *u8 = win_wide_to_utf8(raw.urls[i]);
+
+			if (u8) {
+				url_list_add_unique(out, u8);
+				free(u8);
+			}
+		}
+	}
+	for (i = 0; i < raw.count && out->count < BILI_CAND_MAX; ++i) {
+		if (is_pcdn_url_w(raw.urls[i])) {
+			char *u8 = win_wide_to_utf8(raw.urls[i]);
+
+			if (u8) {
+				url_list_add_unique(out, u8);
+				free(u8);
+			}
+		}
+	}
+	url_list_free(&raw);
+}
+
+static bool pick_bili_audio_urls(const char *play_json, int target_kbps,
+				 struct bili_url_list *out)
 {
 	const char *dash = strstr(play_json, "\"dash\"");
 	const char *akey = dash ? strstr(dash, "\"audio\"") : NULL;
 	const char *arr = akey ? strchr(akey, '[') : NULL;
 	const char *arr_end = arr ? find_matching_bracket(arr, '[', ']') : NULL;
 	const char *p;
+	const char *best_in_s = NULL, *best_in_e = NULL;
+	const char *best_any_s = NULL, *best_any_e = NULL;
 	int64_t budget = (int64_t)target_kbps * 1000LL + 56000LL;
 	int64_t best_in_bw = -1;
 	int64_t best_any_bw = -1;
-	char best_in[2048] = { 0 };
-	char best_any[2048] = { 0 };
 
+	memset(out, 0, sizeof(*out));
 	if (!arr_end)
 		return false;
 	p = arr + 1;
@@ -893,7 +948,6 @@ static bool pick_bili_audio_url(const char *play_json, int target_kbps,
 		const char *obj = strchr(p, '{');
 		const char *oend;
 		int64_t bw = 0;
-		char url_u8[2048] = { 0 };
 
 		if (!obj || obj >= arr_end)
 			break;
@@ -901,29 +955,38 @@ static bool pick_bili_audio_url(const char *play_json, int target_kbps,
 		if (!oend || oend > arr_end)
 			break;
 		json_find_i64(obj, oend, "bandwidth", &bw);
-		if (!json_find_str(obj, oend, "baseUrl", url_u8,
-				   sizeof(url_u8)))
-			json_find_str(obj, oend, "base_url", url_u8,
-				      sizeof(url_u8));
-		if (url_u8[0]) {
-			if (bw > 0 && bw <= budget && bw > best_in_bw) {
-				best_in_bw = bw;
-				snprintf(best_in, sizeof(best_in), "%s",
-					 url_u8);
-			}
-			if (best_any_bw < 0 || (bw > 0 && bw < best_any_bw)) {
-				best_any_bw = bw > 0 ? bw : 1;
-				snprintf(best_any, sizeof(best_any), "%s",
-					 url_u8);
-			}
+		if (bw > 0 && bw <= budget && bw > best_in_bw) {
+			best_in_bw = bw;
+			best_in_s = obj;
+			best_in_e = oend;
+		}
+		if (best_any_bw < 0 || (bw > 0 && bw < best_any_bw)) {
+			best_any_bw = bw > 0 ? bw : 1;
+			best_any_s = obj;
+			best_any_e = oend;
 		}
 		p = oend + 1;
 	}
-	if (best_in[0])
-		return safe_https_url(best_in, out_url, cap);
-	if (best_any[0])
-		return safe_https_url(best_any, out_url, cap);
-	return false;
+	if (best_in_s)
+		collect_bili_stream_urls(best_in_s, best_in_e, out);
+	if (best_any_s && best_any_s != best_in_s)
+		collect_bili_stream_urls(best_any_s, best_any_e, out);
+	/* 追加其余码率流节点作为最终兜底 */
+	p = arr + 1;
+	while (p < arr_end && out->count < BILI_CAND_MAX) {
+		const char *obj = strchr(p, '{');
+		const char *oend;
+
+		if (!obj || obj >= arr_end)
+			break;
+		oend = find_matching_bracket(obj, '{', '}');
+		if (!oend || oend > arr_end)
+			break;
+		if (obj != best_in_s && obj != best_any_s)
+			collect_bili_stream_urls(obj, oend, out);
+		p = oend + 1;
+	}
+	return out->count > 0;
 }
 
 static bool extract_first_bili_sub_url(const char *json, wchar_t *out_url,
@@ -970,7 +1033,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	wchar_t bvid[16] = { 0 };
 	wchar_t cookies[WIN_PATH_CAP] = { 0 };
 	wchar_t api_url[512];
-	wchar_t audio_url[2048] = { 0 };
+	struct bili_url_list audio_urls = { 0 };
 	wchar_t sub_url[1024] = { 0 };
 	wchar_t vdir[WIN_PATH_CAP];
 	char *view_json = NULL;
@@ -980,9 +1043,11 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	char pic_u8[2048] = { 0 };
 	wchar_t *wtitle = NULL;
 	int page = 1;
+	int ui;
 	int64_t code = -1;
 	int64_t cid = 0;
 	bool has_cookies;
+	bool downloaded = false;
 	bool ok = false;
 
 	if (!extract_bvid_and_page(job->url, bvid, &page))
@@ -1050,17 +1115,24 @@ static bool try_bilibili_fast_import(struct import_job *job,
 		goto out;
 	if (win_run_is_cancelled())
 		goto out;
-	if (!pick_bili_audio_url(play_json, win_audio_opt_get_bitrate(),
-				 audio_url, 2048))
+	if (!pick_bili_audio_urls(play_json, win_audio_opt_get_bitrate(),
+				  &audio_urls))
 		goto out;
 
 	_snwprintf(out_media, mcap, L"%ls\\bili_%ls_%08lx.m4s", vdir, bvid,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
-	if (!curl_download_stream(job, audio_url, out_media, BILI_UA_W,
-				  BILI_REF_W, has_cookies ? cookies : NULL))
-		goto out;
-	if (win_run_is_cancelled())
+	for (ui = 0; ui < audio_urls.count; ++ui) {
+		if (win_run_is_cancelled())
+			goto out;
+		if (curl_download_stream(job, audio_urls.urls[ui], out_media,
+					 BILI_UA_W, BILI_REF_W,
+					 has_cookies ? cookies : NULL)) {
+			downloaded = true;
+			break;
+		}
+	}
+	if (!downloaded || win_run_is_cancelled())
 		goto out;
 
 	download_cover_best_effort(pic_u8, vdir, L"bili", BILI_UA_W, BILI_REF_W,
@@ -1101,6 +1173,7 @@ out:
 		DeleteFileW(out_media);
 		out_media[0] = L'\0';
 	}
+	url_list_free(&audio_urls);
 	free(wtitle);
 	free(p2_json);
 	free(play_json);
@@ -1179,7 +1252,8 @@ static bool try_douyin_fast_import(struct import_job *job,
 {
 	wchar_t dy_id[32] = { 0 };
 	wchar_t page_url[256];
-	wchar_t media_url[2048] = { 0 };
+	struct bili_url_list raw_urls = { 0 };
+	struct bili_url_list media_urls = { 0 };
 	wchar_t vdir[WIN_PATH_CAP];
 	char *html = NULL;
 	const char *rd;
@@ -1187,11 +1261,11 @@ static bool try_douyin_fast_import(struct import_job *job,
 	const char *oend;
 	const char *pa;
 	const char *cov;
-	char play_u8[2048] = { 0 };
-	char fixed_u8[2048] = { 0 };
 	char pic_u8[2048] = { 0 };
 	char desc_u8[512] = { 0 };
 	wchar_t *wtitle = NULL;
+	int ui;
+	bool downloaded = false;
 	bool ok = false;
 
 	if (!extract_douyin_id(job->url, dy_id))
@@ -1214,23 +1288,29 @@ static bool try_douyin_fast_import(struct import_job *job,
 		goto out;
 
 	pa = strstr(obj, "\"play_addr\"");
-	if (!pa || pa >= oend ||
-	    !extract_first_array_str(pa, oend, "url_list", play_u8,
-				     sizeof(play_u8)) || !play_u8[0])
+	if (!pa || pa >= oend)
 		goto out;
-	{
-		const char *wm = strstr(play_u8, "/playwm/");
+	extract_json_str_array(pa, oend, "url_list", &raw_urls);
+	for (ui = 0; ui < raw_urls.count; ++ui) {
+		char *u8 = win_wide_to_utf8(raw_urls.urls[ui]);
+		char fixed_u8[2048] = { 0 };
+		const char *wm;
 
+		if (!u8)
+			continue;
+		wm = strstr(u8, "/playwm/");
 		if (wm) {
-			size_t pre = (size_t)(wm - play_u8);
+			size_t pre = (size_t)(wm - u8);
 
 			snprintf(fixed_u8, sizeof(fixed_u8), "%.*s/play/%s",
-				 (int)pre, play_u8, wm + 8);
+				 (int)pre, u8, wm + 8);
 		} else {
-			snprintf(fixed_u8, sizeof(fixed_u8), "%s", play_u8);
+			snprintf(fixed_u8, sizeof(fixed_u8), "%s", u8);
 		}
+		url_list_add_unique(&media_urls, fixed_u8);
+		free(u8);
 	}
-	if (!safe_https_url(fixed_u8, media_url, 2048))
+	if (media_urls.count == 0)
 		goto out;
 
 	json_find_str(obj, oend, "desc", desc_u8, sizeof(desc_u8));
@@ -1243,10 +1323,16 @@ static bool try_douyin_fast_import(struct import_job *job,
 	_snwprintf(out_media, mcap, L"%ls\\dy_%ls_%08lx.mp4", vdir, dy_id,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
-	if (!curl_download_stream(job, media_url, out_media, MOBILE_UA_W,
-				  DY_REF_W, NULL))
-		goto out;
-	if (win_run_is_cancelled())
+	for (ui = 0; ui < media_urls.count; ++ui) {
+		if (win_run_is_cancelled())
+			goto out;
+		if (curl_download_stream(job, media_urls.urls[ui], out_media,
+					 MOBILE_UA_W, DY_REF_W, NULL)) {
+			downloaded = true;
+			break;
+		}
+	}
+	if (!downloaded || win_run_is_cancelled())
 		goto out;
 
 	download_cover_best_effort(pic_u8, vdir, L"dy", MOBILE_UA_W, DY_REF_W,
@@ -1263,6 +1349,8 @@ out:
 		DeleteFileW(out_media);
 		out_media[0] = L'\0';
 	}
+	url_list_free(&media_urls);
+	url_list_free(&raw_urls);
 	free(wtitle);
 	free(html);
 	return ok;
@@ -1312,7 +1400,7 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 {
 	wchar_t ks_id[64] = { 0 };
 	wchar_t page_url[256];
-	wchar_t media_url[2048] = { 0 };
+	struct bili_url_list media_urls = { 0 };
 	wchar_t vdir[WIN_PATH_CAP];
 	char *html = NULL;
 	const char *hend;
@@ -1322,6 +1410,8 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 	char pic_u8[2048] = { 0 };
 	char cap_u8[512] = { 0 };
 	wchar_t *wtitle = NULL;
+	int ui;
+	bool downloaded = false;
 	bool ok = false;
 
 	if (!extract_kuaishou_id(job->url, ks_id))
@@ -1343,13 +1433,30 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 		const char *arr = strchr(mv, '[');
 		const char *aend = arr ? find_matching_bracket(arr, '[', ']')
 				       : NULL;
+		const char *p = arr ? arr + 1 : NULL;
 
-		if (aend)
-			json_find_str(arr, aend, "url", mv_u8, sizeof(mv_u8));
+		while (p && aend && p < aend &&
+		       media_urls.count < BILI_CAND_MAX) {
+			const char *obj = strchr(p, '{');
+			const char *oend;
+
+			if (!obj || obj >= aend)
+				break;
+			oend = find_matching_bracket(obj, '{', '}');
+			if (!oend || oend > aend)
+				break;
+			mv_u8[0] = '\0';
+			if (json_find_str(obj, oend, "url", mv_u8,
+					  sizeof(mv_u8)) && mv_u8[0])
+				url_list_add_unique(&media_urls, mv_u8);
+			p = oend + 1;
+		}
 	}
-	if (!mv_u8[0])
-		json_find_str(html, hend, "photoUrl", mv_u8, sizeof(mv_u8));
-	if (!mv_u8[0] || !safe_https_url(mv_u8, media_url, 2048))
+	mv_u8[0] = '\0';
+	if (json_find_str(html, hend, "photoUrl", mv_u8, sizeof(mv_u8)) &&
+	    mv_u8[0])
+		url_list_add_unique(&media_urls, mv_u8);
+	if (media_urls.count == 0)
 		goto out;
 
 	json_find_str(html, hend, "caption", cap_u8, sizeof(cap_u8));
@@ -1367,10 +1474,16 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 	_snwprintf(out_media, mcap, L"%ls\\ks_%ls_%08lx.mp4", vdir, ks_id,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
-	if (!curl_download_stream(job, media_url, out_media, MOBILE_UA_W,
-				  KS_REF_W, NULL))
-		goto out;
-	if (win_run_is_cancelled())
+	for (ui = 0; ui < media_urls.count; ++ui) {
+		if (win_run_is_cancelled())
+			goto out;
+		if (curl_download_stream(job, media_urls.urls[ui], out_media,
+					 MOBILE_UA_W, KS_REF_W, NULL)) {
+			downloaded = true;
+			break;
+		}
+	}
+	if (!downloaded || win_run_is_cancelled())
 		goto out;
 
 	download_cover_best_effort(pic_u8, vdir, L"ks", MOBILE_UA_W, KS_REF_W,
@@ -1387,6 +1500,7 @@ out:
 		DeleteFileW(out_media);
 		out_media[0] = L'\0';
 	}
+	url_list_free(&media_urls);
 	free(wtitle);
 	free(html);
 	return ok;
@@ -1520,12 +1634,31 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	argv[n++] = job->url;
 	argv[n] = NULL;
 
-	if (!win_run_streamed(argv, on_ytdlp_line, job, &tail)) {
-		if (win_run_is_cancelled())
-			_snwprintf(job->message, 512, L"已取消导入");
-		else
-			set_job_error(job, L"下载失败", tail);
-		goto out;
+	{
+		int attempt;
+		bool run_ok = false;
+
+		for (attempt = 0; attempt < 2; ++attempt) {
+			free(tail);
+			tail = NULL;
+			DeleteFileW(pathfile);
+			run_ok = win_run_streamed(argv, on_ytdlp_line, job,
+						  &tail);
+			if (run_ok || win_run_is_cancelled() ||
+			    win_is_regular_file(pathfile))
+				break;
+			if (!tail || !strstr(tail, "403"))
+				break;
+			post_progress(job, 0.10, L"节点返回 403，正在重试");
+		}
+		if (!run_ok &&
+		    (win_run_is_cancelled() || !win_is_regular_file(pathfile))) {
+			if (win_run_is_cancelled())
+				_snwprintf(job->message, 512, L"已取消导入");
+			else
+				set_job_error(job, L"下载失败", tail);
+			goto out;
+		}
 	}
 	content = read_file_utf8(pathfile);
 	if (!content) {
@@ -1786,13 +1919,54 @@ static bool run_import(struct import_job *job)
 	if (!convert_audio(job, video, job->audio_path, fast_remux)) {
 		DeleteFileW(job->audio_path);
 		job->audio_path[0] = L'\0';
-		if (!win_run_is_cancelled()) {
+		if (used_fast && !win_run_is_cancelled()) {
+			/* 快路径媒体异常时清理残留并自动回退至 yt-dlp */
 			DeleteFileW(video);
-			if (fast_cover[0])
+			video[0] = L'\0';
+			if (fast_cover[0]) {
 				DeleteFileW(fast_cover);
+				fast_cover[0] = L'\0';
+			}
+			free(bili_sub_json);
+			bili_sub_json = NULL;
+			used_fast = false;
+			job->message[0] = L'\0';
+			post_progress(job, 0.12, L"切换备用解析链路");
+			if (!download_video(job, video, WIN_PATH_CAP))
+				return false;
+			if (win_run_is_cancelled()) {
+				_snwprintf(job->message, 512, L"已取消导入");
+				return false;
+			}
+			extract_track_name(video, name, WIN_PATH_CAP);
+			win_unique_audio_path(dir, name, L"m4a",
+					      job->audio_path, WIN_PATH_CAP);
+			{
+				const wchar_t *dot = wcsrchr(video, L'.');
+
+				fast_remux = dot &&
+					     (_wcsicmp(dot, L".m4a") == 0 ||
+					      _wcsicmp(dot, L".m4s") == 0 ||
+					      _wcsicmp(dot, L".mp4") == 0);
+			}
+			post_progress(job, 0.90, L"优化并转换音频");
+			if (!convert_audio(job, video, job->audio_path,
+					   fast_remux)) {
+				DeleteFileW(job->audio_path);
+				job->audio_path[0] = L'\0';
+				if (!win_run_is_cancelled())
+					DeleteFileW(video);
+				return false;
+			}
+		} else {
+			if (!win_run_is_cancelled()) {
+				DeleteFileW(video);
+				if (fast_cover[0])
+					DeleteFileW(fast_cover);
+			}
+			free(bili_sub_json);
+			return false;
 		}
-		free(bili_sub_json);
-		return false;
 	}
 	if (win_run_is_cancelled()) {
 		DeleteFileW(job->audio_path);

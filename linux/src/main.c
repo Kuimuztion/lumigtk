@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumiGTK Linux v1.4.2 (GTK4 + GStreamer + Cairo)：
+ * LumiGTK Linux v1.4.3 (GTK4 + GStreamer + Cairo)：
  * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ 平滑页面过渡；
  * - 完整歌单体系、我的收藏、每曲圆形封面头像、实时搜索 (Ctrl+F)、纯随机洗牌队列；
  * - 全屏沉浸播放页（自底向上平滑滑入、大圆形唱片旋转封面 + M3 动态极坐标波浪环、
@@ -78,7 +78,6 @@ struct app_state {
 	GtkWidget		*np_title;
 	GtkWidget		*np_fav_btn;
 	GtkWidget		*np_speed_btn;
-	GtkWidget		*np_queue_btn;
 	GtkWidget		*np_lyrics_btn;
 	GtkWidget		*np_scrubber;
 	GtkWidget		*np_pos_lbl;
@@ -621,21 +620,6 @@ static void sync_float_lyrics_now(int64_t pos_ns)
 	g_free(title_tmp);
 }
 
-static void update_queue_btn_label(void)
-{
-	int qcnt;
-	char buf[32];
-
-	if (!app.np_queue_btn)
-		return;
-	qcnt = queue_up_next_count(&app.queue);
-	if (qcnt > 0)
-		g_snprintf(buf, sizeof(buf), "待播(%d)", qcnt);
-	else
-		g_snprintf(buf, sizeof(buf), "待播");
-	gtk_button_set_label(GTK_BUTTON(app.np_queue_btn), buf);
-}
-
 static void play_track_path(const char *path, int64_t start_ns, bool paused)
 {
 	char *title;
@@ -663,7 +647,6 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	app.playing = g_strdup(path);
 	audio_opt_set_playing(app.playing);
 	queue_on_selected(&app.queue, app.playing);
-	update_queue_btn_label();
 
 	title = title_of_path(app.playing);
 	fn = fname_of_path(app.playing);
@@ -1725,16 +1708,12 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 		}
 		break;
 	case 13: /* 下一首播放 */
-		if (queue_play_next(&app.queue, path_owned)) {
-			update_queue_btn_label();
+		if (queue_play_next(&app.queue, path_owned))
 			set_status("已插入为下一首播放");
-		}
 		break;
 	case 14: /* 加入待播队列 */
-		if (queue_enqueue(&app.queue, path_owned)) {
-			update_queue_btn_label();
+		if (queue_enqueue(&app.queue, path_owned))
 			set_status("已添加到待播队列末尾");
-		}
 		break;
 	case 15: /* 编辑标签 */
 		{
@@ -3742,67 +3721,6 @@ static void on_np_lyrics_act(GtkWidget *btn, gpointer p)
 	}
 }
 
-static void on_queue_item_remove(GtkWidget *btn, gpointer p)
-{
-	int idx = GPOINTER_TO_INT(p);
-	GtkWidget *pop = gtk_widget_get_ancestor(btn, GTK_TYPE_POPOVER);
-
-	if (pop)
-		gtk_popover_popdown(GTK_POPOVER(pop));
-	if (idx < 0) {
-		queue_up_next_clear(&app.queue);
-		set_status("已清空待播队列");
-	} else {
-		queue_up_next_remove(&app.queue, idx);
-		set_status("已从待播队列移出");
-	}
-	update_queue_btn_label();
-}
-
-static void open_queue_popover(GtkWidget *anchor, gpointer u)
-{
-	int cnt = queue_up_next_count(&app.queue);
-	GtkWidget *pop;
-	GtkWidget *box;
-	int i;
-
-	(void)u;
-	if (cnt <= 0) {
-		set_status("待播队列为空（可在曲目三点菜单选择“下一首播放”）");
-		return;
-	}
-	pop = gtk_popover_new();
-	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-	for (i = 0; i < cnt && i < 20; ++i) {
-		const char *path = queue_up_next_get(&app.queue, i);
-		char *t = path ? title_of_path(path) : g_strdup("未知曲目");
-		char lb[160];
-		GtkWidget *b;
-
-		g_snprintf(lb, sizeof(lb), "%d. %s（点击移出）", i + 1, t);
-		b = gtk_button_new_with_label(lb);
-		gtk_widget_add_css_class(b, "menu-item");
-		g_signal_connect(b, "clicked", G_CALLBACK(on_queue_item_remove),
-				 GINT_TO_POINTER(i));
-		gtk_box_append(GTK_BOX(box), b);
-		g_free(t);
-	}
-	{
-		GtkWidget *clr = gtk_button_new_with_label("清空全部待播队列");
-
-		gtk_widget_add_css_class(clr, "menu-item");
-		gtk_widget_add_css_class(clr, "danger");
-		g_signal_connect(clr, "clicked",
-				 G_CALLBACK(on_queue_item_remove),
-				 GINT_TO_POINTER(-1));
-		gtk_box_append(GTK_BOX(box), clr);
-	}
-	gtk_popover_set_child(GTK_POPOVER(pop), box);
-	gtk_widget_set_parent(pop, anchor);
-	g_signal_connect(pop, "closed", G_CALLBACK(gtk_widget_unparent), NULL);
-	gtk_popover_popup(GTK_POPOVER(pop));
-}
-
 static void open_lyrics_popover(GtkWidget *anchor, gpointer u)
 {
 	GtkWidget *pop = gtk_popover_new();
@@ -4161,17 +4079,13 @@ static GtkWidget *build_now_playing_shell(void)
 	gtk_widget_set_hexpand(app.np_title, TRUE);
 
 	app.np_fav_btn = gtk_button_new_with_label("♡");
-	app.np_queue_btn = gtk_button_new_with_label("待播");
 	app.np_speed_btn = gtk_button_new_with_label("倍速 1x");
 	app.np_lyrics_btn = gtk_button_new_with_label("歌词");
 	gtk_widget_add_css_class(app.np_fav_btn, "np-fav");
-	gtk_widget_add_css_class(app.np_queue_btn, "np-pill");
 	gtk_widget_add_css_class(app.np_speed_btn, "np-pill");
 	gtk_widget_add_css_class(app.np_lyrics_btn, "np-pill");
 	g_signal_connect(app.np_fav_btn, "clicked",
 			 G_CALLBACK(on_np_fav_click), NULL);
-	g_signal_connect(app.np_queue_btn, "clicked",
-			 G_CALLBACK(open_queue_popover), NULL);
 	g_signal_connect(app.np_speed_btn, "clicked",
 			 G_CALLBACK(open_speed_popover), NULL);
 	g_signal_connect(app.np_lyrics_btn, "clicked",
@@ -4179,7 +4093,6 @@ static GtkWidget *build_now_playing_shell(void)
 
 	gtk_box_append(GTK_BOX(trow), app.np_title);
 	gtk_box_append(GTK_BOX(trow), app.np_fav_btn);
-	gtk_box_append(GTK_BOX(trow), app.np_queue_btn);
 	gtk_box_append(GTK_BOX(trow), app.np_speed_btn);
 	gtk_box_append(GTK_BOX(trow), app.np_lyrics_btn);
 

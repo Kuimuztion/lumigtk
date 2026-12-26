@@ -266,16 +266,29 @@ class VideoImporter(
                 val template = File(workDir, "%(title).60s [%(id)s].%(ext)s")
                         .absolutePath
                 val req = buildDownloadRequest(resolved, template, cookiesFile)
-                runCatching {
-                        YoutubeDL.getInstance().execute(req, "lumi_import") {
-                                pct, _, line ->
-                                reportDownloadProgress(pct, line, onProgress)
+                var lastErr: Throwable? = null
+                for (attempt in 0 until 2) {
+                        val res = runCatching {
+                                YoutubeDL.getInstance().execute(req, "lumi_import") {
+                                        pct, _, line ->
+                                        reportDownloadProgress(pct, line, onProgress)
+                                }
                         }
-                }.onFailure { err ->
+                        if (res.isSuccess || findProducedMedia(workDir) != null) {
+                                lastErr = null
+                                break
+                        }
                         checkCancelled()
-                        if (findProducedMedia(workDir) == null) {
-                                throw err
+                        lastErr = res.exceptionOrNull()
+                        val msg = lastErr?.message.orEmpty()
+                        if (attempt == 0 && msg.contains("403")) {
+                                onProgress(0.10f, "节点返回 403，正在重试")
+                                continue
                         }
+                        break
+                }
+                if (lastErr != null && findProducedMedia(workDir) == null) {
+                        throw lastErr
                 }
                 checkCancelled()
 
@@ -328,33 +341,35 @@ class VideoImporter(
                 val playJson = httpGetText(playUrl, cookieHeader) ?: return null
                 checkCancelled()
                 val streams = parseBiliDashAudioStreams(playJson)
-                val chosen = pickBestBiliStream(streams, targetBitrateKbps)
-                        ?: return null
+                val ordered = orderBiliStreams(streams, targetBitrateKbps)
+                if (ordered.isEmpty()) return null
 
                 val m4sFile = File(workDir, "bili_${ref.bvid}.m4s")
                 var downloaded = false
-                for (u in chosen.urls) {
-                        checkCancelled()
-                        if (downloadBinaryStream(
-                                        rawUrl = u,
-                                        dstFile = m4sFile,
-                                        cookieHeader = cookieHeader,
-                                        referer = BILI_REFERER,
-                                        onProgress = { pct ->
-                                                val frac = 0.14f + 0.72f * pct
-                                                onProgress(
-                                                        frac,
-                                                        "下载音频 ${"%.1f".format(pct * 100f)}%",
-                                                )
-                                        },
-                                )
-                        ) {
-                                downloaded = true
-                                break
+                outer@ for (stream in ordered) {
+                        for (u in stream.urls) {
+                                checkCancelled()
+                                if (downloadBinaryStream(
+                                                rawUrl = u,
+                                                dstFile = m4sFile,
+                                                cookieHeader = cookieHeader,
+                                                referer = BILI_REFERER,
+                                                onProgress = { pct ->
+                                                        val frac = 0.14f + 0.72f * pct
+                                                        onProgress(
+                                                                frac,
+                                                                "下载音频 ${"%.1f".format(pct * 100f)}%",
+                                                        )
+                                                },
+                                        ) && isValidMediaFile(m4sFile)
+                                ) {
+                                        downloaded = true
+                                        break@outer
+                                }
+                                m4sFile.delete()
                         }
-                        m4sFile.delete()
                 }
-                if (!downloaded || !m4sFile.isFile || m4sFile.length() < 1024L) {
+                if (!downloaded) {
                         return null
                 }
                 checkCancelled()
@@ -450,9 +465,13 @@ class VideoImporter(
                 val slice = html.substring(objStart, objEnd + 1)
                 val paPos = slice.indexOf("\"play_addr\"")
                 if (paPos < 0) return null
-                val rawPlay = extractStringArray(slice.substring(paPos), "url_list")
-                        .firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
-                val mediaUrl = normalizeToHttps(rawPlay.replace("/playwm/", "/play/"))
+                val mediaUrls = extractStringArray(slice.substring(paPos), "url_list")
+                        .asSequence()
+                        .filter { it.isNotBlank() }
+                        .map { normalizeToHttps(it.replace("/playwm/", "/play/")) }
+                        .distinct()
+                        .toList()
+                if (mediaUrls.isEmpty()) return null
                 val desc = extractJsonString(slice, "desc").orEmpty()
                         .substringBefore(" #").trim()
                 val covPos = slice.indexOf("\"cover\"")
@@ -464,22 +483,30 @@ class VideoImporter(
                 }
 
                 val mp4File = File(workDir, "dy_$dyId.mp4")
-                if (!downloadBinaryStream(
-                                rawUrl = mediaUrl,
-                                dstFile = mp4File,
-                                cookieHeader = null,
-                                referer = DY_REFERER,
-                                userAgent = IOS_MOBILE_UA,
-                                onProgress = { pct ->
-                                        val frac = 0.14f + 0.72f * pct
-                                        onProgress(
-                                                frac,
-                                                "下载音频 ${"%.1f".format(pct * 100f)}%",
-                                        )
-                                },
-                        )
-                ) {
+                var downloaded = false
+                for (mediaUrl in mediaUrls) {
+                        checkCancelled()
+                        if (downloadBinaryStream(
+                                        rawUrl = mediaUrl,
+                                        dstFile = mp4File,
+                                        cookieHeader = null,
+                                        referer = DY_REFERER,
+                                        userAgent = IOS_MOBILE_UA,
+                                        onProgress = { pct ->
+                                                val frac = 0.14f + 0.72f * pct
+                                                onProgress(
+                                                        frac,
+                                                        "下载音频 ${"%.1f".format(pct * 100f)}%",
+                                                )
+                                        },
+                                ) && isValidMediaFile(mp4File)
+                        ) {
+                                downloaded = true
+                                break
+                        }
                         mp4File.delete()
+                }
+                if (!downloaded) {
                         return null
                 }
                 checkCancelled()
@@ -534,8 +561,9 @@ class VideoImporter(
                         maxBytes = 4 * 1024 * 1024,
                 ) ?: return null
                 checkCancelled()
+                val mediaUrls = ArrayList<String>()
                 val mvPos = html.indexOf("\"mainMvUrls\"")
-                val mvUrl = if (mvPos >= 0) {
+                if (mvPos >= 0) {
                         val arrStart = html.indexOf('[', mvPos)
                         val arrEnd = if (arrStart >= 0) {
                                 findMatchingBracket(html, arrStart, '[', ']')
@@ -543,17 +571,31 @@ class VideoImporter(
                                 -1
                         }
                         if (arrEnd > arrStart) {
-                                extractJsonString(
-                                        html.substring(arrStart, arrEnd + 1),
-                                        "url",
-                                )
-                        } else {
-                                null
+                                var p = arrStart + 1
+                                while (p < arrEnd && mediaUrls.size < 6) {
+                                        val objStart = html.indexOf('{', p)
+                                        if (objStart < 0 || objStart >= arrEnd) break
+                                        val objEnd = findMatchingBracket(
+                                                html, objStart, '{', '}',
+                                        )
+                                        if (objEnd <= objStart || objEnd > arrEnd) break
+                                        val u = extractJsonString(
+                                                html.substring(objStart, objEnd + 1),
+                                                "url",
+                                        )
+                                        if (!u.isNullOrBlank()) {
+                                                val norm = normalizeToHttps(u)
+                                                if (norm !in mediaUrls) mediaUrls.add(norm)
+                                        }
+                                        p = objEnd + 1
+                                }
                         }
-                } else {
-                        null
-                } ?: extractJsonString(html, "photoUrl") ?: return null
-                val mediaUrl = normalizeToHttps(mvUrl)
+                }
+                extractJsonString(html, "photoUrl")?.takeIf { it.isNotBlank() }?.let {
+                        val norm = normalizeToHttps(it)
+                        if (norm !in mediaUrls) mediaUrls.add(norm)
+                }
+                if (mediaUrls.isEmpty()) return null
                 val caption = extractJsonString(html, "caption").orEmpty()
                         .substringBefore(" #").trim()
                 val covPos = html.indexOf("\"coverUrls\"")
@@ -577,22 +619,30 @@ class VideoImporter(
                 }
 
                 val mp4File = File(workDir, "ks_$ksId.mp4")
-                if (!downloadBinaryStream(
-                                rawUrl = mediaUrl,
-                                dstFile = mp4File,
-                                cookieHeader = null,
-                                referer = KS_REFERER,
-                                userAgent = IOS_MOBILE_UA,
-                                onProgress = { pct ->
-                                        val frac = 0.14f + 0.72f * pct
-                                        onProgress(
-                                                frac,
-                                                "下载音频 ${"%.1f".format(pct * 100f)}%",
-                                        )
-                                },
-                        )
-                ) {
+                var downloaded = false
+                for (mediaUrl in mediaUrls) {
+                        checkCancelled()
+                        if (downloadBinaryStream(
+                                        rawUrl = mediaUrl,
+                                        dstFile = mp4File,
+                                        cookieHeader = null,
+                                        referer = KS_REFERER,
+                                        userAgent = IOS_MOBILE_UA,
+                                        onProgress = { pct ->
+                                                val frac = 0.14f + 0.72f * pct
+                                                onProgress(
+                                                        frac,
+                                                        "下载音频 ${"%.1f".format(pct * 100f)}%",
+                                                )
+                                        },
+                                ) && isValidMediaFile(mp4File)
+                        ) {
+                                downloaded = true
+                                break
+                        }
                         mp4File.delete()
+                }
+                if (!downloaded) {
                         return null
                 }
                 checkCancelled()
@@ -1359,11 +1409,76 @@ class VideoImporter(
                                         if (it.isNotBlank()) urls.add(it)
                                 }
                                 if (urls.isNotEmpty()) {
-                                        result.add(BiliAudioStream(id, bw, urls))
+                                        val dedup = urls.distinct()
+                                        val prioritized = dedup.filterNot(::isPcdnUrl) +
+                                                dedup.filter(::isPcdnUrl)
+                                        result.add(BiliAudioStream(id, bw, prioritized))
                                 }
                                 pos = objEnd + 1
                         }
                         return result
+                }
+
+                internal fun isPcdnUrl(url: String): Boolean {
+                        val host = runCatching { URI(normalizeToHttps(url)).host?.lowercase() }
+                                .getOrNull() ?: return false
+                        return hostMatches(host, "mcdn.bilivideo.cn") ||
+                                hostMatches(host, "mcdn.bilivideo.com") ||
+                                hostMatches(host, "szbdyd.com")
+                }
+
+                /**
+                 * 校验已下载媒体文件的最小体积与容器魔数，拒绝 302 HTML 跳转页及 JSON/XML 错误正文。
+                 */
+                internal fun isValidMediaFile(file: File): Boolean {
+                        if (!file.isFile || file.length() < 1024L) {
+                                return false
+                        }
+                        val hdr = ByteArray(32)
+                        val n = runCatching {
+                                file.inputStream().use { it.read(hdr) }
+                        }.getOrDefault(0)
+                        if (n < 12) {
+                                return false
+                        }
+                        var i = if (n >= 3 &&
+                                (hdr[0].toInt() and 0xFF) == 0xEF &&
+                                (hdr[1].toInt() and 0xFF) == 0xBB &&
+                                (hdr[2].toInt() and 0xFF) == 0xBF
+                        ) 3 else 0
+                        while (i < n && hdr[i].toInt().toChar() in charArrayOf(' ', '\t', '\r', '\n')) {
+                                i++
+                        }
+                        if (i < n && hdr[i].toInt().toChar() in charArrayOf('<', '{', '[')) {
+                                return false
+                        }
+                        val box = String(hdr, 4, 4, Charsets.ISO_8859_1)
+                        if (box in setOf("ftyp", "styp", "moov", "moof", "mdat", "free", "sidx")) {
+                                return true
+                        }
+                        val b0 = hdr[0].toInt() and 0xFF
+                        val b1 = hdr[1].toInt() and 0xFF
+                        val b2 = hdr[2].toInt() and 0xFF
+                        val b3 = hdr[3].toInt() and 0xFF
+                        if (b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3) {
+                                return true
+                        }
+                        val head4 = String(hdr, 0, 4, Charsets.ISO_8859_1)
+                        if (head4 in setOf("OggS", "fLaC", "RIFF", "FLV\u0001") ||
+                                head4.startsWith("ID3")
+                        ) {
+                                return true
+                        }
+                        return b0 == 0xFF && (b1 and 0xE0) == 0xE0
+                }
+
+                internal fun orderBiliStreams(
+                        streams: List<BiliAudioStream>,
+                        targetBitrateKbps: Int,
+                ): List<BiliAudioStream> {
+                        val best = pickBestBiliStream(streams, targetBitrateKbps)
+                                ?: return emptyList()
+                        return listOf(best) + streams.filter { it !== best }
                 }
 
                 internal fun pickBestBiliStream(

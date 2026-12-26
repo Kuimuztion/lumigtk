@@ -307,7 +307,6 @@ fun LumiAppScreen(
                                 onFetchOnlineLyrics = onFetchOnlineLyrics,
                                 onClearLyrics = onClearLyrics,
                                 onShiftLyricsOffset = onShiftLyricsOffset,
-                                onOpenUpNext = { showUpNextDialog = true },
                         )
                 }
 

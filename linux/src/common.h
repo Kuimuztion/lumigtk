@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME	"lumigtk"
-#define APP_VERSION	"1.4.2"
+#define APP_VERSION	"1.4.3"
 
 /*
  * config_dir - 获取并确保创建应用配置目录（~/.config/lumigtk）
@@ -208,5 +208,39 @@ bool resolve_public_https_redirects(const char *url, const char *ua,
 				    const char *cookie_domain,
 				    int max_hops, bool cancelable,
 				    char *out_url, size_t out_cap);
+
+/* 安全 HTTPS 直接 GET（逐跳跟随 3xx 并强制校验公网 DNS 与 Cookie 域隔离）参数 */
+struct http_opts {
+	const char	*ua;
+	const char	*referer;
+	const char	*cookies;
+	const char	*cookie_domain;
+	size_t		max_bytes;
+	int		max_hops;
+	int		timeout_sec;
+	bool		cancelable;
+	bool		show_progress;
+	bool		compressed;
+};
+
+/*
+ * is_valid_media_file - 校验已下载音视频文件的最小体积与容器魔数
+ * 拒绝空文件、302 HTML 跳转页及 JSON/XML 错误正文。
+ */
+bool is_valid_media_file(const char *path);
+
+/*
+ * http_download_file - 直接通过 GET 逐跳安全跟随 HTTPS 重定向并下载到目标文件
+ * 规避 HEAD(200) 与 GET(302) 行为不一致导致的 HTML 误存，每跳强制校验公网 DNS 与 Cookie 隔离。
+ */
+bool http_download_file(const char *url, const char *dst_path,
+			const struct http_opts *opts,
+			line_fn on_line, void *cb_data);
+
+/*
+ * http_fetch_text - 直接通过 GET 安全抓取公网 HTTPS 文本响应（仅接受 HTTP 200）
+ */
+bool http_fetch_text(const char *url, const struct http_opts *opts,
+		     char **out_text);
 
 #endif /* LUMIGTK_COMMON_H */

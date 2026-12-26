@@ -1318,7 +1318,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 @Suppress("DEPRECATION")
                                 app.packageManager.getPackageInfo(app.packageName, 0)
                                         .versionName
-                        }.getOrNull().orEmpty().ifEmpty { "1.4.2" }
+                        }.getOrNull().orEmpty().ifEmpty { "1.4.3" }
                         val res = withContext(Dispatchers.IO) {
                                 backupManager.checkOfficialUpdate(curVer)
                         }

@@ -652,4 +652,54 @@ class LumiCoreTest {
                 assertFalse(LanSyncManager.isPrivateLanIpv4("8.8.8.8"))
                 assertFalse(LanSyncManager.isPrivateLanIpv4("172.32.0.1"))
         }
+
+        @Test
+        fun biliStreamOrderingDeprioritizesPcdnAndValidatesMediaHeader() {
+                val playJson = """
+                        {"data":{"dash":{"audio":[
+                          {"id":30280,"bandwidth":173000,
+                           "baseUrl":"https://xy1x2x3x4xy.mcdn.bilivideo.cn:8082/a.m4s",
+                           "backupUrl":["https://cn-gddg-cm-01-02.bilivideo.com/a.m4s"]},
+                          {"id":30216,"bandwidth":65000,
+                           "baseUrl":"https://upos-sz-estgoss.bilivideo.com/b.m4s"}
+                        ]}}}
+                """.trimIndent()
+                val streams = VideoImporter.parseBiliDashAudioStreams(playJson)
+                assertEquals(2, streams.size)
+                val ordered = VideoImporter.orderBiliStreams(streams, 128)
+                assertEquals(30280, ordered.first().id)
+                assertEquals(
+                        "https://cn-gddg-cm-01-02.bilivideo.com/a.m4s",
+                        ordered.first().urls.first(),
+                )
+                assertEquals(
+                        "https://xy1x2x3x4xy.mcdn.bilivideo.cn:8082/a.m4s",
+                        ordered.first().urls.last(),
+                )
+
+                val tmpDir = java.io.File.createTempFile("lumi_media_", "").apply {
+                        delete()
+                        mkdirs()
+                }
+                try {
+                        val html302 = java.io.File(tmpDir, "302.m4s")
+                        html302.writeText(
+                                "<html><head><title>302 Found</title></head></html>".repeat(40),
+                        )
+                        assertFalse(VideoImporter.isValidMediaFile(html302))
+
+                        val tiny = java.io.File(tmpDir, "tiny.m4s")
+                        tiny.writeBytes(byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 0, 0, 0, 0))
+                        assertFalse(VideoImporter.isValidMediaFile(tiny))
+
+                        val good = java.io.File(tmpDir, "good.m4s")
+                        val buf = ByteArray(2048)
+                        buf[3] = 0x20
+                        "ftypiso5".toByteArray().copyInto(buf, 4)
+                        good.writeBytes(buf)
+                        assertTrue(VideoImporter.isValidMediaFile(good))
+                } finally {
+                        tmpDir.deleteRecursively()
+                }
+        }
 }

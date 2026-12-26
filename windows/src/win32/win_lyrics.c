@@ -1394,52 +1394,22 @@ static bool is_safe_public_https(const wchar_t *url)
 static char *curl_https_get(const wchar_t *url, const wchar_t *referer,
 			    const wchar_t *cookies)
 {
-	const wchar_t *argv[28];
-	wchar_t final_url[2048];
-	const wchar_t *host = NULL;
-	size_t hlen = 0;
+	struct win_http_opts opts = {
+		.ua = LYRICS_UA_W,
+		.referer = referer,
+		.cookies = cookies,
+		.cookie_domain = L"bilibili.com",
+		.max_bytes = 2U * 1024U * 1024U,
+		.max_hops = 4,
+		.timeout_sec = 12,
+		.cancelable = false,
+		.show_progress = false,
+		.compressed = true,
+	};
 	char *out = NULL;
-	int n = 0;
 
-	if (!win_resolve_public_https_redirects(url, LYRICS_UA_W, referer,
-						cookies, L"bilibili.com",
-						3, false,
-						final_url, 2048))
+	if (!win_http_fetch_text(url, &opts, &out))
 		return NULL;
-	if (!win_extract_public_url_host(final_url, true, &host, &hlen))
-		return NULL;
-	argv[n++] = L"curl";
-	argv[n++] = L"-sS";
-	argv[n++] = L"--fail";
-	argv[n++] = L"--compressed";
-	argv[n++] = L"--proto";
-	argv[n++] = L"=https";
-	argv[n++] = L"--max-redirs";
-	argv[n++] = L"0";
-	argv[n++] = L"--connect-timeout";
-	argv[n++] = L"8";
-	argv[n++] = L"--max-time";
-	argv[n++] = L"12";
-	argv[n++] = L"--max-filesize";
-	argv[n++] = L"2097152";
-	argv[n++] = L"-A";
-	argv[n++] = LYRICS_UA_W;
-	if (referer && *referer) {
-		argv[n++] = L"-e";
-		argv[n++] = referer;
-	}
-	if (cookies && *cookies &&
-	    win_host_matches_domain(host, hlen, L"bilibili.com")) {
-		argv[n++] = L"-b";
-		argv[n++] = cookies;
-	}
-	argv[n++] = L"--";
-	argv[n++] = final_url;
-	argv[n] = NULL;
-	if (!win_run_command(argv, &out) || !out || !*out) {
-		free(out);
-		return NULL;
-	}
 	return out;
 }
 

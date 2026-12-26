@@ -158,7 +158,6 @@ enum ui_hit {
 	HIT_NP_BTN_FAV,
 	HIT_NP_BTN_SPEED,
 	HIT_NP_BTN_LYRICS,
-	HIT_NP_BTN_QUEUE,
 	HIT_NP_BTN_FLRC,
 	HIT_NP_LRC_MINUS,
 	HIT_NP_LRC_RESET,
@@ -459,7 +458,6 @@ struct app_state {
 	D2D1_RECT_F		rc_np_btn_fav;
 	D2D1_RECT_F		rc_np_btn_speed;
 	D2D1_RECT_F		rc_np_btn_lyrics;
-	D2D1_RECT_F		rc_np_btn_queue;
 	D2D1_RECT_F		rc_np_btn_flrc;
 	D2D1_RECT_F		rc_np_lrc_minus;
 	D2D1_RECT_F		rc_np_lrc_reset;
@@ -3226,47 +3224,6 @@ static void do_shift_current_lyrics(int delta_ms)
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
-static void show_up_next_popup(void)
-{
-	int cnt = win_queue_up_next_count(&g_app.queue);
-	HMENU hm;
-	POINT pt;
-	int i;
-	UINT cmd;
-
-	if (cnt <= 0) {
-		set_status(L"待播队列为空（在曲目三点菜单选择“下一首播放”即可加入）");
-		return;
-	}
-	hm = CreatePopupMenu();
-	if (!hm)
-		return;
-	for (i = 0; i < cnt && i < 20; ++i) {
-		const wchar_t *p = win_queue_up_next_get(&g_app.queue, i);
-		int ti = p ? find_track(p) : -1;
-		wchar_t lbl[160];
-
-		win_swprintf(lbl, 160, L"%d. %ls（点击移出）", i + 1,
-			     ti >= 0 ? g_app.tracks[ti].title : L"未知曲目");
-		AppendMenuW(hm, MF_STRING, (UINT_PTR)(45000 + i), lbl);
-	}
-	AppendMenuW(hm, MF_SEPARATOR, 0, NULL);
-	AppendMenuW(hm, MF_STRING, 45999, L"清空全部待播队列");
-	GetCursorPos(&pt);
-	cmd = (UINT)TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON,
-				   pt.x, pt.y, 0, g_app.hwnd, NULL);
-	DestroyMenu(hm);
-	if (cmd == 45999) {
-		win_queue_up_next_clear(&g_app.queue);
-		set_status(L"已清空待播队列");
-		InvalidateRect(g_app.hwnd, NULL, FALSE);
-	} else if (cmd >= 45000 && cmd < 45000 + (UINT)cnt) {
-		win_queue_up_next_remove(&g_app.queue, (int)(cmd - 45000));
-		set_status(L"已从待播队列移出");
-		InvalidateRect(g_app.hwnd, NULL, FALSE);
-	}
-}
-
 static void on_replay_gain_changed_cb(bool enabled, void *ctx)
 {
 	int cur = find_track(g_app.playing);
@@ -3471,14 +3428,13 @@ static void compute_now_playing_layout(float w, float h)
 		g_app.np_ring_cx - cover_d * 0.5f,
 		g_app.np_ring_cy - cover_d * 0.5f, cover_d, cover_d);
 
-	/* 播放页底部控制台：右侧收藏心形 + 待播队列 + 桌面词 + 倍速 + 歌词胶囊 */
+	/* 播放页底部控制台：右侧收藏心形 + 桌面词 + 倍速 + 歌词胶囊 */
 	y = g_app.rc_np_deck.top + 14.0f;
 	{
 		float rx = g_app.rc_np_deck.right - 18.0f;
 		float bw_lyr = 82.0f;
 		float bw_spd = 82.0f;
 		float bw_flrc = 64.0f;
-		float bw_q = 66.0f;
 		float bw_fav = 34.0f;
 		float sm_h = SPEED_MENU_COUNT * SPEED_MENU_ITEM_H +
 			     MENU_PAD * 2.0f;
@@ -3492,11 +3448,8 @@ static void compute_now_playing_layout(float w, float h)
 		g_app.rc_np_btn_flrc = win_d2d_rect(
 			g_app.rc_np_btn_speed.left - 6.0f - bw_flrc, y,
 			bw_flrc, 30.0f);
-		g_app.rc_np_btn_queue = win_d2d_rect(
-			g_app.rc_np_btn_flrc.left - 6.0f - bw_q, y,
-			bw_q, 30.0f);
 		g_app.rc_np_btn_fav = win_d2d_rect(
-			g_app.rc_np_btn_queue.left - 6.0f - bw_fav, y - 2.0f,
+			g_app.rc_np_btn_flrc.left - 6.0f - bw_fav, y - 2.0f,
 			bw_fav, 34.0f);
 		sm_x = g_app.rc_np_btn_speed.right - SPEED_MENU_W;
 		if (sm_x < pad)
@@ -5395,21 +5348,8 @@ static void paint_now_playing_page(void)
 		format_speed_label(spd_num, 16, g_app.cfg.playback_speed);
 		_snwprintf(spd_lbl, 32, L"倍速 %ls", spd_num);
 		spd_lbl[31] = L'\0';
-		{
-			wchar_t q_lbl[24];
-			int qcnt = win_queue_up_next_count(&g_app.queue);
-
-			if (qcnt > 0)
-				win_swprintf(q_lbl, 24, L"待播(%d)", qcnt);
-			else
-				win_swprintf(q_lbl, 24, L"待播");
-			paint_np_action_pill(g_app.rc_np_btn_queue,
-					     HIT_NP_BTN_QUEUE, q_lbl,
-					     qcnt > 0);
-			paint_np_action_pill(g_app.rc_np_btn_flrc,
-					     HIT_NP_BTN_FLRC, L"桌面词",
-					     g_app.cfg.desktop_lyrics);
-		}
+		paint_np_action_pill(g_app.rc_np_btn_flrc, HIT_NP_BTN_FLRC,
+				     L"桌面词", g_app.cfg.desktop_lyrics);
 		paint_np_action_pill(
 			g_app.rc_np_btn_speed, HIT_NP_BTN_SPEED, spd_lbl,
 			g_app.speed_menu_open ||
@@ -6251,8 +6191,6 @@ static enum ui_hit hit_test(float x, float y, int *out_idx)
 
 		if (win_pt_in_circle(x, y, g_app.rc_np_btn_fav))
 			return HIT_NP_BTN_FAV;
-		if (win_pt_in_rect(x, y, g_app.rc_np_btn_queue))
-			return HIT_NP_BTN_QUEUE;
 		if (win_pt_in_rect(x, y, g_app.rc_np_btn_flrc))
 			return HIT_NP_BTN_FLRC;
 		if (win_pt_in_rect(x, y, g_app.rc_np_btn_speed))
@@ -6652,9 +6590,6 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 	case HIT_NP_BTN_FAV:
 		if (cur >= 0)
 			do_toggle_favorite(cur);
-		return;
-	case HIT_NP_BTN_QUEUE:
-		show_up_next_popup();
 		return;
 	case HIT_NP_BTN_FLRC:
 		on_desktop_lyrics_changed_cb(!g_app.cfg.desktop_lyrics, NULL);

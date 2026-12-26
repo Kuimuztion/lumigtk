@@ -770,8 +770,7 @@ static bool is_public_ipv4_bytes(const unsigned char b[4])
 		return false;
 	if (b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2))
 		return false;
-	if (b[0] == 198 && (b[1] == 18 || b[1] == 19))
-		return false;
+	/* 注：保留 RFC 2544 198.18.0.0/15 以兼容 Clash/sing-box/Mihomo TUN Fake-IP 代理 */
 	if (b[0] >= 224)
 		return false;
 	return true;
@@ -1048,5 +1047,320 @@ bool resolve_public_https_redirects(const char *url, const char *ua,
 	}
 	if (g_strlcpy(out_url, cur, out_cap) >= out_cap)
 		return false;
+	return true;
+}
+
+bool is_valid_media_file(const char *path)
+{
+	GStatBuf st;
+	unsigned char hdr[32];
+	FILE *fp;
+	size_t n;
+	size_t i = 0;
+
+	if (!path || !*path)
+		return false;
+	if (g_stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 1024)
+		return false;
+	fp = g_fopen(path, "rb");
+	if (!fp)
+		return false;
+	n = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (n < 12)
+		return false;
+
+	/* 明确拒绝 HTML / XML / JSON 错误正文 */
+	if (n >= 3 && hdr[0] == 0xEF && hdr[1] == 0xBB && hdr[2] == 0xBF)
+		i = 3;
+	while (i < n && (hdr[i] == ' ' || hdr[i] == '\t' ||
+			 hdr[i] == '\r' || hdr[i] == '\n'))
+		++i;
+	if (i < n && (hdr[i] == '<' || hdr[i] == '{' || hdr[i] == '['))
+		return false;
+
+	/* ISO BMFF（MP4 / M4A / M4S 分片） */
+	if (memcmp(hdr + 4, "ftyp", 4) == 0 ||
+	    memcmp(hdr + 4, "styp", 4) == 0 ||
+	    memcmp(hdr + 4, "moov", 4) == 0 ||
+	    memcmp(hdr + 4, "moof", 4) == 0 ||
+	    memcmp(hdr + 4, "mdat", 4) == 0 ||
+	    memcmp(hdr + 4, "free", 4) == 0 ||
+	    memcmp(hdr + 4, "sidx", 4) == 0)
+		return true;
+	/* WebM / Matroska */
+	if (hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF &&
+	    hdr[3] == 0xA3)
+		return true;
+	/* Ogg / FLAC / RIFF / FLV / ID3 / MPEG ADTS-MP3 */
+	if (memcmp(hdr, "OggS", 4) == 0 || memcmp(hdr, "fLaC", 4) == 0 ||
+	    memcmp(hdr, "RIFF", 4) == 0 || memcmp(hdr, "FLV\x01", 4) == 0 ||
+	    memcmp(hdr, "ID3", 3) == 0 ||
+	    (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0))
+		return true;
+	return false;
+}
+
+static bool parse_http_hdr_file(const char *hdr_path, int *out_code,
+				char *out_loc, size_t loc_cap)
+{
+	FILE *fp;
+	char line[2560];
+	bool saw_status = false;
+
+	*out_code = 0;
+	if (out_loc && loc_cap > 0)
+		out_loc[0] = '\0';
+	fp = g_fopen(hdr_path, "rb");
+	if (!fp)
+		return false;
+	while (fgets(line, sizeof(line), fp)) {
+		size_t len = strlen(line);
+
+		while (len > 0 && (line[len - 1] == '\r' ||
+				   line[len - 1] == '\n'))
+			line[--len] = '\0';
+		if (g_ascii_strncasecmp(line, "HTTP/", 5) == 0) {
+			const char *sp = strchr(line, ' ');
+
+			while (sp && *sp == ' ')
+				++sp;
+			if (sp && *sp >= '1' && *sp <= '5') {
+				*out_code = atoi(sp);
+				saw_status = true;
+				if (out_loc && loc_cap > 0)
+					out_loc[0] = '\0';
+			}
+		} else if (saw_status && out_loc && loc_cap > 0 &&
+			   g_ascii_strncasecmp(line, "Location:", 9) == 0) {
+			const char *v = line + 9;
+
+			while (*v == ' ' || *v == '\t')
+				++v;
+			g_strlcpy(out_loc, v, loc_cap);
+		}
+	}
+	fclose(fp);
+	return saw_status;
+}
+
+static bool resolve_redirect_url_u8(const char *cur, const char *loc,
+				    char *out_url, size_t cap)
+{
+	char *resolved = NULL;
+
+	if (!cur || !loc || !*loc || !out_url || cap == 0)
+		return false;
+	if (g_ascii_strncasecmp(loc, "http://", 7) == 0) {
+		resolved = g_strdup_printf("https://%s", loc + 7);
+	} else if (g_str_has_prefix(loc, "//")) {
+		resolved = g_strdup_printf("https:%s", loc);
+	} else {
+		resolved = g_uri_resolve_relative(cur, loc, G_URI_FLAGS_NONE,
+						  NULL);
+	}
+	if (!resolved)
+		return false;
+	if (g_ascii_strncasecmp(resolved, "http://", 7) == 0) {
+		char *up = g_strdup_printf("https://%s", resolved + 7);
+
+		g_free(resolved);
+		resolved = up;
+	}
+	if (!is_public_https_url(resolved, true, NULL, 0) ||
+	    g_strlcpy(out_url, resolved, cap) >= cap) {
+		g_free(resolved);
+		return false;
+	}
+	g_free(resolved);
+	return true;
+}
+
+static char *make_temp_http_path(const char *tag)
+{
+	static gint seq;
+	char *wdir = tmp_work_dir();
+	char *fname = g_strdup_printf("%s_%08x_%d.tmp", tag,
+				      g_random_int(),
+				      g_atomic_int_add(&seq, 1));
+	char *path = g_build_filename(wdir, fname, NULL);
+
+	g_free(fname);
+	g_free(wdir);
+	return path;
+}
+
+bool http_download_file(const char *url, const char *dst_path,
+			const struct http_opts *opts,
+			line_fn on_line, void *cb_data)
+{
+	char cur[2048];
+	char host[256];
+	char tmo_s[16];
+	char max_s[32];
+	char *hdr_path;
+	int max_hops;
+	int tmo;
+	int hop;
+	bool ok = false;
+
+	if (!url || !dst_path || !*dst_path || !opts)
+		return false;
+	if (!is_public_https_url(url, true, host, sizeof(host)) ||
+	    g_strlcpy(cur, url, sizeof(cur)) >= sizeof(cur))
+		return false;
+	hdr_path = make_temp_http_path("httphdr");
+	max_hops = opts->max_hops > 0 ? opts->max_hops : 5;
+	if (max_hops > 8)
+		max_hops = 8;
+	tmo = opts->timeout_sec > 0 ? opts->timeout_sec : 30;
+	g_snprintf(tmo_s, sizeof(tmo_s), "%d", tmo);
+	if (opts->max_bytes > 0)
+		g_snprintf(max_s, sizeof(max_s), "%zu", opts->max_bytes);
+
+	for (hop = 0; hop <= max_hops; ++hop) {
+		const char *argv[36];
+		char *out = NULL;
+		char *err = NULL;
+		char loc[2048] = { 0 };
+		int code = 0;
+		int n = 0;
+		bool curl_ok;
+		bool send_ck;
+
+		if (opts->cancelable && run_is_cancelled())
+			break;
+		if (!is_public_https_url(cur, true, host, sizeof(host)))
+			break;
+		send_ck = opts->cookies && *opts->cookies &&
+			  (!opts->cookie_domain || !*opts->cookie_domain ||
+			   host_matches_domain(host, opts->cookie_domain));
+		g_unlink(hdr_path);
+		g_unlink(dst_path);
+
+		argv[n++] = "curl";
+		argv[n++] = opts->show_progress ? "-#" : "-sS";
+		if (opts->compressed)
+			argv[n++] = "--compressed";
+		argv[n++] = "--proto";
+		argv[n++] = "=https";
+		argv[n++] = "--max-redirs";
+		argv[n++] = "0";
+		argv[n++] = "--connect-timeout";
+		argv[n++] = "10";
+		argv[n++] = "--max-time";
+		argv[n++] = tmo_s;
+		if (opts->show_progress) {
+			argv[n++] = "--speed-limit";
+			argv[n++] = "1024";
+			argv[n++] = "--speed-time";
+			argv[n++] = "15";
+		}
+		if (opts->max_bytes > 0) {
+			argv[n++] = "--max-filesize";
+			argv[n++] = max_s;
+		}
+		if (opts->ua && *opts->ua) {
+			argv[n++] = "-A";
+			argv[n++] = opts->ua;
+		}
+		if (opts->referer && *opts->referer) {
+			argv[n++] = "-e";
+			argv[n++] = opts->referer;
+		}
+		if (send_ck) {
+			argv[n++] = "-b";
+			argv[n++] = opts->cookies;
+		}
+		argv[n++] = "-D";
+		argv[n++] = hdr_path;
+		argv[n++] = "-o";
+		argv[n++] = dst_path;
+		argv[n++] = "--";
+		argv[n++] = cur;
+		argv[n] = NULL;
+
+		if (opts->show_progress)
+			curl_ok = run_streamed(argv, on_line, cb_data, &out);
+		else if (opts->cancelable)
+			curl_ok = run_command_cancelable(argv, &out, &err);
+		else
+			curl_ok = run_command(argv, &out, &err);
+		g_free(out);
+		g_free(err);
+
+		parse_http_hdr_file(hdr_path, &code, loc, sizeof(loc));
+		g_unlink(hdr_path);
+
+		if (opts->cancelable && run_is_cancelled())
+			break;
+		if ((code == 301 || code == 302 || code == 303 ||
+		     code == 307 || code == 308) && loc[0] &&
+		    hop < max_hops) {
+			char next_url[2048];
+
+			g_unlink(dst_path);
+			if (!resolve_redirect_url_u8(cur, loc, next_url,
+						     sizeof(next_url)))
+				goto out;
+			g_strlcpy(cur, next_url, sizeof(cur));
+			continue;
+		}
+		if (curl_ok && (code == 200 || code == 206) &&
+		    g_file_test(dst_path, G_FILE_TEST_IS_REGULAR)) {
+			GStatBuf st;
+
+			if (opts->max_bytes > 0 &&
+			    (g_stat(dst_path, &st) != 0 ||
+			     st.st_size < 0 ||
+			     (size_t)st.st_size > opts->max_bytes)) {
+				g_unlink(dst_path);
+				goto out;
+			}
+			ok = true;
+			goto out;
+		}
+		break;
+	}
+out:
+	g_unlink(hdr_path);
+	g_free(hdr_path);
+	if (!ok && (!opts->cancelable || !run_is_cancelled()))
+		g_unlink(dst_path);
+	return ok;
+}
+
+bool http_fetch_text(const char *url, const struct http_opts *opts,
+		     char **out_text)
+{
+	struct http_opts eff;
+	char *body_path;
+	char *data = NULL;
+	size_t max_b;
+	size_t len = 0;
+
+	if (!out_text || !opts)
+		return false;
+	*out_text = NULL;
+	eff = *opts;
+	max_b = eff.max_bytes > 0 ? eff.max_bytes : (4U * 1024U * 1024U);
+	eff.max_bytes = max_b;
+	eff.show_progress = false;
+	eff.compressed = true;
+	body_path = make_temp_http_path("httpbody");
+	if (!http_download_file(url, body_path, &eff, NULL, NULL)) {
+		g_unlink(body_path);
+		g_free(body_path);
+		return false;
+	}
+	if (!read_file_bounded(body_path, max_b, &data, &len) || len == 0) {
+		g_free(data);
+		g_unlink(body_path);
+		g_free(body_path);
+		return false;
+	}
+	g_unlink(body_path);
+	g_free(body_path);
+	*out_text = data;
 	return true;
 }

@@ -1639,3 +1639,421 @@ bool win_resolve_public_https_redirects(const wchar_t *url,
 	win_swprintf(out_url, out_cap, L"%ls", cur);
 	return true;
 }
+
+bool win_is_safe_image_file(const wchar_t *path)
+{
+	unsigned char hdr[16];
+	FILE *fp;
+	size_t n;
+
+	if (!path || !*path)
+		return false;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return false;
+	n = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (n < 4)
+		return false;
+	/* JPEG */
+	if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF)
+		return true;
+	/* PNG */
+	if (n >= 8 && hdr[0] == 0x89 && hdr[1] == 'P' && hdr[2] == 'N' &&
+	    hdr[3] == 'G' && hdr[4] == 0x0D && hdr[5] == 0x0A &&
+	    hdr[6] == 0x1A && hdr[7] == 0x0A)
+		return true;
+	/* WebP */
+	if (n >= 12 && memcmp(hdr, "RIFF", 4) == 0 &&
+	    memcmp(hdr + 8, "WEBP", 4) == 0)
+		return true;
+	/* GIF */
+	if (n >= 6 && (memcmp(hdr, "GIF87a", 6) == 0 ||
+		       memcmp(hdr, "GIF89a", 6) == 0))
+		return true;
+	/* BMP */
+	if (hdr[0] == 'B' && hdr[1] == 'M')
+		return true;
+	/* AVIF / HEIF */
+	if (n >= 12 && memcmp(hdr + 4, "ftyp", 4) == 0 &&
+	    (memcmp(hdr + 8, "avif", 4) == 0 ||
+	     memcmp(hdr + 8, "avis", 4) == 0 ||
+	     memcmp(hdr + 8, "heic", 4) == 0 ||
+	     memcmp(hdr + 8, "mif1", 4) == 0))
+		return true;
+	return false;
+}
+
+bool win_is_valid_media_file(const wchar_t *path)
+{
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	unsigned char hdr[32];
+	uint64_t sz;
+	FILE *fp;
+	size_t n;
+	size_t i = 0;
+
+	if (!path || !*path)
+		return false;
+	if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad) ||
+	    (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		return false;
+	sz = ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+	if (sz < 1024ULL)
+		return false;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return false;
+	n = fread(hdr, 1, sizeof(hdr), fp);
+	fclose(fp);
+	if (n < 12)
+		return false;
+
+	/* 明确拒绝 HTML / XML / JSON 错误正文 */
+	if (n >= 3 && hdr[0] == 0xEF && hdr[1] == 0xBB && hdr[2] == 0xBF)
+		i = 3;
+	while (i < n && (hdr[i] == ' ' || hdr[i] == '\t' ||
+			 hdr[i] == '\r' || hdr[i] == '\n'))
+		++i;
+	if (i < n && (hdr[i] == '<' || hdr[i] == '{' || hdr[i] == '['))
+		return false;
+
+	/* ISO BMFF（MP4 / M4A / M4S 分片） */
+	if (memcmp(hdr + 4, "ftyp", 4) == 0 ||
+	    memcmp(hdr + 4, "styp", 4) == 0 ||
+	    memcmp(hdr + 4, "moov", 4) == 0 ||
+	    memcmp(hdr + 4, "moof", 4) == 0 ||
+	    memcmp(hdr + 4, "mdat", 4) == 0 ||
+	    memcmp(hdr + 4, "free", 4) == 0 ||
+	    memcmp(hdr + 4, "sidx", 4) == 0)
+		return true;
+	/* WebM / Matroska */
+	if (hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF &&
+	    hdr[3] == 0xA3)
+		return true;
+	/* Ogg / FLAC / RIFF / FLV / ID3 / MPEG ADTS-MP3 */
+	if (memcmp(hdr, "OggS", 4) == 0 || memcmp(hdr, "fLaC", 4) == 0 ||
+	    memcmp(hdr, "RIFF", 4) == 0 || memcmp(hdr, "FLV\x01", 4) == 0 ||
+	    memcmp(hdr, "ID3", 3) == 0 ||
+	    (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0))
+		return true;
+	return false;
+}
+
+static bool parse_http_hdr_file(const wchar_t *hdr_path, int *out_code,
+				char *out_loc, size_t loc_cap)
+{
+	FILE *fp;
+	char line[2560];
+	bool saw_status = false;
+
+	*out_code = 0;
+	if (out_loc && loc_cap > 0)
+		out_loc[0] = '\0';
+	fp = _wfopen(hdr_path, L"rb");
+	if (!fp)
+		return false;
+	while (fgets(line, sizeof(line), fp)) {
+		size_t len = strlen(line);
+
+		while (len > 0 && (line[len - 1] == '\r' ||
+				   line[len - 1] == '\n'))
+			line[--len] = '\0';
+		if (_strnicmp(line, "HTTP/", 5) == 0) {
+			const char *sp = strchr(line, ' ');
+
+			while (sp && *sp == ' ')
+				++sp;
+			if (sp && *sp >= '1' && *sp <= '5') {
+				*out_code = atoi(sp);
+				saw_status = true;
+				if (out_loc && loc_cap > 0)
+					out_loc[0] = '\0';
+			}
+		} else if (saw_status && out_loc && loc_cap > 0 &&
+			   _strnicmp(line, "Location:", 9) == 0) {
+			const char *v = line + 9;
+
+			while (*v == ' ' || *v == '\t')
+				++v;
+			snprintf(out_loc, loc_cap, "%s", v);
+		}
+	}
+	fclose(fp);
+	return saw_status;
+}
+
+static bool resolve_redirect_url_w(const wchar_t *cur, const char *loc,
+				   wchar_t *out_url, size_t cap)
+{
+	wchar_t *wloc = NULL;
+	wchar_t joined[2048];
+
+	if (!cur || !loc || !*loc || !out_url || cap == 0)
+		return false;
+	if (_strnicmp(loc, "http://", 7) == 0) {
+		char up[2048];
+
+		snprintf(up, sizeof(up), "https://%s", loc + 7);
+		wloc = win_utf8_to_wide(up);
+	} else if (strncmp(loc, "//", 2) == 0) {
+		char up[2048];
+
+		snprintf(up, sizeof(up), "https:%s", loc);
+		wloc = win_utf8_to_wide(up);
+	} else if (loc[0] == '/') {
+		const wchar_t *ae = cur + 8;
+		size_t plen;
+		wchar_t *wrel = win_utf8_to_wide(loc);
+
+		while (*ae && !wcschr(L"/?#", *ae))
+			++ae;
+		plen = (size_t)(ae - cur);
+		if (wrel && plen + wcslen(wrel) < 2048) {
+			wmemcpy(joined, cur, plen);
+			joined[plen] = L'\0';
+			win_swprintf(joined + plen, 2048 - plen, L"%ls", wrel);
+			wloc = _wcsdup(joined);
+		}
+		free(wrel);
+	} else if (_strnicmp(loc, "https://", 8) == 0) {
+		wloc = win_utf8_to_wide(loc);
+	} else {
+		/* 相对当前目录路径重定向 */
+		const wchar_t *path_s = wcschr(cur + 8, L'/');
+		const wchar_t *last_s = path_s ? wcsrchr(path_s, L'/') : NULL;
+		wchar_t *wrel = win_utf8_to_wide(loc);
+		size_t plen = last_s ? (size_t)(last_s - cur + 1) : wcslen(cur);
+
+		if (wrel && plen + wcslen(wrel) + 2 < 2048) {
+			wmemcpy(joined, cur, plen);
+			if (!last_s)
+				joined[plen++] = L'/';
+			joined[plen] = L'\0';
+			win_swprintf(joined + plen, 2048 - plen, L"%ls", wrel);
+			wloc = _wcsdup(joined);
+		}
+		free(wrel);
+	}
+	if (!wloc || wcslen(wloc) >= cap ||
+	    !win_extract_public_url_host(wloc, true, NULL, NULL)) {
+		free(wloc);
+		return false;
+	}
+	win_swprintf(out_url, cap, L"%ls", wloc);
+	free(wloc);
+	return true;
+}
+
+static bool make_temp_http_path(const wchar_t *tag, wchar_t *out, size_t cap)
+{
+	static volatile LONG seq;
+	wchar_t wdir[WIN_PATH_CAP];
+
+	if (!win_tmp_work_dir(wdir, WIN_PATH_CAP))
+		return false;
+	win_swprintf(out, cap, L"%ls\\%ls_%08lx_%ld.tmp", wdir, tag,
+		     (unsigned long)GetCurrentProcessId(),
+		     (long)InterlockedIncrement(&seq));
+	return true;
+}
+
+bool win_http_download_file(const wchar_t *url, const wchar_t *dst_path,
+			    const struct win_http_opts *opts,
+			    win_line_fn on_line, void *cb_data)
+{
+	wchar_t cur[2048];
+	wchar_t hdr_path[WIN_PATH_CAP];
+	wchar_t tmo_w[16];
+	wchar_t max_w[32];
+	int max_hops;
+	int tmo;
+	int hop;
+
+	if (!url || !dst_path || !*dst_path || !opts || wcslen(url) >= 2048)
+		return false;
+	if (!win_extract_public_url_host(url, true, NULL, NULL))
+		return false;
+	if (!make_temp_http_path(L"httphdr", hdr_path, WIN_PATH_CAP))
+		return false;
+	win_swprintf(cur, 2048, L"%ls", url);
+	max_hops = opts->max_hops > 0 ? opts->max_hops : 5;
+	if (max_hops > 8)
+		max_hops = 8;
+	tmo = opts->timeout_sec > 0 ? opts->timeout_sec : 30;
+	win_swprintf(tmo_w, 16, L"%d", tmo);
+	if (opts->max_bytes > 0)
+		win_swprintf(max_w, 32, L"%llu",
+			     (unsigned long long)opts->max_bytes);
+
+	for (hop = 0; hop <= max_hops; ++hop) {
+		const wchar_t *argv[36];
+		const wchar_t *host = NULL;
+		size_t hlen = 0;
+		char *out = NULL;
+		char loc[2048] = { 0 };
+		int code = 0;
+		int n = 0;
+		bool curl_ok;
+		bool send_ck;
+
+		if (opts->cancelable && win_run_is_cancelled())
+			break;
+		if (!win_extract_public_url_host(cur, true, &host, &hlen))
+			break;
+		send_ck = opts->cookies && *opts->cookies &&
+			  (!opts->cookie_domain || !*opts->cookie_domain ||
+			   win_host_matches_domain(host, hlen,
+						   opts->cookie_domain));
+		DeleteFileW(hdr_path);
+		DeleteFileW(dst_path);
+
+		argv[n++] = L"curl";
+		argv[n++] = opts->show_progress ? L"-#" : L"-sS";
+		if (opts->compressed)
+			argv[n++] = L"--compressed";
+		argv[n++] = L"--proto";
+		argv[n++] = L"=https";
+		argv[n++] = L"--max-redirs";
+		argv[n++] = L"0";
+		argv[n++] = L"--connect-timeout";
+		argv[n++] = L"10";
+		argv[n++] = L"--max-time";
+		argv[n++] = tmo_w;
+		if (opts->show_progress) {
+			argv[n++] = L"--speed-limit";
+			argv[n++] = L"1024";
+			argv[n++] = L"--speed-time";
+			argv[n++] = L"15";
+		}
+		if (opts->max_bytes > 0) {
+			argv[n++] = L"--max-filesize";
+			argv[n++] = max_w;
+		}
+		if (opts->ua && *opts->ua) {
+			argv[n++] = L"-A";
+			argv[n++] = opts->ua;
+		}
+		if (opts->referer && *opts->referer) {
+			argv[n++] = L"-e";
+			argv[n++] = opts->referer;
+		}
+		if (send_ck) {
+			argv[n++] = L"-b";
+			argv[n++] = opts->cookies;
+		}
+		argv[n++] = L"-D";
+		argv[n++] = hdr_path;
+		argv[n++] = L"-o";
+		argv[n++] = dst_path;
+		argv[n++] = L"--";
+		argv[n++] = cur;
+		argv[n] = NULL;
+
+		if (opts->show_progress)
+			curl_ok = win_run_streamed(argv, on_line, cb_data, &out);
+		else if (opts->cancelable)
+			curl_ok = win_run_command_cancelable(argv, &out);
+		else
+			curl_ok = win_run_command(argv, &out);
+		free(out);
+
+		parse_http_hdr_file(hdr_path, &code, loc, sizeof(loc));
+		DeleteFileW(hdr_path);
+
+		if (opts->cancelable && win_run_is_cancelled())
+			break;
+		if ((code == 301 || code == 302 || code == 303 ||
+		     code == 307 || code == 308) && loc[0] &&
+		    hop < max_hops) {
+			wchar_t next_url[2048];
+
+			DeleteFileW(dst_path);
+			if (!resolve_redirect_url_w(cur, loc, next_url, 2048))
+				return false;
+			win_swprintf(cur, 2048, L"%ls", next_url);
+			continue;
+		}
+		if (curl_ok && (code == 200 || code == 206) &&
+		    win_is_regular_file(dst_path)) {
+			if (opts->max_bytes > 0) {
+				WIN32_FILE_ATTRIBUTE_DATA fad;
+				uint64_t sz;
+
+				if (!GetFileAttributesExW(
+					    dst_path, GetFileExInfoStandard,
+					    &fad)) {
+					DeleteFileW(dst_path);
+					return false;
+				}
+				sz = ((uint64_t)fad.nFileSizeHigh << 32) |
+				     (uint64_t)fad.nFileSizeLow;
+				if (sz > (uint64_t)opts->max_bytes) {
+					DeleteFileW(dst_path);
+					return false;
+				}
+			}
+			return true;
+		}
+		break;
+	}
+	DeleteFileW(hdr_path);
+	if (!opts->cancelable || !win_run_is_cancelled())
+		DeleteFileW(dst_path);
+	return false;
+}
+
+bool win_http_fetch_text(const wchar_t *url, const struct win_http_opts *opts,
+			 char **out_text)
+{
+	struct win_http_opts eff;
+	wchar_t body_path[WIN_PATH_CAP];
+	FILE *fp;
+	long sz;
+	char *buf;
+	size_t max_b;
+
+	if (!out_text || !opts)
+		return false;
+	*out_text = NULL;
+	if (!make_temp_http_path(L"httpbody", body_path, WIN_PATH_CAP))
+		return false;
+	eff = *opts;
+	max_b = eff.max_bytes > 0 ? eff.max_bytes : (4U * 1024U * 1024U);
+	eff.max_bytes = max_b;
+	eff.show_progress = false;
+	eff.compressed = true;
+	if (!win_http_download_file(url, body_path, &eff, NULL, NULL)) {
+		DeleteFileW(body_path);
+		return false;
+	}
+	fp = _wfopen(body_path, L"rb");
+	if (!fp) {
+		DeleteFileW(body_path);
+		return false;
+	}
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		DeleteFileW(body_path);
+		return false;
+	}
+	sz = ftell(fp);
+	if (sz <= 0 || (size_t)sz > max_b) {
+		fclose(fp);
+		DeleteFileW(body_path);
+		return false;
+	}
+	rewind(fp);
+	buf = malloc((size_t)sz + 1);
+	if (!buf || fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
+		free(buf);
+		fclose(fp);
+		DeleteFileW(body_path);
+		return false;
+	}
+	buf[sz] = '\0';
+	fclose(fp);
+	DeleteFileW(body_path);
+	*out_text = buf;
+	return true;
+}

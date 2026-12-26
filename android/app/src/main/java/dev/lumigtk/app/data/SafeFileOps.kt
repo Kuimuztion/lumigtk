@@ -181,12 +181,12 @@ internal object SafeFileOps {
                         val isIpv4Blocked = v4 != null && run {
                                 val b0 = v4[0].toInt() and 0xFF
                                 val b1 = v4[1].toInt() and 0xFF
+                                // 保留 RFC 2544 198.18.0.0/15 以兼容 Clash/sing-box/Mihomo TUN Fake-IP 代理
                                 b0 == 0 || b0 == 10 || b0 == 127 ||
                                         (b0 == 100 && (b1 and 0xC0) == 64) ||
                                         (b0 == 169 && b1 == 254) ||
                                         (b0 == 172 && (b1 and 0xF0) == 16) ||
                                         (b0 == 192 && b1 == 168) ||
-                                        (b0 == 198 && (b1 == 18 || b1 == 19)) ||
                                         b0 >= 224
                         }
                         val isIpv6Ula = b.size == 16 && !isIpv4Mapped &&

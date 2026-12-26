@@ -10,7 +10,7 @@
 #include <stdio.h>
 
 #define WIN_APP_NAME		L"lumigtk"
-#define WIN_APP_VERSION		L"1.4.2"
+#define WIN_APP_VERSION		L"1.4.3"
 #define WIN_PATH_CAP		1024
 
 /*
@@ -200,5 +200,45 @@ bool win_resolve_public_https_redirects(const wchar_t *url,
 					const wchar_t *cookie_domain,
 					int max_hops, bool cancelable,
 					wchar_t *out_url, size_t out_cap);
+
+/* 安全 HTTPS 直接 GET（单次请求跟随 3xx 并逐跳校验证书/公网域/Cookie 隔离）参数 */
+struct win_http_opts {
+	const wchar_t	*ua;
+	const wchar_t	*referer;
+	const wchar_t	*cookies;
+	const wchar_t	*cookie_domain;
+	size_t		max_bytes;
+	int		max_hops;
+	int		timeout_sec;
+	bool		cancelable;
+	bool		show_progress;
+	bool		compressed;
+};
+
+/*
+ * win_is_safe_image_file - 校验文件头魔数是否为常见图片格式
+ * 拒绝 HTML/JSON 跳转页或伪装非图片内容。
+ */
+bool win_is_safe_image_file(const wchar_t *path);
+
+/*
+ * win_is_valid_media_file - 校验已下载音视频文件的最小体积与容器魔数
+ * 拒绝 0 字节文件、302 HTML 跳转页及 JSON/XML 错误正文。
+ */
+bool win_is_valid_media_file(const wchar_t *path);
+
+/*
+ * win_http_download_file - 直接通过 GET 逐跳安全跟随 HTTPS 重定向并下载到目标文件
+ * 彻底规避 HEAD(200) 与 GET(302) 行为不一致导致的 HTML 误存，并在每跳强制校验公网域与 Cookie 隔离。
+ */
+bool win_http_download_file(const wchar_t *url, const wchar_t *dst_path,
+			    const struct win_http_opts *opts,
+			    win_line_fn on_line, void *cb_data);
+
+/*
+ * win_http_fetch_text - 直接通过 GET 安全抓取公网 HTTPS 文本响应（仅接受 HTTP 200）
+ */
+bool win_http_fetch_text(const wchar_t *url, const struct win_http_opts *opts,
+			 char **out_text);
 
 #endif /* LUMIGTK_WIN_COMMON_H */

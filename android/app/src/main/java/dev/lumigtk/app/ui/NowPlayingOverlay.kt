@@ -37,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
-import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -118,7 +117,6 @@ fun NowPlayingOverlay(
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
-        onOpenUpNext: () -> Unit,
 ) {
         val npPal = remember(
                 state.settings.darkMode,
@@ -172,7 +170,6 @@ fun NowPlayingOverlay(
                         onFetchOnlineLyrics = onFetchOnlineLyrics,
                         onClearLyrics = onClearLyrics,
                         onShiftLyricsOffset = onShiftLyricsOffset,
-                        onOpenUpNext = onOpenUpNext,
                 )
         }
 }
@@ -197,7 +194,6 @@ private fun NowPlayingBody(
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
-        onOpenUpNext: () -> Unit,
 ) {
         val curTrack = state.tracks.firstOrNull {
                 it.path == state.currentTrackPath
@@ -366,7 +362,6 @@ private fun NowPlayingBody(
                                 showLyrics = state.showLyricsInNowPlaying,
                                 fetchingLyrics = state.fetchingLyrics,
                                 lyricOffsetMs = state.currentLyricOffsetMs,
-                                upNextCount = state.upNextPaths.size,
                                 speed = state.settings.playbackSpeed,
                                 frac = frac,
                                 posMs = pos,
@@ -390,7 +385,6 @@ private fun NowPlayingBody(
                                         curTrack?.let(onClearLyrics)
                                 },
                                 onShiftLyricsOffset = onShiftLyricsOffset,
-                                onOpenUpNext = onOpenUpNext,
                                 onSeekMute = onSeekMute,
                                 onDragFraction = { dragPreviewFrac = it },
                                 onSeekCommit = { f ->
@@ -591,7 +585,6 @@ private fun NowPlayingBottomDeck(
         showLyrics: Boolean,
         fetchingLyrics: Boolean,
         lyricOffsetMs: Int,
-        upNextCount: Int,
         speed: Float,
         frac: Float,
         posMs: Long,
@@ -607,7 +600,6 @@ private fun NowPlayingBottomDeck(
         onFetchOnlineLyrics: () -> Unit,
         onClearLyrics: () -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
-        onOpenUpNext: () -> Unit,
         onSeekMute: (Boolean) -> Unit,
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
@@ -658,11 +650,6 @@ private fun NowPlayingBottomDeck(
                                         onFetchOnlineLyrics = onFetchOnlineLyrics,
                                         onClearLyrics = onClearLyrics,
                                         onShiftLyricsOffset = onShiftLyricsOffset,
-                                )
-                                UpNextPillButton(
-                                        count = upNextCount,
-                                        pal = pal,
-                                        onClick = onOpenUpNext,
                                 )
                         }
                         Spacer(Modifier.width(8.dp))
@@ -1006,54 +993,6 @@ private fun LyricsActionPopup(
                                         },
                                 )
                         }
-                }
-        }
-}
-
-@Composable
-private fun UpNextPillButton(
-        count: Int,
-        pal: MonetPalette,
-        onClick: () -> Unit,
-) {
-        Surface(
-                onClick = onClick,
-                shape = CircleShape,
-                color = if (count > 0) {
-                        pal.secondaryContainer.copy(alpha = 0.85f)
-                } else {
-                        pal.surfaceContainer.copy(alpha = 0.55f)
-                },
-                contentColor = if (count > 0) {
-                        pal.onSecondaryContainer
-                } else {
-                        pal.onSurface
-                },
-                border = BorderStroke(
-                        1.dp,
-                        pal.outlineVariant.copy(alpha = 0.55f),
-                ),
-        ) {
-                Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(
-                                horizontal = 9.dp,
-                                vertical = 6.dp,
-                        ),
-                ) {
-                        Icon(
-                                Icons.AutoMirrored.Rounded.QueueMusic,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                                text = if (count > 0) "待播($count)" else "待播",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                softWrap = false,
-                        )
                 }
         }
 }
