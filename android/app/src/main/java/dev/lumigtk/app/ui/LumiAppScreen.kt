@@ -196,6 +196,7 @@ fun LumiAppScreen(
         onAudioReactiveChange: (Boolean) -> Unit,
         onCrossfadeMsChange: (Int) -> Unit,
         onFloatingLyricBarChange: (Boolean) -> Unit,
+        onFloatingLyricLockedChange: (Boolean) -> Unit,
         onLoadStats: () -> Unit,
         onDismissStats: () -> Unit,
         onToggleLanSyncServer: () -> Unit,
@@ -345,6 +346,7 @@ fun LumiAppScreen(
                                 onWavyRingEnabledChange = onWavyRingEnabledChange,
                                 onAudioReactiveChange = onAudioReactiveChange,
                                 onFloatingLyricBarChange = onFloatingLyricBarChange,
+                                onFloatingLyricLockedChange = onFloatingLyricLockedChange,
                                 onAutoplayChange = onAutoplayChange,
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
@@ -691,60 +693,6 @@ private fun LumiMainScaffold(
                                 onOpenImportDialog = onOpenImportDialog,
                                 onCancelImport = onCancelImport,
                         )
-
-                        // 可选顶部悬浮双语歌词条（开启且非全屏播放页时呈现，轻点直达播放页）
-                        if (state.settings.floatingLyricBar && !state.nowPlayingOpen) {
-                                val floatLine = remember(state.currentLyrics, state.positionMs) {
-                                        val i = LyricsManager.activeIndex(
-                                                state.currentLyrics,
-                                                state.positionMs,
-                                        )
-                                        state.currentLyrics.getOrNull(i)
-                                }
-                                if (floatLine != null && floatLine.text.isNotEmpty()) {
-                                        Surface(
-                                                onClick = onOpenNowPlaying,
-                                                shape = CircleShape,
-                                                color = pal.surfaceContainer.copy(alpha = 0.78f),
-                                                border = BorderStroke(
-                                                        1.dp,
-                                                        pal.outlineVariant.copy(alpha = 0.45f),
-                                                ),
-                                                modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(
-                                                                horizontal = 16.dp,
-                                                                vertical = 4.dp,
-                                                        ),
-                                        ) {
-                                                Column(
-                                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                                        modifier = Modifier.padding(
-                                                                horizontal = 14.dp,
-                                                                vertical = 6.dp,
-                                                        ),
-                                                ) {
-                                                        Text(
-                                                                text = floatLine.text,
-                                                                color = pal.primary,
-                                                                fontSize = 13.sp,
-                                                                fontWeight = FontWeight.SemiBold,
-                                                                maxLines = 1,
-                                                                overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        if (floatLine.trans.isNotEmpty()) {
-                                                                Text(
-                                                                        text = floatLine.trans,
-                                                                        color = pal.onSurfaceVariant,
-                                                                        fontSize = 11.sp,
-                                                                        maxLines = 1,
-                                                                        overflow = TextOverflow.Ellipsis,
-                                                                )
-                                                        }
-                                                }
-                                        }
-                                }
-                        }
 
                         // M3 Shared-Axis 页面平滑切换（首页三大封面入口 / 歌单 / 收藏 / 曲库）
                         AnimatedContent(

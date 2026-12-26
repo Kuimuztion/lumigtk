@@ -4,6 +4,9 @@ package dev.lumigtk.app.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.ui.graphics.toArgb
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -16,8 +19,13 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommands
 import dev.lumigtk.app.MainActivity
+import dev.lumigtk.app.data.LyricsManager
+import dev.lumigtk.app.data.SettingsStore
 import dev.lumigtk.app.model.TrackItem
+import dev.lumigtk.app.theme.MonetEngine
 import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
  * 进程内共享的播放队列协调中心，确保前台 UI、后台服务与锁屏按键始终同步。
@@ -58,10 +66,102 @@ object PlaybackRuntime {
 class PlaybackService : MediaSessionService() {
         private var mediaSession: MediaSession? = null
         private var rawPlayer: ExoPlayer? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val lyricIo: ExecutorService = Executors.newSingleThreadExecutor()
+        private var lyricTickRunning = false
+
+        private val lyricTickRunnable = object : Runnable {
+                override fun run() {
+                        val p = rawPlayer
+                        if (p == null || !p.isPlaying ||
+                                !DesktopLyricsOverlay.isEnabled()
+                        ) {
+                                lyricTickRunning = false
+                                return
+                        }
+                        DesktopLyricsOverlay.updatePosition(
+                                this@PlaybackService,
+                                p.currentPosition.coerceAtLeast(0L),
+                        )
+                        mainHandler.postDelayed(this, 150L)
+                }
+        }
+
+        private fun syncOverlayTicker() {
+                val p = rawPlayer
+                val need = p != null && p.isPlaying &&
+                        DesktopLyricsOverlay.isEnabled()
+                if (need && !lyricTickRunning) {
+                        lyricTickRunning = true
+                        mainHandler.post(lyricTickRunnable)
+                } else if (!need && lyricTickRunning) {
+                        lyricTickRunning = false
+                        mainHandler.removeCallbacks(lyricTickRunnable)
+                }
+        }
+
+        private fun loadOverlayLyricsForMedia(mediaItem: MediaItem?) {
+                val path = mediaItem?.mediaId.orEmpty()
+                if (path.isEmpty()) {
+                        return
+                }
+                if (DesktopLyricsOverlay.currentTrackPath() == path) {
+                        val pos = rawPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                        DesktopLyricsOverlay.updatePosition(this, pos)
+                        return
+                }
+                val title = mediaItem?.mediaMetadata?.title?.toString()
+                        .orEmpty()
+                        .ifBlank { File(path).nameWithoutExtension }
+                val fname = File(path).name
+                val appCtx = applicationContext
+                runCatching {
+                        lyricIo.execute {
+                                val lrc = LyricsManager(appCtx).loadLyrics(
+                                        path,
+                                        fname,
+                                )
+                                DesktopLyricsOverlay.updateTrackLyrics(
+                                        appCtx,
+                                        path,
+                                        title,
+                                        lrc,
+                                )
+                                mainHandler.post {
+                                        val pos = rawPlayer?.currentPosition
+                                                ?.coerceAtLeast(0L) ?: 0L
+                                        DesktopLyricsOverlay.updatePosition(
+                                                appCtx,
+                                                pos,
+                                        )
+                                }
+                        }
+                }
+        }
 
         private val endListener = object : Player.Listener {
+                override fun onMediaItemTransition(
+                        mediaItem: MediaItem?,
+                        reason: Int,
+                ) {
+                        loadOverlayLyricsForMedia(mediaItem)
+                        syncOverlayTicker()
+                }
+
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        val p = rawPlayer
+                        if (p != null) {
+                                DesktopLyricsOverlay.updatePosition(
+                                        this@PlaybackService,
+                                        p.currentPosition.coerceAtLeast(0L),
+                                )
+                        }
+                        syncOverlayTicker()
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState != Player.STATE_ENDED) {
+                                syncOverlayTicker()
                                 return
                         }
                         val player = rawPlayer ?: return
@@ -85,13 +185,30 @@ class PlaybackService : MediaSessionService() {
                         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                         .build()
                 val exo = ExoPlayer.Builder(this)
-                        .setAudioAttributes(attrs, true)
+                        .setAudioAttributes(attrs, false)
                         .setHandleAudioBecomingNoisy(true)
                         .build()
                 exo.repeatMode = Player.REPEAT_MODE_OFF
                 exo.shuffleModeEnabled = false
                 exo.addListener(endListener)
                 rawPlayer = exo
+
+                val initCfg = SettingsStore(this).load()
+                val initPal = MonetEngine.computePalette(initCfg)
+                DesktopLyricsOverlay.updateColors(
+                        this,
+                        initPal.primary.toArgb(),
+                        initPal.onSurface.toArgb(),
+                )
+                DesktopLyricsOverlay.configure(
+                        this,
+                        initCfg.floatingLyricBar,
+                        initCfg.floatingLyricLocked,
+                )
+                DesktopLyricsOverlay.onConfigChanged = {
+                        loadOverlayLyricsForMedia(rawPlayer?.currentMediaItem)
+                        syncOverlayTicker()
+                }
 
                 // 拦截系统媒体通知/耳机切歌指令，统一路由到 QueueNavigator
                 val sessionPlayer = object : ForwardingPlayer(exo) {
@@ -217,6 +334,11 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onDestroy() {
+                lyricTickRunning = false
+                mainHandler.removeCallbacks(lyricTickRunnable)
+                DesktopLyricsOverlay.onConfigChanged = null
+                DesktopLyricsOverlay.detachIfBackground()
+                lyricIo.shutdownNow()
                 rawPlayer?.removeListener(endListener)
                 mediaSession?.release()
                 rawPlayer?.release()

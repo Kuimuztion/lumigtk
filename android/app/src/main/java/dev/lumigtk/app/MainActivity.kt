@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -30,6 +31,7 @@ import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.TrackItem
+import dev.lumigtk.app.player.DesktopLyricsOverlay
 import dev.lumigtk.app.player.LumiViewModel
 import dev.lumigtk.app.ui.LumiAppScreen
 import java.io.File
@@ -46,6 +48,7 @@ class MainActivity : ComponentActivity() {
         private var pendingCoverPlaylistId: String? = null
         private var pendingCoverHomeCardId: String? = null
         private var pendingLyricsTrackPath: String? = null
+        private var pendingEnableOverlay: Boolean = false
 
         private val pickWallpaperLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
@@ -159,6 +162,13 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(state.settings.keepScreenOn) {
                                 applyKeepScreenOn(state.settings.keepScreenOn)
                         }
+                        LaunchedEffect(state.nowPlayingOpen) {
+                                DesktopLyricsOverlay.setAppState(
+                                        this@MainActivity,
+                                        foreground = true,
+                                        nowPlayingOpen = state.nowPlayingOpen,
+                                )
+                        }
                         LumiAppScreen(
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
@@ -230,7 +240,8 @@ class MainActivity : ComponentActivity() {
                                 onReplayGainChange = vm::setReplayGain,
                                 onAudioReactiveChange = vm::setAudioReactive,
                                 onCrossfadeMsChange = vm::setCrossfadeMs,
-                                onFloatingLyricBarChange = vm::setFloatingLyricBar,
+                                onFloatingLyricBarChange = ::handleFloatingLyricToggle,
+                                onFloatingLyricLockedChange = vm::setFloatingLyricLocked,
                                 onLoadStats = vm::loadListeningStats,
                                 onDismissStats = vm::dismissListeningStats,
                                 onToggleLanSyncServer = vm::toggleLanSyncServer,
@@ -248,6 +259,66 @@ class MainActivity : ComponentActivity() {
                                 onDismissUpdate = vm::dismissUpdateResult,
                                 onOpenExternalUrl = ::openOfficialUrl,
                         )
+                }
+        }
+
+        override fun onStart() {
+                super.onStart()
+                DesktopLyricsOverlay.setAppState(
+                        this,
+                        foreground = true,
+                        nowPlayingOpen = vm.uiState.value.nowPlayingOpen,
+                )
+        }
+
+        override fun onResume() {
+                super.onResume()
+                val granted = DesktopLyricsOverlay.hasOverlayPermission(this)
+                if (pendingEnableOverlay) {
+                        pendingEnableOverlay = false
+                        if (granted) {
+                                vm.setFloatingLyricBar(true)
+                        } else {
+                                vm.setStatus("未授予悬浮窗权限，未能开启桌面歌词")
+                        }
+                } else if (vm.uiState.value.settings.floatingLyricBar && !granted) {
+                        vm.setFloatingLyricBar(false)
+                }
+        }
+
+        override fun onStop() {
+                super.onStop()
+                DesktopLyricsOverlay.setAppState(
+                        this,
+                        foreground = false,
+                        nowPlayingOpen = vm.uiState.value.nowPlayingOpen,
+                )
+        }
+
+        private fun handleFloatingLyricToggle(enabled: Boolean) {
+                if (!enabled) {
+                        pendingEnableOverlay = false
+                        vm.setFloatingLyricBar(false)
+                        return
+                }
+                if (DesktopLyricsOverlay.hasOverlayPermission(this)) {
+                        vm.setFloatingLyricBar(true)
+                        return
+                }
+                pendingEnableOverlay = true
+                Toast.makeText(
+                        this,
+                        "请授予 LumiGTK「显示在其他应用上层」权限",
+                        Toast.LENGTH_LONG,
+                ).show()
+                val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                )
+                val ok = runCatching { startActivity(intent) }.isSuccess
+                if (!ok) {
+                        pendingEnableOverlay = false
+                        vm.setStatus("无法打开系统悬浮窗权限设置页")
                 }
         }
 

@@ -87,6 +87,7 @@ class SettingsStore(private val context: Context) {
                         crossfadeMs = prefs.getInt(KEY_CROSSFADE_MS, 600)
                                 .coerceIn(0, 3000),
                         floatingLyricBar = prefs.getBoolean(KEY_FLOATING_LYRIC_BAR, false),
+                        floatingLyricLocked = prefs.getBoolean(KEY_FLOATING_LYRIC_LOCKED, false),
                         lastTrackName = prefs.getString(
                                 KEY_LAST_TRACK,
                                 "",
@@ -134,6 +135,7 @@ class SettingsStore(private val context: Context) {
                         .putBoolean(KEY_AUDIO_REACTIVE, cfg.audioReactive)
                         .putInt(KEY_CROSSFADE_MS, cfg.crossfadeMs.coerceIn(0, 3000))
                         .putBoolean(KEY_FLOATING_LYRIC_BAR, cfg.floatingLyricBar)
+                        .putBoolean(KEY_FLOATING_LYRIC_LOCKED, cfg.floatingLyricLocked)
                         .apply()
         }
 
@@ -365,6 +367,7 @@ class SettingsStore(private val context: Context) {
                 private const val KEY_AUDIO_REACTIVE = "audio_reactive"
                 private const val KEY_CROSSFADE_MS = "crossfade_ms"
                 private const val KEY_FLOATING_LYRIC_BAR = "floating_lyric_bar"
+                private const val KEY_FLOATING_LYRIC_LOCKED = "floating_lyric_locked"
                 private const val KEY_LAST_TRACK = "last_track_name"
                 private const val KEY_LAST_POS_MS = "last_position_ms"
         }

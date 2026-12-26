@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumiGTK Linux v1.4.1 (GTK4 + GStreamer + Cairo)：
+ * LumiGTK Linux v1.4.2 (GTK4 + GStreamer + Cairo)：
  * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ 平滑页面过渡；
  * - 完整歌单体系、我的收藏、每曲圆形封面头像、实时搜索 (Ctrl+F)、纯随机洗牌队列；
  * - 全屏沉浸播放页（自底向上平滑滑入、大圆形唱片旋转封面 + M3 动态极坐标波浪环、
@@ -158,6 +158,7 @@ static void on_open_import_clicked(GtkWidget *w, gpointer u);
 static void trigger_stats_scan_async(bool force);
 static gboolean on_progress_tick(gpointer unused);
 static void sync_progress_timer(void);
+static void sync_float_lyrics_now(int64_t pos_ns);
 
 static char *title_of_path(const char *path)
 {
@@ -310,6 +311,8 @@ static void apply_theme_and_backdrop(void)
 	lumi_wavy_scrubber_set_palette(app.np_scrubber, &app.np_pal);
 	lumi_polar_ring_set_palette(app.np_polar, &app.np_pal);
 	lumi_settings_window_refresh(&app.cfg, &app.pal);
+	if (float_lyrics_is_visible())
+		sync_float_lyrics_now(player_position());
 
 	if (app.playing) {
 		char *fn = fname_of_path(app.playing);
@@ -438,6 +441,8 @@ static gboolean deliver_np_visuals(gpointer p)
 						     &app.np_pal);
 		}
 		update_fav_button();
+		if (float_lyrics_is_visible())
+			sync_float_lyrics_now(player_position());
 	}
 	if (j->blur_surf)
 		cairo_surface_destroy(j->blur_surf);
@@ -612,7 +617,7 @@ static void sync_float_lyrics_now(int64_t pos_ns)
 			}
 		}
 	}
-	float_lyrics_update(pm, tr, app.np_open ? &app.np_pal : &app.pal);
+	float_lyrics_update(pm, tr, &app.np_pal);
 	g_free(title_tmp);
 }
 
@@ -839,7 +844,7 @@ static void sync_progress_timer(void)
 	if (need) {
 		if (!app.progress_timer_id)
 			app.progress_timer_id = g_timeout_add(
-				200, on_progress_tick, NULL);
+				150, on_progress_tick, NULL);
 	} else {
 		if (app.progress_timer_id) {
 			g_source_remove(app.progress_timer_id);

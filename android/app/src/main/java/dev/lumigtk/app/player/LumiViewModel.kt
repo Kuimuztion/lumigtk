@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -38,6 +39,7 @@ import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
+import dev.lumigtk.app.theme.MonetEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -202,6 +204,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         statusText = "正在加载曲库…",
                         hasCookies = store.hasCookies(),
                 )
+                syncDesktopLyricsThemeAndConfig(cfg, null)
                 viewModelScope.launch {
                         val boot = withContext(Dispatchers.IO) {
                                 val tr = library.scanTracks(store.loadTrackOrder())
@@ -322,6 +325,16 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                         currentLyricOffsetMs = 0,
                                 )
                         }
+                        DesktopLyricsOverlay.updateTrackLyrics(
+                                getApplication(),
+                                "",
+                                "LumiGTK",
+                                emptyList(),
+                        )
+                        syncDesktopLyricsThemeAndConfig(
+                                _uiState.value.settings,
+                                null,
+                        )
                         return
                 }
                 coverLoadJob = viewModelScope.launch {
@@ -366,6 +379,21 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                         currentLyricOffsetMs = offsetMs,
                                 )
                         }
+                        val stNow = _uiState.value
+                        val title = stNow.tracks.firstOrNull {
+                                it.path == trackPath
+                        }?.title ?: File(trackPath).nameWithoutExtension
+                        DesktopLyricsOverlay.updateTrackLyrics(
+                                getApplication(),
+                                trackPath,
+                                title,
+                                lyrics,
+                        )
+                        DesktopLyricsOverlay.updatePosition(
+                                getApplication(),
+                                stNow.positionMs,
+                        )
+                        syncDesktopLyricsThemeAndConfig(stNow.settings, seed)
                 }
         }
 
@@ -1080,6 +1108,20 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                         statusText = label,
                                 )
                         }
+                        val stNow = _uiState.value
+                        val title = stNow.tracks.firstOrNull {
+                                it.path == path
+                        }?.title ?: File(path).nameWithoutExtension
+                        DesktopLyricsOverlay.updateTrackLyrics(
+                                getApplication(),
+                                path,
+                                title,
+                                reloaded,
+                        )
+                        DesktopLyricsOverlay.updatePosition(
+                                getApplication(),
+                                stNow.positionMs,
+                        )
                 }
         }
 
@@ -1276,7 +1318,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 @Suppress("DEPRECATION")
                                 app.packageManager.getPackageInfo(app.packageName, 0)
                                         .versionName
-                        }.getOrNull().orEmpty().ifEmpty { "1.4.1" }
+                        }.getOrNull().orEmpty().ifEmpty { "1.4.2" }
                         val res = withContext(Dispatchers.IO) {
                                 backupManager.checkOfficialUpdate(curVer)
                         }
@@ -1300,6 +1342,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val clamped = if (dur > 0L) ms.coerceIn(0L, dur) else 0L
                 mc.seekTo(clamped)
                 _uiState.update { it.copy(positionMs = clamped) }
+                DesktopLyricsOverlay.updatePosition(getApplication(), clamped)
         }
 
         /* ---------- 歌单 / 收藏 / 首页三大封面 ---------- */
@@ -1670,7 +1713,51 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         fun setFloatingLyricBar(enabled: Boolean) {
-                updateSettings { it.copy(floatingLyricBar = enabled) }
+                val ctx = getApplication<Application>()
+                val effective = enabled &&
+                        DesktopLyricsOverlay.hasOverlayPermission(ctx)
+                updateSettings { it.copy(floatingLyricBar = effective) }
+                setStatus(
+                        if (effective) {
+                                "已开启系统桌面悬浮歌词（可自由拖动）"
+                        } else {
+                                "已关闭桌面悬浮歌词"
+                        },
+                )
+        }
+
+        fun setFloatingLyricLocked(locked: Boolean) {
+                updateSettings { it.copy(floatingLyricLocked = locked) }
+                setStatus(
+                        if (locked) {
+                                "桌面歌词已锁定（触摸穿透）"
+                        } else {
+                                "桌面歌词已解锁拖动"
+                        },
+                )
+        }
+
+        private fun syncDesktopLyricsThemeAndConfig(
+                cfg: LumiSettings,
+                coverSeed: RgbColor?,
+        ) {
+                val ctx = getApplication<Application>()
+                val effCfg = if (cfg.coverDynamicColor && coverSeed != null) {
+                        cfg.copy(seedColor = coverSeed)
+                } else {
+                        cfg
+                }
+                val pal = MonetEngine.computePalette(effCfg)
+                DesktopLyricsOverlay.updateColors(
+                        ctx,
+                        pal.primary.toArgb(),
+                        pal.onSurface.toArgb(),
+                )
+                DesktopLyricsOverlay.configure(
+                        ctx,
+                        cfg.floatingLyricBar,
+                        cfg.floatingLyricLocked,
+                )
         }
 
         fun setSleepTimerMinutes(minutes: Int) {
@@ -2238,6 +2325,10 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val next = transform(_uiState.value.settings)
                 store.save(next)
                 _uiState.update { it.copy(settings = next) }
+                syncDesktopLyricsThemeAndConfig(
+                        next,
+                        _uiState.value.nowPlayingSeedColor,
+                )
         }
 
         override fun onCleared() {

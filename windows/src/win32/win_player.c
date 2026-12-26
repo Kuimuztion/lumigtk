@@ -10,8 +10,10 @@
 
 #include <windows.h>
 #include <initguid.h>
+#include <audiopolicy.h>
 #include <mfapi.h>
 #include <mfplay.h>
+#include <mmdeviceapi.h>
 #include <propvarutil.h>
 #include <math.h>
 #include <stdio.h>
@@ -48,6 +50,7 @@ static int64_t duration_ns = -1;
 static bool initialized;
 static bool mf_started;
 static bool want_play;
+static bool ducking_opted_out;
 static bool muted;
 static bool drag_muted;
 static float player_volume = 1.0f;
@@ -182,6 +185,7 @@ static void close_media(void)
 {
 	++play_gen;
 	want_play = false;
+	ducking_opted_out = false;
 	duration_ns = -1;
 	pending_seek_ns = -1;
 	pending_pause_after_seek = false;
@@ -242,6 +246,102 @@ static void apply_audio_output_state(IMFPMediaPlayer *p)
 		return;
 	IMFPMediaPlayer_SetVolume(p, effective_volume());
 	IMFPMediaPlayer_SetMute(p, (muted || drag_muted) ? TRUE : FALSE);
+}
+
+/*
+ * opt_out_device_ducking - 为指定渲染端点上属于当前进程的音频会话退出系统闪避
+ */
+static bool opt_out_device_ducking(IMMDevice *dev, DWORD my_pid)
+{
+	IAudioSessionManager2 *mgr = NULL;
+	IAudioSessionEnumerator *sess_enum = NULL;
+	int sess_count = 0;
+	int si;
+	bool found = false;
+	HRESULT hr;
+
+	hr = IMMDevice_Activate(dev, &IID_IAudioSessionManager2,
+				CLSCTX_ALL, NULL, (void **)&mgr);
+	if (FAILED(hr) || !mgr)
+		return false;
+	hr = IAudioSessionManager2_GetSessionEnumerator(mgr, &sess_enum);
+	if (FAILED(hr) || !sess_enum) {
+		IAudioSessionManager2_Release(mgr);
+		return false;
+	}
+	if (FAILED(IAudioSessionEnumerator_GetCount(sess_enum, &sess_count)))
+		sess_count = 0;
+
+	for (si = 0; si < sess_count; ++si) {
+		IAudioSessionControl *c1 = NULL;
+		IAudioSessionControl2 *c2 = NULL;
+		DWORD pid = 0;
+
+		if (FAILED(IAudioSessionEnumerator_GetSession(
+			    sess_enum, si, &c1)) || !c1)
+			continue;
+		if (SUCCEEDED(IAudioSessionControl_QueryInterface(
+			    c1, &IID_IAudioSessionControl2, (void **)&c2)) &&
+		    c2) {
+			if (SUCCEEDED(IAudioSessionControl2_GetProcessId(
+				    c2, &pid)) && pid == my_pid) {
+				if (SUCCEEDED(
+					    IAudioSessionControl2_SetDuckingPreference(
+						    c2, TRUE)))
+					found = true;
+			}
+			IAudioSessionControl2_Release(c2);
+		}
+		IAudioSessionControl_Release(c1);
+	}
+	IAudioSessionEnumerator_Release(sess_enum);
+	IAudioSessionManager2_Release(mgr);
+	return found;
+}
+
+/*
+ * opt_out_system_ducking - 为本进程全部活动 WASAPI 音频会话关闭系统自动闪避
+ *
+ * 当其他应用（语音通话、游戏、视频、浏览器等）同时输出或采集音频时，
+ * Windows 通信闪避机制默认会将其他媒体应用的音量自动压低 50%~80%。
+ * 调用 IAudioSessionControl2::SetDuckingPreference(TRUE) 声明退出自动降音量。
+ */
+static void opt_out_system_ducking(void)
+{
+	IMMDeviceEnumerator *dev_enum = NULL;
+	IMMDeviceCollection *devs = NULL;
+	UINT dev_count = 0;
+	UINT di;
+	DWORD my_pid = GetCurrentProcessId();
+	bool matched = false;
+	HRESULT hr;
+
+	hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+			      &IID_IMMDeviceEnumerator, (void **)&dev_enum);
+	if (FAILED(hr) || !dev_enum)
+		return;
+	hr = IMMDeviceEnumerator_EnumAudioEndpoints(
+		dev_enum, eRender, DEVICE_STATE_ACTIVE, &devs);
+	if (FAILED(hr) || !devs) {
+		IMMDeviceEnumerator_Release(dev_enum);
+		return;
+	}
+	if (FAILED(IMMDeviceCollection_GetCount(devs, &dev_count)))
+		dev_count = 0;
+
+	for (di = 0; di < dev_count; ++di) {
+		IMMDevice *dev = NULL;
+
+		if (FAILED(IMMDeviceCollection_Item(devs, di, &dev)) || !dev)
+			continue;
+		if (opt_out_device_ducking(dev, my_pid))
+			matched = true;
+		IMMDevice_Release(dev);
+	}
+	if (matched)
+		ducking_opted_out = true;
+	IMMDeviceCollection_Release(devs);
+	IMMDeviceEnumerator_Release(dev_enum);
 }
 
 bool win_player_open_at(const wchar_t *path, int64_t start_ns,
@@ -339,16 +439,21 @@ void win_player_toggle(void)
 	if (!mp)
 		return;
 	hr = want_play ? IMFPMediaPlayer_Pause(mp) : IMFPMediaPlayer_Play(mp);
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr)) {
 		want_play = !want_play;
+		if (want_play)
+			opt_out_system_ducking();
+	}
 }
 
 void win_player_play(void)
 {
 	if (!mp || want_play)
 		return;
-	if (SUCCEEDED(IMFPMediaPlayer_Play(mp)))
+	if (SUCCEEDED(IMFPMediaPlayer_Play(mp))) {
 		want_play = true;
+		opt_out_system_ducking();
+	}
 }
 
 void win_player_pause(void)
@@ -377,6 +482,8 @@ int64_t win_player_position(void)
 
 	if (!mp)
 		return -1;
+	if (want_play && !ducking_opted_out)
+		opt_out_system_ducking();
 	if (!want_play && pending_seek_ns > 0)
 		return pending_seek_ns;
 	PropVariantInit(&pv);
@@ -474,6 +581,7 @@ void win_player_on_ready(uintptr_t gen)
 	if (!win_player_is_current_gen(gen) || !mp)
 		return;
 	apply_audio_output_state(mp);
+	opt_out_system_ducking();
 	if (pending_seek_ns > 0 && want_play) {
 		int64_t target = pending_seek_ns;
 

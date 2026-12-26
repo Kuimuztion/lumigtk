@@ -70,6 +70,7 @@ data class LumiSettings(
         val audioReactive: Boolean = true,
         val crossfadeMs: Int = 600,
         val floatingLyricBar: Boolean = false,
+        val floatingLyricLocked: Boolean = false,
         val lastTrackName: String = "",
         val lastPositionMs: Long = 0L,
 )

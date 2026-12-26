@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define APP_NAME	"lumigtk"
-#define APP_VERSION	"1.4.1"
+#define APP_VERSION	"1.4.2"
 
 /*
  * config_dir - 获取并确保创建应用配置目录（~/.config/lumigtk）

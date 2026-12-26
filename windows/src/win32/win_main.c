@@ -58,7 +58,7 @@
 #define MAIN_WND_CLASS		L"LumigtkMainWindow"
 #define SINGLE_MUTEX_NAME	L"Local\\dev.lumigtk.app"
 #define TIMER_TICK_ID		1
-#define TIMER_TICK_MS		250
+#define TIMER_TICK_MS		150
 #define TIMER_SLEEP_ID		3
 #define TIMER_SLEEP_MS		1000
 #define TRAY_UID		1001
@@ -631,15 +631,10 @@ static void sync_anim_timer(void)
 
 	if (!g_app.hwnd)
 		return;
-	if (minimized) {
-		g_app.anim_timer_on = false;
-		if (g_app.tick_timer_on) {
-			KillTimer(g_app.hwnd, TIMER_TICK_ID);
-			g_app.tick_timer_on = false;
-		}
-		return;
-	}
-	/* 仅在真实播放时启用 250ms 校时定时器，空闲/暂停彻底零唤醒 */
+	/*
+	 * 只要处于真实播放态，即使主窗口最小化或隐藏至托盘也保持轻量校时定时器，
+	 * 确保桌面悬浮歌词、后台淡入与听歌统计持续更新；暂停/空闲彻底零唤醒。
+	 */
 	if (playing && g_app.playing[0]) {
 		if (!g_app.tick_timer_on) {
 			SetTimer(g_app.hwnd, TIMER_TICK_ID, TIMER_TICK_MS,
@@ -649,6 +644,10 @@ static void sync_anim_timer(void)
 	} else if (g_app.tick_timer_on) {
 		KillTimer(g_app.hwnd, TIMER_TICK_ID);
 		g_app.tick_timer_on = false;
+	}
+	if (minimized) {
+		g_app.anim_timer_on = false;
+		return;
 	}
 	need = playing || g_app.wave_amp > 0.05f ||
 	       fabsf(g_app.np_anim - target_np) > 0.002f ||
@@ -724,6 +723,8 @@ static void format_speed_label(wchar_t *buf, size_t cap, double speed)
 	buf[cap - 1] = L'\0';
 }
 
+static void sync_float_lyrics_now(void);
+
 static void recompute_active_palette(void)
 {
 	/* 全局基色板始终由全局壁纸/种子决定；播放页色板独立响应封面取色 */
@@ -738,6 +739,8 @@ static void recompute_active_palette(void)
 	}
 	g_app.pal = (g_app.now_playing_open || g_app.np_anim > 0.5f)
 		    ? g_app.pal_np : g_app.pal_base;
+	if (win_float_lrc_is_visible())
+		sync_float_lyrics_now();
 }
 
 static void apply_keep_screen_on(bool keep_on)
@@ -1600,7 +1603,7 @@ static void sync_float_lyrics_now(void)
 			}
 		}
 	}
-	win_float_lrc_update(primary, trans, &g_app.pal);
+	win_float_lrc_update(primary, trans, &g_app.pal_np);
 }
 
 static void reload_current_track_assets(int idx)
@@ -7919,8 +7922,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			return 0;
 		}
 		if (wp == TIMER_TICK_ID) {
-			if (!g_app.playing[0] || !win_player_is_playing() ||
-			    IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+			bool visible = !IsIconic(hwnd) &&
+				       IsWindowVisible(hwnd);
+
+			if (!g_app.playing[0] || !win_player_is_playing()) {
 				sync_anim_timer();
 				return 0;
 			}
@@ -7934,8 +7939,39 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 				    !g_app.ring_dragging)
 					g_app.last_pos = pos;
 			}
-			/* 动画帧循环活跃时已按刷新率自动重绘，避免冗余双绘 */
-			if (!g_app.anim_timer_on)
+			/* 主窗口最小化/托盘隐藏时也持续推进淡入、听歌统计与桌面歌词 */
+			if (!g_app.anim_timer_on) {
+				double dt = (double)TIMER_TICK_MS / 1000.0;
+
+				if (g_app.fade_active &&
+				    g_app.cfg.crossfade_ms > 0) {
+					float f;
+
+					g_app.fade_elapsed_ms +=
+						(float)TIMER_TICK_MS;
+					f = g_app.fade_elapsed_ms /
+					    (float)g_app.cfg.crossfade_ms;
+					if (f >= 1.0f) {
+						f = 1.0f;
+						g_app.fade_active = false;
+					}
+					win_player_set_fade_factor(f);
+				}
+				if (g_app.stat_track_fname[0]) {
+					g_app.stat_accum_sec += dt;
+					if (!g_app.stat_play_counted &&
+					    g_app.stat_accum_sec >= 15.0) {
+						g_app.stat_play_counted = true;
+						win_meta_record_play(
+							g_app.stat_track_fname,
+							true, 15);
+						g_app.stat_accum_sec -= 15.0;
+					}
+				}
+			}
+			sync_float_lyrics_now();
+			/* 动画帧循环活跃或窗口不可见时避免冗余双绘 */
+			if (!g_app.anim_timer_on && visible)
 				InvalidateRect(hwnd, NULL, FALSE);
 		}
 		return 0;

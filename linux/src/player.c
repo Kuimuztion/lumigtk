@@ -94,6 +94,8 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer unused)
 
 void player_preinit(int *argc, char ***argv)
 {
+	/* 避免 PulseAudio / PipeWire 的 module-role-ducking 在其他应用发声时自动压低音量 */
+	g_setenv("PULSE_PROP_media.role", "production", FALSE);
 	gst_init(argc, argv);
 }
 

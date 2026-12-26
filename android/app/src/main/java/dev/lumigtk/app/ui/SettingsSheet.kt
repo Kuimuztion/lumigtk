@@ -146,6 +146,7 @@ fun SettingsSheet(
         onWavyRingEnabledChange: (Boolean) -> Unit,
         onAudioReactiveChange: (Boolean) -> Unit,
         onFloatingLyricBarChange: (Boolean) -> Unit,
+        onFloatingLyricLockedChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
@@ -229,6 +230,7 @@ fun SettingsSheet(
                                 onWavyRingEnabledChange = onWavyRingEnabledChange,
                                 onAudioReactiveChange = onAudioReactiveChange,
                                 onFloatingLyricBarChange = onFloatingLyricBarChange,
+                                onFloatingLyricLockedChange = onFloatingLyricLockedChange,
                                 onAutoplayChange = onAutoplayChange,
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
@@ -375,6 +377,7 @@ private fun SettingsContentColumn(
         onWavyRingEnabledChange: (Boolean) -> Unit,
         onAudioReactiveChange: (Boolean) -> Unit,
         onFloatingLyricBarChange: (Boolean) -> Unit,
+        onFloatingLyricLockedChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
@@ -431,6 +434,7 @@ private fun SettingsContentColumn(
                         onWavyRingEnabledChange = onWavyRingEnabledChange,
                         onAudioReactiveChange = onAudioReactiveChange,
                         onFloatingLyricBarChange = onFloatingLyricBarChange,
+                        onFloatingLyricLockedChange = onFloatingLyricLockedChange,
                 )
                 PlaybackExperienceCard(
                         settings = settings,
@@ -567,6 +571,7 @@ private fun NowPlayingVisualCard(
         onWavyRingEnabledChange: (Boolean) -> Unit,
         onAudioReactiveChange: (Boolean) -> Unit,
         onFloatingLyricBarChange: (Boolean) -> Unit,
+        onFloatingLyricLockedChange: (Boolean) -> Unit,
 ) {
         SettingsCard(title = "全屏播放页与动效", pal = pal) {
                 SwitchRow(
@@ -591,12 +596,21 @@ private fun NowPlayingVisualCard(
                         onCheckedChange = onAudioReactiveChange,
                 )
                 SwitchRow(
-                        title = "顶部悬浮双语歌词条",
-                        subtitle = "离开播放页时在界面顶部浮显当前实时双语歌词，轻点直达播放页",
+                        title = "桌面悬浮歌词",
+                        subtitle = "在桌面与其他应用上方悬浮纯文字双语歌词（需悬浮窗权限，无背景无阴影）",
                         checked = settings.floatingLyricBar,
                         pal = pal,
                         onCheckedChange = onFloatingLyricBarChange,
                 )
+                if (settings.floatingLyricBar) {
+                        SwitchRow(
+                                title = "锁定桌面歌词（触摸穿透）",
+                                subtitle = "开启后悬浮歌词不拦截触控，点击直接穿透至底层应用",
+                                checked = settings.floatingLyricLocked,
+                                pal = pal,
+                                onCheckedChange = onFloatingLyricLockedChange,
+                        )
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                                 text = "外圈进度环风格",
