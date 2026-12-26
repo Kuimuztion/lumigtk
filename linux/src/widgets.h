@@ -29,6 +29,7 @@ GtkWidget *lumi_polar_ring_new(polar_click_fn on_cover_click,
 			       scrubber_seek_fn on_seek, void *data);
 void lumi_polar_ring_set_state(GtkWidget *w, double frac, bool playing,
 			       bool wavy_enabled, bool vinyl_spin);
+void lumi_polar_ring_set_energy(GtkWidget *w, double energy, bool reactive);
 void lumi_polar_ring_set_cover(GtkWidget *w, const char *cover_path);
 void lumi_polar_ring_set_palette(GtkWidget *w, const struct monet_palette *pal);
 

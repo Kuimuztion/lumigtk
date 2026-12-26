@@ -33,6 +33,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Cookie
@@ -42,7 +44,10 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Update
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -125,6 +130,9 @@ fun SettingsSheet(
         sleepSelectedMinutes: Int,
         hasCookies: Boolean,
         updatingYtdl: Boolean,
+        checkingUpdate: Boolean,
+        backupBusy: Boolean,
+        lanSyncRunning: Boolean,
         onDismiss: () -> Unit,
         onDarkModeChange: (Boolean) -> Unit,
         onSeedSelect: (RgbColor) -> Unit,
@@ -136,9 +144,13 @@ fun SettingsSheet(
         onNowPlayingBlurBgChange: (Boolean) -> Unit,
         onCoverVinylSpinChange: (Boolean) -> Unit,
         onWavyRingEnabledChange: (Boolean) -> Unit,
+        onAudioReactiveChange: (Boolean) -> Unit,
+        onFloatingLyricBarChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
+        onReplayGainChange: (Boolean) -> Unit,
+        onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
         onOptimizeAudioChange: (Boolean) -> Unit,
         onAudioBitrateChange: (Int) -> Unit,
@@ -149,6 +161,12 @@ fun SettingsSheet(
         onImportCookies: () -> Unit,
         onClearCookies: () -> Unit,
         onUpdateYtdl: () -> Unit,
+        onOpenStats: () -> Unit,
+        onOpenLanSync: () -> Unit,
+        onExportBackupMeta: () -> Unit,
+        onExportBackupFull: () -> Unit,
+        onImportBackup: () -> Unit,
+        onCheckUpdate: () -> Unit,
 ) {
         val sheetState = rememberModalBottomSheetState(
                 skipPartiallyExpanded = true,
@@ -195,6 +213,9 @@ fun SettingsSheet(
                                 sleepSelectedMinutes = sleepSelectedMinutes,
                                 hasCookies = hasCookies,
                                 updatingYtdl = updatingYtdl,
+                                checkingUpdate = checkingUpdate,
+                                backupBusy = backupBusy,
+                                lanSyncRunning = lanSyncRunning,
                                 onDarkModeChange = onDarkModeChange,
                                 onSeedSelect = onSeedSelect,
                                 onOpenColorPicker = { showColorPicker = true },
@@ -206,9 +227,13 @@ fun SettingsSheet(
                                 onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
                                 onCoverVinylSpinChange = onCoverVinylSpinChange,
                                 onWavyRingEnabledChange = onWavyRingEnabledChange,
+                                onAudioReactiveChange = onAudioReactiveChange,
+                                onFloatingLyricBarChange = onFloatingLyricBarChange,
                                 onAutoplayChange = onAutoplayChange,
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
+                                onReplayGainChange = onReplayGainChange,
+                                onCrossfadeMsChange = onCrossfadeMsChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
                                 onOptimizeAudioChange = onOptimizeAudioChange,
                                 onAudioBitrateChange = onAudioBitrateChange,
@@ -218,6 +243,12 @@ fun SettingsSheet(
                                 onImportCookies = onImportCookies,
                                 onClearCookies = onClearCookies,
                                 onUpdateYtdl = onUpdateYtdl,
+                                onOpenStats = onOpenStats,
+                                onOpenLanSync = onOpenLanSync,
+                                onExportBackupMeta = onExportBackupMeta,
+                                onExportBackupFull = onExportBackupFull,
+                                onImportBackup = onImportBackup,
+                                onCheckUpdate = onCheckUpdate,
                         )
                 }
         }
@@ -328,6 +359,9 @@ private fun SettingsContentColumn(
         sleepSelectedMinutes: Int,
         hasCookies: Boolean,
         updatingYtdl: Boolean,
+        checkingUpdate: Boolean,
+        backupBusy: Boolean,
+        lanSyncRunning: Boolean,
         onDarkModeChange: (Boolean) -> Unit,
         onSeedSelect: (RgbColor) -> Unit,
         onOpenColorPicker: () -> Unit,
@@ -339,9 +373,13 @@ private fun SettingsContentColumn(
         onNowPlayingBlurBgChange: (Boolean) -> Unit,
         onCoverVinylSpinChange: (Boolean) -> Unit,
         onWavyRingEnabledChange: (Boolean) -> Unit,
+        onAudioReactiveChange: (Boolean) -> Unit,
+        onFloatingLyricBarChange: (Boolean) -> Unit,
         onAutoplayChange: (Boolean) -> Unit,
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
+        onReplayGainChange: (Boolean) -> Unit,
+        onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
         onOptimizeAudioChange: (Boolean) -> Unit,
         onAudioBitrateChange: (Int) -> Unit,
@@ -351,6 +389,12 @@ private fun SettingsContentColumn(
         onImportCookies: () -> Unit,
         onClearCookies: () -> Unit,
         onUpdateYtdl: () -> Unit,
+        onOpenStats: () -> Unit,
+        onOpenLanSync: () -> Unit,
+        onExportBackupMeta: () -> Unit,
+        onExportBackupFull: () -> Unit,
+        onImportBackup: () -> Unit,
+        onCheckUpdate: () -> Unit,
 ) {
         Column(
                 modifier = Modifier
@@ -385,6 +429,8 @@ private fun SettingsContentColumn(
                         onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
                         onCoverVinylSpinChange = onCoverVinylSpinChange,
                         onWavyRingEnabledChange = onWavyRingEnabledChange,
+                        onAudioReactiveChange = onAudioReactiveChange,
+                        onFloatingLyricBarChange = onFloatingLyricBarChange,
                 )
                 PlaybackExperienceCard(
                         settings = settings,
@@ -394,6 +440,8 @@ private fun SettingsContentColumn(
                         onAutoplayChange = onAutoplayChange,
                         onRememberPlaybackChange = onRememberPlaybackChange,
                         onKeepScreenOnChange = onKeepScreenOnChange,
+                        onReplayGainChange = onReplayGainChange,
+                        onCrossfadeMsChange = onCrossfadeMsChange,
                         onSleepTimerSelect = onSleepTimerSelect,
                 )
                 LibraryStorageCard(
@@ -417,6 +465,18 @@ private fun SettingsContentColumn(
                         onImportCookies = onImportCookies,
                         onClearCookies = onClearCookies,
                         onUpdateYtdl = onUpdateYtdl,
+                )
+                EcosystemMaintenanceCard(
+                        pal = pal,
+                        checkingUpdate = checkingUpdate,
+                        backupBusy = backupBusy,
+                        lanSyncRunning = lanSyncRunning,
+                        onOpenStats = onOpenStats,
+                        onOpenLanSync = onOpenLanSync,
+                        onExportBackupMeta = onExportBackupMeta,
+                        onExportBackupFull = onExportBackupFull,
+                        onImportBackup = onImportBackup,
+                        onCheckUpdate = onCheckUpdate,
                 )
                 LicenseFooter(pal = pal)
         }
@@ -505,6 +565,8 @@ private fun NowPlayingVisualCard(
         onNowPlayingBlurBgChange: (Boolean) -> Unit,
         onCoverVinylSpinChange: (Boolean) -> Unit,
         onWavyRingEnabledChange: (Boolean) -> Unit,
+        onAudioReactiveChange: (Boolean) -> Unit,
+        onFloatingLyricBarChange: (Boolean) -> Unit,
 ) {
         SettingsCard(title = "全屏播放页与动效", pal = pal) {
                 SwitchRow(
@@ -520,6 +582,20 @@ private fun NowPlayingVisualCard(
                         checked = settings.coverVinylSpin,
                         pal = pal,
                         onCheckedChange = onCoverVinylSpinChange,
+                )
+                SwitchRow(
+                        title = "实时音频能量律动",
+                        subtitle = "按 10Hz 离线能量包络实时律动波浪振幅（零麦克风权限、空闲 0% CPU）",
+                        checked = settings.audioReactive,
+                        pal = pal,
+                        onCheckedChange = onAudioReactiveChange,
+                )
+                SwitchRow(
+                        title = "顶部悬浮双语歌词条",
+                        subtitle = "离开播放页时在界面顶部浮显当前实时双语歌词，轻点直达播放页",
+                        checked = settings.floatingLyricBar,
+                        pal = pal,
+                        onCheckedChange = onFloatingLyricBarChange,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
@@ -984,9 +1060,36 @@ private fun PlaybackExperienceCard(
         onAutoplayChange: (Boolean) -> Unit,
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
+        onReplayGainChange: (Boolean) -> Unit,
+        onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
 ) {
+        val fades = listOf(0 to "关闭", 600 to "0.6s", 1500 to "1.5s", 3000 to "3.0s")
         SettingsCard(title = "播放体验", pal = pal) {
+                SwitchRow(
+                        title = "响度均衡 (ReplayGain)",
+                        subtitle = "自动测算每首歌响度并统一音量基准，不同来源切歌不再忽大忽小",
+                        checked = settings.replayGain,
+                        pal = pal,
+                        onCheckedChange = onReplayGainChange,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(text = "切歌柔和淡入", fontSize = 14.sp, color = pal.onSurface)
+                        Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                                fades.forEach { (ms, label) ->
+                                        OptionPillChip(
+                                                label = label,
+                                                selected = settings.crossfadeMs == ms,
+                                                pal = pal,
+                                                onClick = { onCrossfadeMsChange(ms) },
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                }
+                        }
+                }
                 SwitchRow(
                         title = "导入后自动播放",
                         subtitle = "视频转码或本地导入完成后立即播放",
@@ -1482,6 +1585,142 @@ private fun UpdateYtdlButton(
                 )
                 Spacer(Modifier.width(6.dp))
                 Text("在线更新 yt-dlp 解析组件")
+        }
+}
+
+@Composable
+private fun EcosystemMaintenanceCard(
+        pal: MonetPalette,
+        checkingUpdate: Boolean,
+        backupBusy: Boolean,
+        lanSyncRunning: Boolean,
+        onOpenStats: () -> Unit,
+        onOpenLanSync: () -> Unit,
+        onExportBackupMeta: () -> Unit,
+        onExportBackupFull: () -> Unit,
+        onImportBackup: () -> Unit,
+        onCheckUpdate: () -> Unit,
+) {
+        val tonalColors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = pal.secondaryContainer,
+                contentColor = pal.onSecondaryContainer,
+        )
+        val outlinedColors = ButtonDefaults.outlinedButtonColors(
+                contentColor = pal.onSurface,
+        )
+        val border = BorderStroke(1.dp, pal.outlineVariant)
+
+        SettingsCard(title = "跨端生态、统计与维护", pal = pal) {
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                        FilledTonalButton(
+                                onClick = onOpenStats,
+                                shape = CircleShape,
+                                colors = tonalColors,
+                                modifier = Modifier.weight(1f),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.BarChart,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("听歌足迹", fontSize = 13.sp, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                                onClick = onOpenLanSync,
+                                shape = CircleShape,
+                                colors = tonalColors,
+                                modifier = Modifier.weight(1f),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.Sync,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                        text = if (lanSyncRunning) "同步运行中" else "局域网同步",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                )
+                        }
+                }
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                        OutlinedButton(
+                                onClick = onExportBackupMeta,
+                                enabled = !backupBusy,
+                                shape = CircleShape,
+                                border = border,
+                                colors = outlinedColors,
+                                modifier = Modifier.weight(1f),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.Backup,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("轻量备份", fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                                onClick = onExportBackupFull,
+                                enabled = !backupBusy,
+                                shape = CircleShape,
+                                border = border,
+                                colors = outlinedColors,
+                                modifier = Modifier.weight(1f),
+                        ) {
+                                Text("完整备份", fontSize = 12.sp, maxLines = 1)
+                        }
+                        OutlinedButton(
+                                onClick = onImportBackup,
+                                enabled = !backupBusy,
+                                shape = CircleShape,
+                                border = border,
+                                colors = outlinedColors,
+                                modifier = Modifier.weight(1f),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.Restore,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("恢复", fontSize = 12.sp, maxLines = 1)
+                        }
+                }
+                OutlinedButton(
+                        onClick = onCheckUpdate,
+                        enabled = !checkingUpdate,
+                        shape = CircleShape,
+                        border = border,
+                        colors = outlinedColors,
+                        modifier = Modifier.fillMaxWidth(),
+                ) {
+                        if (checkingUpdate) {
+                                CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        color = pal.primary,
+                                        modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("正在检测官方服务器版本…")
+                        } else {
+                                Icon(
+                                        Icons.Rounded.Update,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("检查官方服务器更新")
+                        }
+                }
         }
 }
 

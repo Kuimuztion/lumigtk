@@ -123,6 +123,205 @@ wchar_t *win_importer_extract_url(const wchar_t *text)
 	return NULL;
 }
 
+void win_importer_extract_all_urls(const wchar_t *text, wchar_t ***out_urls,
+				   int *out_count)
+{
+	const wchar_t *pos = text;
+	wchar_t **res = NULL;
+	int cnt = 0;
+
+	*out_urls = NULL;
+	*out_count = 0;
+	if (!text)
+		return;
+	res = calloc(30, sizeof(*res));
+	if (!res)
+		return;
+	while (*pos && cnt < 30) {
+		const wchar_t *p_https = wcsstr(pos, L"https://");
+		const wchar_t *p_http = wcsstr(pos, L"http://");
+		const wchar_t *p;
+		size_t len = 0;
+		wchar_t *url;
+		bool dup = false;
+		int i;
+
+		if (p_https && p_http)
+			p = p_https < p_http ? p_https : p_http;
+		else if (p_https)
+			p = p_https;
+		else if (p_http)
+			p = p_http;
+		else
+			break;
+		while (is_url_wchar(p[len]))
+			++len;
+		url = malloc((len + 1) * sizeof(*url));
+		if (!url)
+			break;
+		wmemcpy(url, p, len);
+		url[len] = L'\0';
+		if (host_supported(url)) {
+			for (i = 0; i < cnt; ++i) {
+				if (_wcsicmp(res[i], url) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				res[cnt++] = url;
+				url = NULL;
+			}
+		}
+		free(url);
+		pos = p + (len > 0 ? len : 1);
+	}
+	if (cnt == 0) {
+		free(res);
+		return;
+	}
+	*out_urls = res;
+	*out_count = cnt;
+}
+
+void win_importer_expand_playlist(const wchar_t *url, wchar_t ***out_urls,
+				  int *out_count)
+{
+	wchar_t **res = NULL;
+	int cnt = 0;
+	const wchar_t *bv;
+
+	*out_urls = NULL;
+	*out_count = 0;
+	if (!url || !*url || !host_supported(url))
+		return;
+
+	/* B 站多 P 视频：通过官方 pagelist API 检测分 P 数量并展开 */
+	bv = wcsstr(url, L"BV1");
+	if (bv && wcsstr(url, L"?p=") == NULL && wcsstr(url, L"&p=") == NULL) {
+		wchar_t bvid[24];
+		wchar_t api[160];
+		const wchar_t *argv[12];
+		char *out = NULL;
+		size_t blen = 0;
+
+		while (blen < 12 && iswalnum(bv[blen])) {
+			bvid[blen] = bv[blen];
+			++blen;
+		}
+		bvid[blen] = L'\0';
+		if (blen == 12) {
+			win_swprintf(api, 160,
+				     L"https://api.bilibili.com/x/player/pagelist?bvid=%ls",
+				     bvid);
+			argv[0] = L"curl";
+			argv[1] = L"-fsSL";
+			argv[2] = L"--max-redirs";
+			argv[3] = L"0";
+			argv[4] = L"--max-time";
+			argv[5] = L"8";
+			argv[6] = L"-A";
+			argv[7] = BILI_UA_W;
+			argv[8] = api;
+			argv[9] = NULL;
+			if (win_run_command(argv, &out) && out) {
+				const char *q = out;
+				int pages = 0;
+
+				while ((q = strstr(q, "\"cid\":")) != NULL) {
+					++pages;
+					q += 6;
+				}
+				if (pages > 1) {
+					int i;
+
+					if (pages > 30)
+						pages = 30;
+					res = calloc((size_t)pages,
+						     sizeof(*res));
+					if (res) {
+						for (i = 0; i < pages; ++i) {
+							wchar_t *u = malloc(
+								128 *
+								sizeof(*u));
+
+							if (u) {
+								win_swprintf(
+									u, 128,
+									L"https://www.bilibili.com/video/%ls?p=%d",
+									bvid,
+									i + 1);
+								res[cnt++] = u;
+							}
+						}
+					}
+				}
+			}
+			free(out);
+		}
+	} else if (wcsstr(url, L"list=") != NULL &&
+		   (wcsstr(url, L"youtube.com") != NULL ||
+		    wcsstr(url, L"youtu.be") != NULL)) {
+		/* YouTube 播放列表：通过 yt-dlp --flat-playlist 展开前 30 项 */
+		const wchar_t *argv[] = {
+			L"yt-dlp", L"--flat-playlist", L"--playlist-end",
+			L"30", L"--print", L"webpage_url", L"--no-warnings",
+			L"--", url, NULL,
+		};
+		char *out = NULL;
+
+		if (win_run_command(argv, &out) && out) {
+			const char *p = out;
+
+			res = calloc(30, sizeof(*res));
+			while (res && *p && cnt < 30) {
+				const char *eol = strchr(p, '\n');
+				size_t len = eol ? (size_t)(eol - p)
+						 : strlen(p);
+				char line[512];
+
+				if (len > 0 && len < sizeof(line)) {
+					wchar_t *wu;
+
+					memcpy(line, p, len);
+					line[len] = '\0';
+					while (len > 0 &&
+					       (line[len - 1] == '\r' ||
+						line[len - 1] == ' '))
+						line[--len] = '\0';
+					wu = win_utf8_to_wide(line);
+					if (wu && host_supported(wu))
+						res[cnt++] = wu;
+					else
+						free(wu);
+				}
+				if (!eol)
+					break;
+				p = eol + 1;
+			}
+		}
+		free(out);
+	}
+
+	if (cnt <= 1) {
+		win_importer_free_urls(res, cnt);
+		return;
+	}
+	*out_urls = res;
+	*out_count = cnt;
+}
+
+void win_importer_free_urls(wchar_t **urls, int count)
+{
+	int i;
+
+	if (!urls)
+		return;
+	for (i = 0; i < count; ++i)
+		free(urls[i]);
+	free(urls);
+}
+
 static bool is_short_link(const wchar_t *url)
 {
 	const wchar_t *host = NULL;

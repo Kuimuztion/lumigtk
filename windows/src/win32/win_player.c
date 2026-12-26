@@ -51,6 +51,8 @@ static bool want_play;
 static bool muted;
 static bool drag_muted;
 static float player_volume = 1.0f;
+static float gain_linear = 1.0f;
+static float fade_factor = 1.0f;
 static float playback_speed = 1.0f;
 static int64_t pending_seek_ns = -1;
 static bool pending_pause_after_seek;
@@ -223,11 +225,22 @@ bool win_player_is_current_gen(uintptr_t gen)
 	return initialized && gen == play_gen;
 }
 
+static float effective_volume(void)
+{
+	float eff = player_volume * gain_linear * fade_factor;
+
+	if (eff < 0.0f)
+		eff = 0.0f;
+	if (eff > 1.0f)
+		eff = 1.0f;
+	return eff;
+}
+
 static void apply_audio_output_state(IMFPMediaPlayer *p)
 {
 	if (!p)
 		return;
-	IMFPMediaPlayer_SetVolume(p, player_volume);
+	IMFPMediaPlayer_SetVolume(p, effective_volume());
 	IMFPMediaPlayer_SetMute(p, (muted || drag_muted) ? TRUE : FALSE);
 }
 
@@ -419,7 +432,7 @@ void win_player_set_volume(float vol)
 		vol = 1.0f;
 	player_volume = vol;
 	if (mp)
-		IMFPMediaPlayer_SetVolume(mp, player_volume);
+		IMFPMediaPlayer_SetVolume(mp, effective_volume());
 }
 
 float win_player_get_volume(void)
@@ -475,4 +488,26 @@ void win_player_on_ready(uintptr_t gen)
 float win_player_get_speed(void)
 {
 	return playback_speed;
+}
+
+void win_player_set_gain_linear(float gain)
+{
+	if (gain < 0.15f)
+		gain = 0.15f;
+	if (gain > 2.0f)
+		gain = 2.0f;
+	gain_linear = gain;
+	if (mp)
+		IMFPMediaPlayer_SetVolume(mp, effective_volume());
+}
+
+void win_player_set_fade_factor(float factor)
+{
+	if (factor < 0.0f)
+		factor = 0.0f;
+	if (factor > 1.0f)
+		factor = 1.0f;
+	fade_factor = factor;
+	if (mp)
+		IMFPMediaPlayer_SetVolume(mp, effective_volume());
 }

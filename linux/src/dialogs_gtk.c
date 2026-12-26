@@ -588,6 +588,10 @@ struct settings_win_state {
 	GtkWidget *btn_cookies;
 	GtkWidget *btn_clear_cookies;
 	GtkWidget *btn_update_ytdl;
+	GtkWidget *sw_audio_reactive;
+	GtkWidget *sw_desktop_lyrics;
+	GtkWidget *sw_replay_gain;
+	GtkWidget *cf_btns[4];
 };
 
 static struct settings_win_state *g_swin;
@@ -843,6 +847,24 @@ void lumi_settings_window_refresh(const struct app_settings *cfg,
 			      cfg->remember_playback);
 	gtk_switch_set_active(GTK_SWITCH(g_swin->sw_opt_audio),
 			      cfg->optimize_audio);
+	if (g_swin->sw_audio_reactive)
+		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_audio_reactive),
+				      cfg->audio_reactive);
+	if (g_swin->sw_desktop_lyrics)
+		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_desktop_lyrics),
+				      cfg->desktop_lyrics);
+	if (g_swin->sw_replay_gain)
+		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_replay_gain),
+				      cfg->replay_gain);
+	{
+		static const int cfs[4] = { 0, 600, 1500, 3000 };
+
+		for (i = 0; i < 4; ++i) {
+			if (g_swin->cf_btns[i])
+				set_active_class(g_swin->cf_btns[i],
+						 cfg->crossfade_ms == cfs[i]);
+		}
+	}
 
 	g_swin->refreshing = false;
 	swin_refresh_dynamic_info();
@@ -852,6 +874,95 @@ static void swin_notify(void)
 {
 	if (g_swin && !g_swin->refreshing && g_swin->cbs.on_settings_changed)
 		g_swin->cbs.on_settings_changed(g_swin->user_data);
+}
+
+static gboolean on_sw_audio_reactive(GtkSwitch *sw, gboolean state, gpointer u)
+{
+	if (g_swin && !g_swin->refreshing) {
+		g_swin->cfg->audio_reactive = state != FALSE;
+		if (g_swin->cbs.on_audio_reactive_toggle)
+			g_swin->cbs.on_audio_reactive_toggle(
+				state != FALSE, g_swin->user_data);
+	}
+	return FALSE;
+}
+
+static gboolean on_sw_desktop_lyrics(GtkSwitch *sw, gboolean state, gpointer u)
+{
+	if (g_swin && !g_swin->refreshing) {
+		g_swin->cfg->desktop_lyrics = state != FALSE;
+		if (g_swin->cbs.on_desktop_lyrics_toggle)
+			g_swin->cbs.on_desktop_lyrics_toggle(
+				state != FALSE, g_swin->user_data);
+	}
+	return FALSE;
+}
+
+static gboolean on_sw_replay_gain(GtkSwitch *sw, gboolean state, gpointer u)
+{
+	if (g_swin && !g_swin->refreshing) {
+		g_swin->cfg->replay_gain = state != FALSE;
+		if (g_swin->cbs.on_replay_gain_toggle)
+			g_swin->cbs.on_replay_gain_toggle(
+				state != FALSE, g_swin->user_data);
+	}
+	return FALSE;
+}
+
+static void on_cf_btn(GtkWidget *b, gpointer p)
+{
+	int ms = GPOINTER_TO_INT(p);
+	static const int cfs[4] = { 0, 600, 1500, 3000 };
+	int i;
+
+	if (!g_swin)
+		return;
+	g_swin->cfg->crossfade_ms = ms;
+	for (i = 0; i < 4; ++i)
+		if (g_swin->cf_btns[i])
+			set_active_class(g_swin->cf_btns[i], cfs[i] == ms);
+	if (g_swin->cbs.on_crossfade_changed)
+		g_swin->cbs.on_crossfade_changed(ms, g_swin->user_data);
+}
+
+static void on_eco_stats_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_open_stats)
+		g_swin->cbs.on_open_stats(GTK_WINDOW(g_swin->win),
+					  g_swin->user_data);
+}
+
+static void on_eco_mini_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_toggle_mini_mode)
+		g_swin->cbs.on_toggle_mini_mode(g_swin->user_data);
+}
+
+static void on_eco_sync_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_open_lan_sync)
+		g_swin->cbs.on_open_lan_sync(GTK_WINDOW(g_swin->win),
+					     g_swin->user_data);
+}
+
+static void on_eco_exp_bak_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_export_backup)
+		g_swin->cbs.on_export_backup(GTK_WINDOW(g_swin->win),
+					     g_swin->user_data);
+}
+
+static void on_eco_imp_bak_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_import_backup)
+		g_swin->cbs.on_import_backup(GTK_WINDOW(g_swin->win),
+					     g_swin->user_data);
+}
+
+static void on_eco_upd_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_check_update)
+		g_swin->cbs.on_check_update(g_swin->user_data);
 }
 
 static void on_set_light(GtkWidget *b, gpointer u)
@@ -1176,6 +1287,18 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 			 G_CALLBACK(on_sw_blur), NULL);
 	g_signal_connect(g_swin->sw_vinyl, "state-set",
 			 G_CALLBACK(on_sw_vinyl), NULL);
+	gtk_box_append(GTK_BOX(card),
+		       make_switch_row("实时音频能量律动",
+				       "按实时音轨能量包络驱动极坐标波浪振幅，零录音权限",
+				       &g_swin->sw_audio_reactive));
+	gtk_box_append(GTK_BOX(card),
+		       make_switch_row("桌面悬浮歌词条",
+				       "独立无框双语歌词条，动态跟随当前曲目配色",
+				       &g_swin->sw_desktop_lyrics));
+	g_signal_connect(g_swin->sw_audio_reactive, "state-set",
+			 G_CALLBACK(on_sw_audio_reactive), NULL);
+	g_signal_connect(g_swin->sw_desktop_lyrics, "state-set",
+			 G_CALLBACK(on_sw_desktop_lyrics), NULL);
 
 	row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	g_swin->btn_ring_wavy = gtk_button_new_with_label("动态波浪进度环");
@@ -1206,6 +1329,31 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 			 G_CALLBACK(on_sw_autoplay), NULL);
 	g_signal_connect(g_swin->sw_remember, "state-set",
 			 G_CALLBACK(on_sw_remember), NULL);
+	gtk_box_append(GTK_BOX(card),
+		       make_switch_row("响度均衡 (ReplayGain)",
+				       "自动平滑不同视频平台导入曲目的音量差异",
+				       &g_swin->sw_replay_gain));
+	g_signal_connect(g_swin->sw_replay_gain, "state-set",
+			 G_CALLBACK(on_sw_replay_gain), NULL);
+	{
+		static const char *const cf_lbls[4] = {
+			"淡入关闭", "0.6秒", "1.5秒", "3.0秒"
+		};
+		static const int cf_vals[4] = { 0, 600, 1500, 3000 };
+
+		row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+		for (i = 0; i < 4; ++i) {
+			GtkWidget *b = gtk_button_new_with_label(cf_lbls[i]);
+
+			gtk_widget_add_css_class(b, "m3-pill-outlined");
+			gtk_widget_set_hexpand(b, TRUE);
+			g_signal_connect(b, "clicked", G_CALLBACK(on_cf_btn),
+					 GINT_TO_POINTER(cf_vals[i]));
+			g_swin->cf_btns[i] = b;
+			gtk_box_append(GTK_BOX(row), b);
+		}
+		gtk_box_append(GTK_BOX(card), row);
+	}
 
 	row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	{
@@ -1327,6 +1475,52 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 	g_signal_connect(g_swin->btn_update_ytdl, "clicked",
 			 G_CALLBACK(on_upd_ytdl_btn), NULL);
 	gtk_box_append(GTK_BOX(card), g_swin->btn_update_ytdl);
+
+	/* 卡片 6：跨端生态、统计与维护 */
+	gtk_box_append(GTK_BOX(root), make_card("跨端生态、统计与维护", &card));
+	{
+		GtkWidget *r1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+		GtkWidget *r2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+		GtkWidget *b_st = gtk_button_new_with_label("听歌足迹");
+		GtkWidget *b_mi = gtk_button_new_with_label("迷你模式");
+		GtkWidget *b_sy = gtk_button_new_with_label("局域网同步");
+		GtkWidget *b_ex = gtk_button_new_with_label("导出备份");
+		GtkWidget *b_im = gtk_button_new_with_label("恢复备份");
+		GtkWidget *b_up = gtk_button_new_with_label("检查更新");
+
+		gtk_widget_add_css_class(b_st, "m3-pill-tonal");
+		gtk_widget_add_css_class(b_mi, "m3-pill-outlined");
+		gtk_widget_add_css_class(b_sy, "m3-pill-tonal");
+		gtk_widget_add_css_class(b_ex, "m3-pill-outlined");
+		gtk_widget_add_css_class(b_im, "m3-pill-outlined");
+		gtk_widget_add_css_class(b_up, "m3-pill-tonal");
+		gtk_widget_set_hexpand(b_st, TRUE);
+		gtk_widget_set_hexpand(b_mi, TRUE);
+		gtk_widget_set_hexpand(b_sy, TRUE);
+		gtk_widget_set_hexpand(b_ex, TRUE);
+		gtk_widget_set_hexpand(b_im, TRUE);
+		gtk_widget_set_hexpand(b_up, TRUE);
+		g_signal_connect(b_st, "clicked", G_CALLBACK(on_eco_stats_btn),
+				 NULL);
+		g_signal_connect(b_mi, "clicked", G_CALLBACK(on_eco_mini_btn),
+				 NULL);
+		g_signal_connect(b_sy, "clicked", G_CALLBACK(on_eco_sync_btn),
+				 NULL);
+		g_signal_connect(b_ex, "clicked",
+				 G_CALLBACK(on_eco_exp_bak_btn), NULL);
+		g_signal_connect(b_im, "clicked",
+				 G_CALLBACK(on_eco_imp_bak_btn), NULL);
+		g_signal_connect(b_up, "clicked", G_CALLBACK(on_eco_upd_btn),
+				 NULL);
+		gtk_box_append(GTK_BOX(r1), b_st);
+		gtk_box_append(GTK_BOX(r1), b_mi);
+		gtk_box_append(GTK_BOX(r1), b_sy);
+		gtk_box_append(GTK_BOX(r2), b_ex);
+		gtk_box_append(GTK_BOX(r2), b_im);
+		gtk_box_append(GTK_BOX(r2), b_up);
+		gtk_box_append(GTK_BOX(card), r1);
+		gtk_box_append(GTK_BOX(card), r2);
+	}
 
 	/* 底部授权声明 */
 	lic1 = gtk_label_new("GPL-3.0-only授权许可证");

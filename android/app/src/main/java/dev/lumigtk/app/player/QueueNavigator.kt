@@ -19,6 +19,7 @@ class QueueNavigator(private val random: Random = Random.Default) {
         private var currentPath: String = ""
         private val shuffleBag = ArrayDeque<String>()
         private val shuffleHistory = ArrayDeque<String>()
+        private val upNext = ArrayDeque<String>()
 
         fun updateTracks(newTracks: List<TrackItem>) {
                 synchronized(lock) {
@@ -26,11 +27,32 @@ class QueueNavigator(private val random: Random = Random.Default) {
                         val valid = newTracks.mapTo(HashSet()) { it.path }
                         shuffleBag.removeAll { it !in valid }
                         shuffleHistory.removeAll { it !in valid }
+                        upNext.removeAll { it !in valid }
                         if (currentPath.isNotEmpty() && currentPath !in valid) {
                                 currentPath = ""
                         }
                 }
         }
+
+        fun playNext(path: String): Boolean = synchronized(lock) {
+                if (path.isEmpty() || upNext.size >= 256) return false
+                upNext.addFirst(path)
+                true
+        }
+
+        fun enqueue(path: String): Boolean = synchronized(lock) {
+                if (path.isEmpty() || upNext.size >= 256) return false
+                upNext.addLast(path)
+                true
+        }
+
+        fun upNextSnapshot(): List<String> = synchronized(lock) { upNext.toList() }
+
+        fun removeUpNext(index: Int) = synchronized(lock) {
+                if (index in upNext.indices) upNext.removeAt(index)
+        }
+
+        fun clearUpNext() = synchronized(lock) { upNext.clear() }
 
         fun setPlayMode(newMode: PlayMode) {
                 synchronized(lock) {
@@ -87,6 +109,15 @@ class QueueNavigator(private val random: Random = Random.Default) {
                 val list = tracks
                 if (list.isEmpty()) {
                         return null
+                }
+                if (!(naturalEnd && mode == PlayMode.REPEAT_ONE)) {
+                        while (upNext.isNotEmpty()) {
+                                val head = upNext.removeFirst()
+                                val item = list.firstOrNull { it.path == head }
+                                if (item != null) {
+                                        return moveToLocked(item)
+                                }
+                        }
                 }
                 // 单曲曲库：任意模式下自然播完或切歌均持续重播
                 if (list.size == 1) {

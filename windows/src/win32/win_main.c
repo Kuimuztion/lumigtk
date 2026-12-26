@@ -24,19 +24,24 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_audio_fx.h"
 #include "win_audio_opt.h"
+#include "win_backup.h"
 #include "win_common.h"
 #include "win_covers.h"
+#include "win_desktop.h"
 #include "win_dialogs.h"
 #include "win_draw.h"
 #include "win_importer.h"
 #include "win_lyrics.h"
 #include "win_messages.h"
+#include "win_meta.h"
 #include "win_player.h"
 #include "win_playlists.h"
 #include "win_queue.h"
 #include "win_settings.h"
 #include "win_smtc.h"
+#include "win_sync.h"
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE	33
@@ -61,10 +66,13 @@
 #define IDM_TRAY_TOGGLE		4002
 #define IDM_TRAY_PREV		4003
 #define IDM_TRAY_NEXT		4004
+#define IDM_TRAY_FLRC		4006
+#define IDM_TRAY_MINI		4007
 #define IDM_TRAY_EXIT		4005
 #define HK_TOGGLE		5001
 #define HK_PREV			5002
 #define HK_NEXT			5003
+#define HK_FLRC			5004
 #define TITLEBAR_H		52.0f
 #define SEARCH_H		34.0f
 #define ROW_H			44.0f
@@ -72,9 +80,9 @@
 #define ROW_MORE_SZ		30.0f
 #define MENU_ITEM_H		40.0f
 #define MENU_PAD		8.0f
-#define TRACK_MENU_ITEMS	12
-#define TRACK_MENU_W		204.0f
-#define TRACK_MENU_ITEM_H	32.0f
+#define TRACK_MENU_ITEMS	16
+#define TRACK_MENU_W		208.0f
+#define TRACK_MENU_ITEM_H	28.0f
 #define TRACK_MENU_PAD		8.0f
 #define PL_SUBMENU_W		196.0f
 #define PL_CTX_MENU_W		152.0f
@@ -96,6 +104,7 @@
 #define MAX_RIPPLES		4
 #define RIPPLE_MS		300.0f
 #define LYRIC_LINE_H		38.0f
+#define LYRIC_LINE_H_BI		52.0f
 
 enum app_view {
 	VIEW_HOME = 0,
@@ -148,6 +157,11 @@ enum ui_hit {
 	HIT_NP_BTN_FAV,
 	HIT_NP_BTN_SPEED,
 	HIT_NP_BTN_LYRICS,
+	HIT_NP_BTN_QUEUE,
+	HIT_NP_BTN_FLRC,
+	HIT_NP_LRC_MINUS,
+	HIT_NP_LRC_RESET,
+	HIT_NP_LRC_PLUS,
 	HIT_NP_LYRIC_LINE,
 	HIT_FAV_PLAY_ALL,
 	HIT_PL_ADD_NEW,
@@ -307,6 +321,19 @@ struct app_state {
 	bool			updating_ytdl;
 	bool			opt_retry_after_play;
 	bool			cover_gc_pending;
+	bool			mini_mode;
+	RECT			saved_normal_rc;
+
+	/* 批量链接导入队列、淡入淡出与本地听歌统计计时 */
+	wchar_t			**batch_urls;
+	int			batch_count;
+	int			batch_cursor;
+	float			fade_elapsed_ms;
+	bool			fade_active;
+	double			stat_accum_sec;
+	bool			stat_play_counted;
+	wchar_t			stat_track_fname[WIN_PATH_CAP];
+	wchar_t			active_tag_filter[64];
 
 	float			scroll_y;
 	float			scroll_target_y;
@@ -431,6 +458,11 @@ struct app_state {
 	D2D1_RECT_F		rc_np_btn_fav;
 	D2D1_RECT_F		rc_np_btn_speed;
 	D2D1_RECT_F		rc_np_btn_lyrics;
+	D2D1_RECT_F		rc_np_btn_queue;
+	D2D1_RECT_F		rc_np_btn_flrc;
+	D2D1_RECT_F		rc_np_lrc_minus;
+	D2D1_RECT_F		rc_np_lrc_reset;
+	D2D1_RECT_F		rc_np_lrc_plus;
 	D2D1_RECT_F		rc_fav_play_all;
 	D2D1_RECT_F		rc_pl_add_btn;
 	D2D1_RECT_F		rc_pl_header;
@@ -457,10 +489,14 @@ static const wchar_t *const speed_opt_labels[SPEED_MENU_COUNT] = {
 static const wchar_t *const track_menu_labels[TRACK_MENU_ITEMS] = {
 	L"添加到歌单 ▸",
 	L"添加到收藏",
+	L"下一首播放",
+	L"加入待播队列",
 	L"更换封面",
 	L"恢复默认封面",
 	L"导入歌词 (.lrc)",
 	L"尝试匹配在线歌词",
+	L"编辑标签 (#标签)",
+	L"无损裁剪片头/片尾",
 	L"重命名曲目",
 	L"导出音频文件",
 	L"在资源管理器中定位",
@@ -755,11 +791,14 @@ static void sync_global_hotkeys(bool enable)
 			       VK_LEFT);
 		RegisterHotKey(g_app.hwnd, HK_NEXT, MOD_CONTROL | MOD_ALT,
 			       VK_RIGHT);
+		RegisterHotKey(g_app.hwnd, HK_FLRC, MOD_CONTROL | MOD_ALT,
+			       'L');
 		g_app.hotkeys_registered = true;
 	} else if (!enable && g_app.hotkeys_registered) {
 		UnregisterHotKey(g_app.hwnd, HK_TOGGLE);
 		UnregisterHotKey(g_app.hwnd, HK_PREV);
 		UnregisterHotKey(g_app.hwnd, HK_NEXT);
+		UnregisterHotKey(g_app.hwnd, HK_FLRC);
 		g_app.hotkeys_registered = false;
 	}
 }
@@ -884,8 +923,26 @@ static void rebuild_visible_tracks(void)
 		return;
 	}
 	for (i = 0; i < g_app.track_count; ++i) {
-		if (!g_app.search_query[0] ||
-		    wide_contains_ci(g_app.tracks[i].title, g_app.search_query))
+		bool ok = true;
+
+		if (g_app.search_query[0]) {
+			if (g_app.search_query[0] == L'#' &&
+			    g_app.search_query[1]) {
+				ok = win_meta_track_has_tag(
+					g_app.tracks[i].fname,
+					g_app.search_query + 1);
+			} else {
+				ok = wide_contains_ci(g_app.tracks[i].title,
+						      g_app.search_query) ||
+				     win_meta_track_has_tag(
+					g_app.tracks[i].fname,
+					g_app.search_query);
+			}
+		}
+		if (ok && g_app.active_tag_filter[0])
+			ok = win_meta_track_has_tag(g_app.tracks[i].fname,
+						    g_app.active_tag_filter);
+		if (ok)
 			g_app.vis_indices[g_app.vis_count++] = i;
 	}
 }
@@ -1484,9 +1541,66 @@ static void clear_current_cover_and_lyrics(void)
 	g_app.cover_has_palette = false;
 	g_app.cover_is_custom = false;
 	win_lyrics_free(&g_app.lyrics);
+	win_audio_fx_clear_active_envelope();
 	g_app.lyric_scroll_y = 0.0f;
 	g_app.lyric_target_y = 0.0f;
 	recompute_active_palette();
+}
+
+static void flush_listen_stats(void)
+{
+	if (g_app.stat_track_fname[0] && g_app.stat_accum_sec >= 1.0) {
+		uint32_t sec = (uint32_t)g_app.stat_accum_sec;
+
+		win_meta_record_play(g_app.stat_track_fname, false, sec);
+		g_app.stat_accum_sec -= (double)sec;
+	}
+}
+
+static void apply_track_audio_fx(int idx)
+{
+	float db = 0.0f;
+
+	if (idx < 0 || idx >= g_app.track_count) {
+		win_player_set_gain_linear(1.0f);
+		win_audio_fx_clear_active_envelope();
+		return;
+	}
+	if (g_app.cfg.replay_gain &&
+	    win_audio_fx_get_gain_db(g_app.tracks[idx].fname, &db))
+		win_player_set_gain_linear(win_audio_fx_db_to_linear(db));
+	else
+		win_player_set_gain_linear(1.0f);
+
+	if (!win_audio_fx_load_envelope(g_app.tracks[idx].fname) ||
+	    !win_audio_fx_get_gain_db(g_app.tracks[idx].fname, &db)) {
+		win_audio_fx_analyze_async(g_app.hwnd, g_app.tracks[idx].path,
+					   g_app.tracks[idx].fname);
+	}
+}
+
+static void sync_float_lyrics_now(void)
+{
+	int cur;
+	const wchar_t *primary = L"LumiGTK";
+	const wchar_t *trans = L"";
+
+	if (!win_float_lrc_is_visible())
+		return;
+	cur = find_track(g_app.playing);
+	if (cur >= 0) {
+		primary = g_app.tracks[cur].title;
+		if (g_app.lyrics.count > 0) {
+			int li = win_lyrics_active_index(
+				&g_app.lyrics, g_app.last_pos / 1000000LL);
+
+			if (li >= 0) {
+				primary = g_app.lyrics.lines[li].text;
+				trans = g_app.lyrics.lines[li].trans;
+			}
+		}
+	}
+	win_float_lrc_update(primary, trans, &g_app.pal);
 }
 
 static void reload_current_track_assets(int idx)
@@ -1506,6 +1620,8 @@ static void reload_current_track_assets(int idx)
 	win_cover_request_async(g_app.hwnd, g_app.cover_req_id,
 				g_app.tracks[idx].path,
 				g_app.tracks[idx].fname);
+	apply_track_audio_fx(idx);
+	sync_float_lyrics_now();
 	win_smtc_update_metadata(g_app.tracks[idx].title, tmp_cov);
 }
 
@@ -1553,13 +1669,28 @@ static void play_track_ex(int idx, int64_t start_ns, bool start_paused)
 {
 	if (idx < 0 || idx >= g_app.track_count)
 		return;
+	flush_listen_stats();
+	if (!start_paused && g_app.cfg.crossfade_ms > 0) {
+		g_app.fade_active = true;
+		g_app.fade_elapsed_ms = 0.0f;
+		win_player_set_fade_factor(0.05f);
+	} else {
+		g_app.fade_active = false;
+		win_player_set_fade_factor(1.0f);
+	}
 	if (!win_player_open_at(g_app.tracks[idx].path, start_ns,
 				start_paused)) {
+		win_player_set_fade_factor(1.0f);
+		g_app.fade_active = false;
 		clear_playback_state();
 		set_status(L"无法播放该文件");
 		InvalidateRect(g_app.hwnd, NULL, FALSE);
 		return;
 	}
+	win_swprintf(g_app.stat_track_fname, WIN_PATH_CAP, L"%ls",
+		     g_app.tracks[idx].fname);
+	g_app.stat_accum_sec = 0.0;
+	g_app.stat_play_counted = false;
 	_snwprintf(g_app.playing, WIN_PATH_CAP, L"%ls",
 		   g_app.tracks[idx].path);
 	win_audio_opt_set_playing(g_app.playing);
@@ -2159,6 +2290,8 @@ static void do_rename_track(int idx)
 		win_swprintf(g_app.tracks[idx].fname, WIN_PATH_CAP, L"%ls",
 			     b->new_fname);
 	win_audio_opt_rename_record(b->old_fname, b->new_fname);
+	win_audio_fx_on_rename(b->old_fname, b->new_fname);
+	win_meta_on_rename(b->old_fname, b->new_fname);
 	win_covers_on_rename(b->old_fname, b->new_fname);
 	win_lyrics_on_rename(b->old_fname, b->new_fname);
 	win_playlists_on_track_rename(&g_app.playlists, b->old_fname,
@@ -2240,6 +2373,8 @@ static void do_delete_track(int idx)
 		return;
 	}
 	win_audio_opt_remove_record(fname);
+	win_audio_fx_on_delete(fname);
+	win_meta_on_delete(fname);
 	win_covers_on_delete(fname);
 	win_lyrics_on_delete(fname);
 	win_playlists_on_track_delete(&g_app.playlists, fname);
@@ -2387,13 +2522,144 @@ static void do_import_local_audio(void)
 	}
 }
 
+static void clear_batch_queue(void)
+{
+	win_importer_free_urls(g_app.batch_urls, g_app.batch_count);
+	g_app.batch_urls = NULL;
+	g_app.batch_count = 0;
+	g_app.batch_cursor = 0;
+}
+
+static void start_next_batch_url(void)
+{
+	wchar_t msg[160];
+
+	if (g_app.importing || g_app.batch_cursor >= g_app.batch_count)
+		return;
+	win_swprintf(msg, 160, L"批量导入中 (%d/%d)...",
+		     g_app.batch_cursor + 1, g_app.batch_count);
+	set_status(msg);
+	start_import_url_range(g_app.batch_urls[g_app.batch_cursor++],
+			       -1.0, -1.0);
+}
+
+static bool import_single_local_file_sync(const wchar_t *src, wchar_t *out_dst,
+					  size_t dst_cap)
+{
+	wchar_t dir[WIN_PATH_CAP] = { 0 };
+	wchar_t stem[WIN_PATH_CAP] = { 0 };
+	wchar_t clean[WIN_PATH_CAP] = { 0 };
+	const wchar_t *s1 = wcsrchr(src, L'\\');
+	const wchar_t *s2 = wcsrchr(src, L'/');
+	const wchar_t *fname = src;
+	const wchar_t *dot;
+	const wchar_t *ext;
+	size_t dlen;
+
+	if (s1 && s1 + 1 > fname)
+		fname = s1 + 1;
+	if (s2 && s2 + 1 > fname)
+		fname = s2 + 1;
+	if (!win_is_supported_audio(fname) || !win_audio_dir(dir, WIN_PATH_CAP))
+		return false;
+	dlen = wcslen(dir);
+	if (_wcsnicmp(src, dir, dlen) == 0 &&
+	    (src[dlen] == L'\\' || src[dlen] == L'/'))
+		return false;
+	dot = wcsrchr(fname, L'.');
+	ext = (dot && dot[1]) ? dot + 1 : L"flac";
+	win_swprintf(stem, WIN_PATH_CAP, L"%.*ls",
+		     (int)(dot ? (dot - fname) : (ptrdiff_t)wcslen(fname)),
+		     fname);
+	win_sanitize_filename(stem, clean, WIN_PATH_CAP);
+	if (!clean[0])
+		win_swprintf(clean, WIN_PATH_CAP, L"audio");
+	win_unique_audio_path(dir, clean, ext, out_dst, dst_cap);
+	if (!CopyFileW(src, out_dst, FALSE))
+		return false;
+	{
+		const wchar_t *dfn = wcsrchr(out_dst, L'\\');
+
+		if (dfn)
+			win_covers_extract_embedded(out_dst, dfn + 1);
+	}
+	return true;
+}
+
+static int import_dropped_dir_recursive(const wchar_t *dir_path, int depth)
+{
+	wchar_t pat[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE hf;
+	int added = 0;
+
+	if (depth > 3 || win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir_path) <= 0)
+		return 0;
+	hf = FindFirstFileW(pat, &fd);
+	if (hf == INVALID_HANDLE_VALUE)
+		return 0;
+	do {
+		wchar_t child[WIN_PATH_CAP];
+		wchar_t dst[WIN_PATH_CAP];
+
+		if (wcscmp(fd.cFileName, L".") == 0 ||
+		    wcscmp(fd.cFileName, L"..") == 0)
+			continue;
+		if (win_swprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
+				 dir_path, fd.cFileName) <= 0)
+			continue;
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			added += import_dropped_dir_recursive(child, depth + 1);
+		else if (import_single_local_file_sync(child, dst, WIN_PATH_CAP))
+			++added;
+	} while (FindNextFileW(hf, &fd));
+	FindClose(hf);
+	return added;
+}
+
+static void handle_drop_files(HDROP hdrop)
+{
+	UINT n = DragQueryFileW(hdrop, 0xFFFFFFFFU, NULL, 0);
+	UINT i;
+	int added = 0;
+
+	for (i = 0; i < n; ++i) {
+		wchar_t path[WIN_PATH_CAP] = { 0 };
+		DWORD attr;
+		wchar_t dst[WIN_PATH_CAP];
+
+		if (!DragQueryFileW(hdrop, i, path, WIN_PATH_CAP))
+			continue;
+		attr = GetFileAttributesW(path);
+		if (attr == INVALID_FILE_ATTRIBUTES)
+			continue;
+		if (attr & FILE_ATTRIBUTE_DIRECTORY)
+			added += import_dropped_dir_recursive(path, 0);
+		else if (import_single_local_file_sync(path, dst, WIN_PATH_CAP))
+			++added;
+	}
+	DragFinish(hdrop);
+	if (added > 0) {
+		wchar_t msg[96];
+
+		scan_library();
+		maybe_start_optimization();
+		win_swprintf(msg, 96, L"拖拽导入完成：新增 %d 首本地音频", added);
+		set_status(msg);
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	} else {
+		set_status(L"未发现可导入的新音频文件");
+	}
+}
+
 static void open_import_dialog_flow(void)
 {
 	wchar_t text[1024] = { 0 };
 	bool pick_local = false;
 	double start_sec = -1.0;
 	double end_sec = -1.0;
-	wchar_t *url;
+	wchar_t **urls = NULL;
+	int ucnt = 0;
 
 	if (!win_open_import_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
 				    text, 1024, &pick_local,
@@ -2402,13 +2668,43 @@ static void open_import_dialog_flow(void)
 			do_import_local_audio();
 		return;
 	}
-	url = win_importer_extract_url(text);
-	if (!url) {
-		set_status(L"未识别到受支持的链接（B 站 / 抖音 / 快手）");
+	win_importer_extract_all_urls(text, &urls, &ucnt);
+	if (ucnt == 0) {
+		set_status(L"未识别到受支持的链接（B站 / 抖音 / 快手 / YouTube / TikTok）");
 		return;
 	}
-	start_import_url_range(url, start_sec, end_sec);
-	free(url);
+	/* 单链接且无手工裁剪时，自动探测 B 站多 P / YouTube 播放列表并批量排队 */
+	if (ucnt == 1 && start_sec < 0.0 && end_sec < 0.0) {
+		wchar_t **exp_urls = NULL;
+		int exp_cnt = 0;
+
+		win_importer_expand_playlist(urls[0], &exp_urls, &exp_cnt);
+		if (exp_cnt > 1) {
+			wchar_t q[160];
+
+			win_swprintf(q, 160,
+				     L"检测到多 P / 播放列表（共 %d 项），是否全部批量导入？\n选“否”仅导入当前单个视频。",
+				     exp_cnt);
+			if (MessageBoxW(g_app.hwnd, q, L"批量导入确认",
+					MB_YESNO | MB_ICONQUESTION) == IDYES) {
+				win_importer_free_urls(urls, ucnt);
+				urls = exp_urls;
+				ucnt = exp_cnt;
+			} else {
+				win_importer_free_urls(exp_urls, exp_cnt);
+			}
+		}
+	}
+	if (ucnt == 1) {
+		start_import_url_range(urls[0], start_sec, end_sec);
+		win_importer_free_urls(urls, ucnt);
+		return;
+	}
+	clear_batch_queue();
+	g_app.batch_urls = urls;
+	g_app.batch_count = ucnt;
+	g_app.batch_cursor = 0;
+	start_next_batch_url();
 }
 
 /* ---------- 设置窗口回调 ---------- */
@@ -2591,6 +2887,439 @@ static void on_update_ytdl_cb(void *ctx)
 	set_status(L"正在后台更新 yt-dlp...");
 }
 
+static void do_toggle_mini_mode(void)
+{
+	if (!g_app.hwnd)
+		return;
+	if (!g_app.mini_mode) {
+		RECT cur;
+		float sc = dpi_scale(g_app.hwnd);
+		int mw = (int)(440 * sc);
+		int mh = (int)(210 * sc);
+		int sw = GetSystemMetrics(SM_CXSCREEN);
+
+		GetWindowRect(g_app.hwnd, &cur);
+		g_app.saved_normal_rc = cur;
+		g_app.mini_mode = true;
+		g_app.now_playing_open = false;
+		SetWindowPos(g_app.hwnd, HWND_TOPMOST, sw - mw - 24, 48,
+			     mw, mh, SWP_SHOWWINDOW);
+		set_status(L"已切换至迷你贴边模式（再次点击或按 Esc 还原）");
+	} else {
+		RECT r = g_app.saved_normal_rc;
+
+		g_app.mini_mode = false;
+		SetWindowPos(g_app.hwnd,
+			     g_app.cfg.always_on_top ? HWND_TOPMOST
+						     : HWND_NOTOPMOST,
+			     r.left, r.top, r.right - r.left, r.bottom - r.top,
+			     SWP_SHOWWINDOW);
+		set_status(L"已还原标准窗口模式");
+	}
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void do_open_stats_summary(void)
+{
+	struct win_stats_summary *st = calloc(1, sizeof(*st));
+	wchar_t *msg = calloc(2048, sizeof(*msg));
+	size_t off = 0;
+	int i;
+
+	if (!st || !msg) {
+		free(st);
+		free(msg);
+		return;
+	}
+	flush_listen_stats();
+	win_meta_get_summary(st);
+	off += (size_t)win_swprintf(
+		msg, 2048,
+		L"纯本地听歌足迹（零数据上传）\n\n"
+		L"累计有效播放：%llu 次\n"
+		L"累计聆听时长：%llu 分钟 (%llu 秒)\n"
+		L"已记录曲目数：%d 首\n",
+		(unsigned long long)st->total_plays,
+		(unsigned long long)(st->total_listen_sec / 60ULL),
+		(unsigned long long)st->total_listen_sec,
+		st->tracked_songs);
+	if (st->top_count > 0) {
+		off += (size_t)win_swprintf(msg + off, 2048 - off,
+					    L"\n最常听 Top %d：\n",
+					    st->top_count);
+		for (i = 0; i < st->top_count && off + 96 < 2048; ++i) {
+			wchar_t title[WIN_PATH_CAP];
+			const wchar_t *dot;
+
+			win_swprintf(title, WIN_PATH_CAP, L"%ls",
+				     st->top[i].fname);
+			dot = wcsrchr(title, L'.');
+			if (dot && dot > title)
+				*(wchar_t *)dot = L'\0';
+			off += (size_t)win_swprintf(
+				msg + off, 2048 - off,
+				L"%d. %ls — %u 次 (%llu 分)\n",
+				i + 1, title, st->top[i].play_count,
+				(unsigned long long)(st->top[i].listen_sec /
+						     60ULL));
+		}
+	}
+	MessageBoxW(g_app.hwnd, msg, L"LumiGTK 本地听歌足迹",
+		    MB_OK | MB_ICONINFORMATION);
+	free(msg);
+	free(st);
+}
+
+static void do_open_lan_sync_flow(void)
+{
+	struct win_sync_server_info info;
+	wchar_t prompt[512];
+	int choice;
+
+	win_sync_server_status(&info);
+	if (info.running) {
+		win_swprintf(prompt, 512,
+			     L"本机 LumiSync 局域网同步服务正在运行！\n\n"
+			     L"局域网地址：%ls\n"
+			     L"6 位配对码：%ls\n\n"
+			     L"另一台设备（Windows / Linux / Android）输入以上地址与配对码即可增量同步曲目、封面、歌词与标签。\n\n"
+			     L"点击“是”停止共享服务，“否”保持后台运行。",
+			     info.endpoint, info.pin);
+		if (MessageBoxW(g_app.hwnd, prompt, L"局域网同步服务运行中",
+				MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+			win_sync_server_stop();
+			set_status(L"已停止局域网同步服务");
+		}
+		return;
+	}
+	choice = MessageBoxW(
+		g_app.hwnd,
+		L"LumiSync 局域网零云端增量同步：\n\n"
+		L"· 点“是”：作为发送端开启本机同步服务（生成局域网 IP:端口 与 6 位配对码）\n"
+		L"· 点“否”：作为接收端连接局域网内的另一台 LumiGTK 设备增量拉取\n"
+		L"· 点“取消”：关闭",
+		L"局域网互传同步", MB_YESNOCANCEL | MB_ICONQUESTION);
+	if (choice == IDYES) {
+		if (win_sync_server_start(&info)) {
+			win_swprintf(prompt, 512,
+				     L"局域网同步服务已启动！\n\n"
+				     L"请在另一台设备输入：\n"
+				     L"地址：%ls\n"
+				     L"配对码：%ls\n\n"
+				     L"（服务将在后台持续运行，再次点击“局域网同步”或退出程序时停止）",
+				     info.endpoint, info.pin);
+			set_status(L"局域网同步服务已启动");
+			MessageBoxW(g_app.hwnd, prompt, L"局域网同步就绪",
+				    MB_OK | MB_ICONINFORMATION);
+		} else {
+			set_status(L"启动局域网同步服务失败");
+		}
+	} else if (choice == IDNO) {
+		wchar_t host_port[128] = { 0 };
+		wchar_t pin[32] = { 0 };
+
+		if (!win_open_name_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+					  L"输入对方局域网地址 (如 192.168.1.5:38500)",
+					  L"", host_port, 128))
+			return;
+		if (!win_open_name_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+					  L"输入对方 6 位配对码 (PIN)",
+					  L"", pin, 32))
+			return;
+		if (!win_sync_pull_async(g_app.hwnd, host_port, pin)) {
+			set_status(L"地址或 6 位配对码格式无效（仅允许局域网 IP）");
+			return;
+		}
+		set_status(L"正在从局域网设备增量同步…");
+	}
+}
+
+static void do_export_backup_flow(void)
+{
+	wchar_t dst[WIN_PATH_CAP] = { 0 };
+	wchar_t err[256] = { 0 };
+	int cnt = 0;
+	int inc;
+
+	inc = MessageBoxW(
+		g_app.hwnd,
+		L"导出跨端迁移包 (.lumibak，Windows / Linux / Android 互通)：\n\n"
+		L"· 点“是”：完整迁移包（包含所有本地音频 + 歌单/收藏/封面/歌词/标签/设置）\n"
+		L"· 点“否”：轻量迁移包（仅歌单/收藏/封面/歌词/标签/设置，不含音频）",
+		L"导出迁移备份包", MB_YESNOCANCEL | MB_ICONQUESTION);
+	if (inc == IDCANCEL)
+		return;
+	if (!win_pick_backup_save(g_app.hwnd, dst, WIN_PATH_CAP))
+		return;
+	flush_listen_stats();
+	win_settings_save(&g_app.cfg);
+	if (win_backup_export(dst, inc == IDYES, &cnt, err, 256)) {
+		wchar_t msg[128];
+
+		win_swprintf(msg, 128, L"迁移包导出成功（共打包 %d 个文件）", cnt);
+		set_status(msg);
+	} else {
+		set_status(err[0] ? err : L"导出迁移包失败");
+	}
+}
+
+static void do_import_backup_flow(void)
+{
+	wchar_t src[WIN_PATH_CAP] = { 0 };
+	wchar_t err[256] = { 0 };
+	int cnt = 0;
+
+	if (!win_pick_backup_open(g_app.hwnd, src, WIN_PATH_CAP))
+		return;
+	if (win_backup_import(src, &cnt, err, 256)) {
+		wchar_t msg[160];
+
+		win_settings_load(&g_app.cfg);
+		win_playlists_load(&g_app.playlists);
+		win_favorites_load(&g_app.favorites);
+		clear_thumb_cache();
+		scan_library();
+		recompute_active_palette();
+		request_wallpaper_async();
+		win_swprintf(msg, 160, L"迁移包恢复成功（共恢复 %d 个文件）", cnt);
+		set_status(msg);
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	} else {
+		set_status(err[0] ? err : L"恢复迁移包失败");
+	}
+}
+
+static void do_check_update_flow(void)
+{
+	if (!win_update_check_async(g_app.hwnd)) {
+		set_status(L"无法启动更新检查线程");
+		return;
+	}
+	set_status(L"正在连接官方服务器检查更新…");
+}
+
+static void do_edit_track_tags(int idx)
+{
+	wchar_t cur_tags[WIN_META_MAX_TAGS_TEXT] = { 0 };
+	wchar_t new_tags[WIN_META_MAX_TAGS_TEXT] = { 0 };
+	wchar_t fname[WIN_PATH_CAP];
+
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	win_swprintf(fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	win_meta_get_tags(fname, cur_tags, WIN_META_MAX_TAGS_TEXT);
+	if (!win_open_name_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"编辑曲目标签（逗号分隔，如：鸣潮,纯音乐）",
+				  cur_tags, new_tags, WIN_META_MAX_TAGS_TEXT))
+		return;
+	win_meta_set_tags(fname, new_tags);
+	rebuild_visible_tracks();
+	set_status(new_tags[0] ? L"已更新曲目标签（搜索框输入 #标签名 可筛选）"
+			       : L"已清除该曲目标签");
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static bool parse_mmss_or_sec(const wchar_t *s, double *out)
+{
+	int m = 0;
+	double sec = 0.0;
+
+	if (!s || !*s)
+		return false;
+	if (wcschr(s, L':')) {
+		if (swscanf(s, L"%d:%lf", &m, &sec) == 2 && m >= 0 &&
+		    sec >= 0.0) {
+			*out = (double)m * 60.0 + sec;
+			return true;
+		}
+		return false;
+	}
+	{
+		wchar_t *end = NULL;
+		double v = wcstod(s, &end);
+
+		if (end && end != s && v >= 0.0) {
+			*out = v;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void do_trim_track_dialog(int idx)
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t fname[WIN_PATH_CAP];
+	wchar_t init_range[64] = L"0:00-";
+	wchar_t range_buf[64] = { 0 };
+	wchar_t *dash;
+	double st = 0.0;
+	double ed = 0.0;
+	bool was_playing;
+
+	if (idx < 0 || idx >= g_app.track_count)
+		return;
+	win_swprintf(path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
+	win_swprintf(fname, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].fname);
+	if (g_app.playing[0] && _wcsicmp(g_app.playing, path) == 0 &&
+	    g_app.last_dur > 0) {
+		int tot = (int)(g_app.last_dur / 1000000000LL);
+		int cur_s = g_app.last_pos > 0
+			    ? (int)(g_app.last_pos / 1000000000LL) : 0;
+
+		win_swprintf(init_range, 64, L"%d:%02d-%d:%02d",
+			     cur_s / 60, cur_s % 60, tot / 60, tot % 60);
+	}
+	if (!win_open_name_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"无损裁剪起止时间（格式 分:秒-分:秒，如 0:05-3:40）",
+				  init_range, range_buf, 64))
+		return;
+	dash = wcschr(range_buf, L'-');
+	if (!dash) {
+		set_status(L"格式无效：请输入 起-止，例如 0:05-3:40");
+		return;
+	}
+	*dash++ = L'\0';
+	if (!parse_mmss_or_sec(range_buf, &st) ||
+	    !parse_mmss_or_sec(dash, &ed) || ed <= st + 0.5) {
+		set_status(L"裁剪起止时间无效（结束须大于起始 0.5 秒以上）");
+		return;
+	}
+	was_playing = g_app.playing[0] && _wcsicmp(g_app.playing, path) == 0;
+	if (was_playing) {
+		win_player_stop();
+		clear_playback_state();
+		sync_anim_timer();
+	}
+	if (!win_audio_fx_trim_async(g_app.hwnd, path, fname, st, ed)) {
+		set_status(L"无法启动无损裁剪线程");
+		return;
+	}
+	set_status(L"正在毫秒级无损裁剪音频…");
+}
+
+static void do_shift_current_lyrics(int delta_ms)
+{
+	int cur = find_track(g_app.playing);
+	int new_off = 0;
+	wchar_t msg[96];
+
+	if (cur < 0 || g_app.lyrics.count <= 0)
+		return;
+	if (!win_lyrics_shift_offset(g_app.tracks[cur].path,
+				     g_app.tracks[cur].fname, delta_ms,
+				     &new_off)) {
+		set_status(L"无法写入歌词时间偏移");
+		return;
+	}
+	win_lyrics_free(&g_app.lyrics);
+	win_lyrics_load(g_app.tracks[cur].path, g_app.tracks[cur].fname,
+			&g_app.lyrics);
+	sync_float_lyrics_now();
+	win_swprintf(msg, 96, L"歌词时间偏移已调整为 %+.1fs",
+		     (double)new_off / 1000.0);
+	set_status(msg);
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void show_up_next_popup(void)
+{
+	int cnt = win_queue_up_next_count(&g_app.queue);
+	HMENU hm;
+	POINT pt;
+	int i;
+	UINT cmd;
+
+	if (cnt <= 0) {
+		set_status(L"待播队列为空（在曲目三点菜单选择“下一首播放”即可加入）");
+		return;
+	}
+	hm = CreatePopupMenu();
+	if (!hm)
+		return;
+	for (i = 0; i < cnt && i < 20; ++i) {
+		const wchar_t *p = win_queue_up_next_get(&g_app.queue, i);
+		int ti = p ? find_track(p) : -1;
+		wchar_t lbl[160];
+
+		win_swprintf(lbl, 160, L"%d. %ls（点击移出）", i + 1,
+			     ti >= 0 ? g_app.tracks[ti].title : L"未知曲目");
+		AppendMenuW(hm, MF_STRING, (UINT_PTR)(45000 + i), lbl);
+	}
+	AppendMenuW(hm, MF_SEPARATOR, 0, NULL);
+	AppendMenuW(hm, MF_STRING, 45999, L"清空全部待播队列");
+	GetCursorPos(&pt);
+	cmd = (UINT)TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+				   pt.x, pt.y, 0, g_app.hwnd, NULL);
+	DestroyMenu(hm);
+	if (cmd == 45999) {
+		win_queue_up_next_clear(&g_app.queue);
+		set_status(L"已清空待播队列");
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	} else if (cmd >= 45000 && cmd < 45000 + (UINT)cnt) {
+		win_queue_up_next_remove(&g_app.queue, (int)(cmd - 45000));
+		set_status(L"已从待播队列移出");
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	}
+}
+
+static void on_replay_gain_changed_cb(bool enabled, void *ctx)
+{
+	int cur = find_track(g_app.playing);
+
+	(void)ctx;
+	g_app.cfg.replay_gain = enabled;
+	win_settings_save(&g_app.cfg);
+	apply_track_audio_fx(cur);
+	set_status(enabled ? L"已开启响度均衡 (ReplayGain)"
+			   : L"已关闭响度均衡");
+}
+
+static void on_audio_reactive_changed_cb(bool enabled, void *ctx)
+{
+	(void)ctx;
+	g_app.cfg.audio_reactive = enabled;
+	win_settings_save(&g_app.cfg);
+	set_status(enabled ? L"已开启实时音频能量律动"
+			   : L"已切回平滑正弦波浪");
+}
+
+static void on_crossfade_changed_cb(int ms, void *ctx)
+{
+	wchar_t msg[96];
+
+	(void)ctx;
+	g_app.cfg.crossfade_ms = ms;
+	win_settings_save(&g_app.cfg);
+	if (ms <= 0)
+		set_status(L"已关闭切歌淡入淡出");
+	else {
+		win_swprintf(msg, 96, L"切歌柔和淡入已设为 %.1f 秒",
+			     (double)ms / 1000.0);
+		set_status(msg);
+	}
+}
+
+static void on_desktop_lyrics_changed_cb(bool enabled, void *ctx)
+{
+	(void)ctx;
+	g_app.cfg.desktop_lyrics = enabled;
+	win_settings_save(&g_app.cfg);
+	win_float_lrc_show(g_app.hwnd, enabled,
+			   g_app.cfg.desktop_lyrics_locked);
+	if (enabled)
+		sync_float_lyrics_now();
+	set_status(enabled ? L"已开启桌面悬浮歌词条（右键可锁定穿透）"
+			   : L"已隐藏桌面悬浮歌词条");
+}
+
+static void on_toggle_mini_cb(void *ctx) { (void)ctx; do_toggle_mini_mode(); }
+static void on_open_stats_cb(void *ctx) { (void)ctx; do_open_stats_summary(); }
+static void on_open_lan_sync_cb(void *ctx) { (void)ctx; do_open_lan_sync_flow(); }
+static void on_export_backup_cb(void *ctx) { (void)ctx; do_export_backup_flow(); }
+static void on_import_backup_cb(void *ctx) { (void)ctx; do_import_backup_flow(); }
+static void on_check_update_cb(void *ctx) { (void)ctx; do_check_update_flow(); }
+
 static void open_settings_window(void)
 {
 	struct win_settings_info info;
@@ -2604,6 +3333,16 @@ static void open_settings_window(void)
 	cbs.on_bitrate_changed = on_bitrate_changed;
 	cbs.on_tray_changed = on_tray_changed;
 	cbs.on_hotkeys_changed = on_hotkeys_changed;
+	cbs.on_replay_gain_changed = on_replay_gain_changed_cb;
+	cbs.on_audio_reactive_changed = on_audio_reactive_changed_cb;
+	cbs.on_crossfade_changed = on_crossfade_changed_cb;
+	cbs.on_desktop_lyrics_changed = on_desktop_lyrics_changed_cb;
+	cbs.on_toggle_mini_mode = on_toggle_mini_cb;
+	cbs.on_open_stats = on_open_stats_cb;
+	cbs.on_open_lan_sync = on_open_lan_sync_cb;
+	cbs.on_export_backup = on_export_backup_cb;
+	cbs.on_import_backup = on_import_backup_cb;
+	cbs.on_check_update = on_check_update_cb;
 	cbs.on_import_local_audio = on_import_local_cb;
 	cbs.on_clear_temp_cache = on_clear_temp_cache_cb;
 	cbs.on_import_cookies = on_import_cookies_cb;
@@ -2678,7 +3417,21 @@ static void compute_now_playing_layout(float w, float h)
 		g_app.np_ring_cy = hero_top + hero_h * 0.5f;
 		g_app.rc_np_lyrics = win_d2d_rect(
 			pad + left_w + 16.0f, hero_top + 8.0f,
-			hero_w - left_w - 16.0f, hero_h - 16.0f);
+			hero_w - left_w - 16.0f, hero_h - 46.0f);
+		{
+			float lcx = (g_app.rc_np_lyrics.left +
+				     g_app.rc_np_lyrics.right) * 0.5f;
+			float by = g_app.rc_np_lyrics.bottom + 6.0f;
+
+			g_app.rc_np_lrc_reset = win_d2d_rect(
+				lcx - 42.0f, by, 84.0f, 24.0f);
+			g_app.rc_np_lrc_minus = win_d2d_rect(
+				g_app.rc_np_lrc_reset.left - 60.0f, by,
+				54.0f, 24.0f);
+			g_app.rc_np_lrc_plus = win_d2d_rect(
+				g_app.rc_np_lrc_reset.right + 6.0f, by,
+				54.0f, 24.0f);
+		}
 	} else {
 		float max_d = hero_h - ring_pad * 2.0f - 16.0f;
 
@@ -2692,18 +3445,23 @@ static void compute_now_playing_layout(float w, float h)
 		g_app.np_ring_cx = w * 0.5f;
 		g_app.np_ring_cy = hero_top + hero_h * 0.5f;
 		g_app.rc_np_lyrics = win_d2d_rect(0.0f, 0.0f, 0.0f, 0.0f);
+		g_app.rc_np_lrc_minus = win_d2d_rect(0.0f, 0.0f, 0.0f, 0.0f);
+		g_app.rc_np_lrc_reset = win_d2d_rect(0.0f, 0.0f, 0.0f, 0.0f);
+		g_app.rc_np_lrc_plus = win_d2d_rect(0.0f, 0.0f, 0.0f, 0.0f);
 	}
 	g_app.np_ring_r = cover_d * 0.5f + ring_pad;
 	g_app.rc_np_cover = win_d2d_rect(
 		g_app.np_ring_cx - cover_d * 0.5f,
 		g_app.np_ring_cy - cover_d * 0.5f, cover_d, cover_d);
 
-	/* 播放页底部控制台：右侧收藏心形 + 倍速 + 歌词胶囊（更换封面直接点击大圆封面） */
+	/* 播放页底部控制台：右侧收藏心形 + 待播队列 + 桌面词 + 倍速 + 歌词胶囊 */
 	y = g_app.rc_np_deck.top + 14.0f;
 	{
 		float rx = g_app.rc_np_deck.right - 18.0f;
-		float bw_lyr = 88.0f;
-		float bw_spd = 86.0f;
+		float bw_lyr = 82.0f;
+		float bw_spd = 82.0f;
+		float bw_flrc = 64.0f;
+		float bw_q = 66.0f;
 		float bw_fav = 34.0f;
 		float sm_h = SPEED_MENU_COUNT * SPEED_MENU_ITEM_H +
 			     MENU_PAD * 2.0f;
@@ -2712,10 +3470,16 @@ static void compute_now_playing_layout(float w, float h)
 		g_app.rc_np_btn_lyrics = win_d2d_rect(rx - bw_lyr, y,
 						      bw_lyr, 30.0f);
 		g_app.rc_np_btn_speed = win_d2d_rect(
-			g_app.rc_np_btn_lyrics.left - 8.0f - bw_spd, y,
+			g_app.rc_np_btn_lyrics.left - 6.0f - bw_spd, y,
 			bw_spd, 30.0f);
+		g_app.rc_np_btn_flrc = win_d2d_rect(
+			g_app.rc_np_btn_speed.left - 6.0f - bw_flrc, y,
+			bw_flrc, 30.0f);
+		g_app.rc_np_btn_queue = win_d2d_rect(
+			g_app.rc_np_btn_flrc.left - 6.0f - bw_q, y,
+			bw_q, 30.0f);
 		g_app.rc_np_btn_fav = win_d2d_rect(
-			g_app.rc_np_btn_speed.left - 8.0f - bw_fav, y - 2.0f,
+			g_app.rc_np_btn_queue.left - 6.0f - bw_fav, y - 2.0f,
 			bw_fav, 34.0f);
 		sm_x = g_app.rc_np_btn_speed.right - SPEED_MENU_W;
 		if (sm_x < pad)
@@ -4297,15 +5061,14 @@ static void paint_bottom_panel(void)
 			      DWRITE_TEXT_ALIGNMENT_CENTER);
 	}
 
-	/* 有同步歌词且处于播放态时显示当前歌词行（点击同样进入全屏播放页） */
+	/* 有同步歌词且处于播放态时显示当前歌词行（去掉前缀音符，点击进入全屏播放页） */
 	if (cur >= 0 && g_app.lyrics.count > 0 && !g_app.importing) {
 		int li = win_lyrics_active_index(&g_app.lyrics,
 						 show_pos / 1000000LL);
 
 		if (li >= 0) {
-			_snwprintf(line_buf, 300, L"♪ %ls",
-				   g_app.lyrics.lines[li].text);
-			line_buf[299] = L'\0';
+			win_swprintf(line_buf, 300, L"%ls",
+				     g_app.lyrics.lines[li].text);
 			status_text = line_buf;
 			status_col = g_app.pal.primary;
 		}
@@ -4374,21 +5137,35 @@ static void paint_np_action_pill(D2D1_RECT_F rc, enum ui_hit kind,
 		      DWRITE_TEXT_ALIGNMENT_CENTER);
 }
 
+static float current_lyric_step_h(void)
+{
+	int i;
+
+	for (i = 0; i < g_app.lyrics.count; ++i) {
+		if (g_app.lyrics.lines[i].trans[0] != L'\0')
+			return LYRIC_LINE_H_BI;
+	}
+	return LYRIC_LINE_H;
+}
+
 static void paint_now_playing_lyrics(int64_t show_pos)
 {
 	int active_idx;
 	float view_h;
+	float step_h;
 	float target_scroll;
 	int i;
+	wchar_t off_lbl[32];
 
 	if (!g_app.np_split_mode || g_app.lyrics.count <= 0)
 		return;
 
+	step_h = current_lyric_step_h();
 	active_idx = win_lyrics_active_index(&g_app.lyrics,
 					     show_pos / 1000000LL);
 	view_h = g_app.rc_np_lyrics.bottom - g_app.rc_np_lyrics.top;
 	target_scroll = (active_idx >= 0 ? (float)active_idx : 0.0f) *
-			LYRIC_LINE_H - view_h * 0.42f;
+			step_h - view_h * 0.42f;
 	if (target_scroll < 0.0f)
 		target_scroll = 0.0f;
 	g_app.lyric_target_y = target_scroll;
@@ -4400,7 +5177,7 @@ static void paint_now_playing_lyrics(int64_t show_pos)
 			g_app.rc_np_lyrics.left + 8.0f,
 			g_app.rc_np_lyrics.top + 12.0f,
 			g_app.rc_np_lyrics.right - 8.0f,
-			g_app.rc_np_lyrics.bottom - 12.0f,
+			g_app.rc_np_lyrics.bottom - 8.0f,
 		};
 
 		ID2D1HwndRenderTarget_PushAxisAlignedClip(
@@ -4408,21 +5185,22 @@ static void paint_now_playing_lyrics(int64_t show_pos)
 			D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 		for (i = 0; i < g_app.lyrics.count; ++i) {
 			float ly = g_app.rc_np_lyrics.top + 20.0f +
-				   (float)i * LYRIC_LINE_H -
+				   (float)i * step_h -
 				   g_app.lyric_scroll_y;
 			D2D1_RECT_F lrc = win_d2d_rect(
 				g_app.rc_np_lyrics.left + 20.0f, ly,
 				(g_app.rc_np_lyrics.right -
 				 g_app.rc_np_lyrics.left) - 40.0f,
-				LYRIC_LINE_H);
+				step_h);
 			bool is_cur = i == active_idx;
 			bool hov = g_app.hover_kind == HIT_NP_LYRIC_LINE &&
 				   g_app.hover_idx == i;
+			bool has_tr = g_app.lyrics.lines[i].trans[0] != L'\0';
 			D2D1_COLOR_F col = is_cur
 					   ? g_app.pal.primary
 					   : g_app.pal.on_surface_variant;
 
-			if (ly + LYRIC_LINE_H < clip_rc.top)
+			if (ly + step_h < clip_rc.top)
 				continue;
 			if (ly > clip_rc.bottom)
 				break;
@@ -4432,14 +5210,45 @@ static void paint_now_playing_lyrics(int64_t show_pos)
 						    g_app.pal.state_hover);
 			if (!is_cur)
 				col.a = 0.72f;
-			win_draw_text(g_app.rt, g_app.br,
-				      is_cur ? g_app.gfx.fmt_lyric_active
-					     : g_app.gfx.fmt_lyric_dim,
-				      g_app.lyrics.lines[i].text, lrc, col,
-				      DWRITE_TEXT_ALIGNMENT_CENTER);
+			if (has_tr) {
+				D2D1_RECT_F mrc = win_d2d_rect(
+					lrc.left, lrc.top + 2.0f,
+					lrc.right - lrc.left, 28.0f);
+				D2D1_RECT_F trc = win_d2d_rect(
+					lrc.left, lrc.top + 29.0f,
+					lrc.right - lrc.left, 20.0f);
+				D2D1_COLOR_F tcol = col;
+
+				tcol.a = is_cur ? 0.85f : 0.56f;
+				win_draw_text(g_app.rt, g_app.br,
+					      is_cur ? g_app.gfx.fmt_lyric_active
+						     : g_app.gfx.fmt_lyric_dim,
+					      g_app.lyrics.lines[i].text, mrc,
+					      col, DWRITE_TEXT_ALIGNMENT_CENTER);
+				win_draw_text(g_app.rt, g_app.br,
+					      g_app.gfx.fmt_small,
+					      g_app.lyrics.lines[i].trans, trc,
+					      tcol, DWRITE_TEXT_ALIGNMENT_CENTER);
+			} else {
+				win_draw_text(g_app.rt, g_app.br,
+					      is_cur ? g_app.gfx.fmt_lyric_active
+						     : g_app.gfx.fmt_lyric_dim,
+					      g_app.lyrics.lines[i].text, lrc,
+					      col, DWRITE_TEXT_ALIGNMENT_CENTER);
+			}
 		}
 		ID2D1HwndRenderTarget_PopAxisAlignedClip(g_app.rt);
 	}
+
+	/* 底部快捷歌词偏移微调胶囊（-0.5s / 偏移归零 / +0.5s） */
+	win_swprintf(off_lbl, 32, L"偏移 %+.1fs",
+		     (double)g_app.lyrics.offset_ms / 1000.0);
+	paint_np_action_pill(g_app.rc_np_lrc_minus, HIT_NP_LRC_MINUS,
+			     L"-0.5s", false);
+	paint_np_action_pill(g_app.rc_np_lrc_reset, HIT_NP_LRC_RESET,
+			     off_lbl, g_app.lyrics.offset_ms != 0);
+	paint_np_action_pill(g_app.rc_np_lrc_plus, HIT_NP_LRC_PLUS,
+			     L"+0.5s", false);
 }
 
 static void paint_now_playing_page(void)
@@ -4569,6 +5378,21 @@ static void paint_now_playing_page(void)
 		format_speed_label(spd_num, 16, g_app.cfg.playback_speed);
 		_snwprintf(spd_lbl, 32, L"倍速 %ls", spd_num);
 		spd_lbl[31] = L'\0';
+		{
+			wchar_t q_lbl[24];
+			int qcnt = win_queue_up_next_count(&g_app.queue);
+
+			if (qcnt > 0)
+				win_swprintf(q_lbl, 24, L"待播(%d)", qcnt);
+			else
+				win_swprintf(q_lbl, 24, L"待播");
+			paint_np_action_pill(g_app.rc_np_btn_queue,
+					     HIT_NP_BTN_QUEUE, q_lbl,
+					     qcnt > 0);
+			paint_np_action_pill(g_app.rc_np_btn_flrc,
+					     HIT_NP_BTN_FLRC, L"桌面词",
+					     g_app.cfg.desktop_lyrics);
+		}
 		paint_np_action_pill(
 			g_app.rc_np_btn_speed, HIT_NP_BTN_SPEED, spd_lbl,
 			g_app.speed_menu_open ||
@@ -4705,7 +5529,7 @@ static void paint_mode_menu(void)
 
 static bool track_menu_item_enabled(int item)
 {
-	if (item == 3) {
+	if (item == 5) {
 		wchar_t p[WIN_PATH_CAP];
 		bool is_cust = false;
 
@@ -4716,9 +5540,9 @@ static bool track_menu_item_enabled(int item)
 				    p, WIN_PATH_CAP, &is_cust);
 		return is_cust;
 	}
-	if (item == 9)
+	if (item == 13)
 		return !g_app.search_query[0] && g_app.track_menu_vis > 0;
-	if (item == 10)
+	if (item == 14)
 		return !g_app.search_query[0] && g_app.track_menu_vis >= 0 &&
 		       g_app.track_menu_vis + 1 < g_app.vis_count;
 	return true;
@@ -4862,7 +5686,7 @@ static void paint_track_menu(void)
 			lbl = is_fav ? L"取消收藏" : L"添加到收藏";
 			if (is_fav)
 				fg = g_app.pal.primary;
-		} else if (i == 11) {
+		} else if (i == 15) {
 			fg = g_app.pal.error;
 		}
 		if (!en)
@@ -4876,7 +5700,7 @@ static void paint_track_menu(void)
 		tx.left += 12.0f;
 		tx.right -= 12.0f;
 		win_draw_text(g_app.rt, g_app.br,
-			      (i == 11 || (i == 0 && in_pl))
+			      (i == 15 || (i == 0 && in_pl))
 				? g_app.gfx.fmt_label : g_app.gfx.fmt_regular,
 			      lbl, tx, fg, DWRITE_TEXT_ALIGNMENT_LEADING);
 	}
@@ -5410,10 +6234,22 @@ static enum ui_hit hit_test(float x, float y, int *out_idx)
 
 		if (win_pt_in_circle(x, y, g_app.rc_np_btn_fav))
 			return HIT_NP_BTN_FAV;
+		if (win_pt_in_rect(x, y, g_app.rc_np_btn_queue))
+			return HIT_NP_BTN_QUEUE;
+		if (win_pt_in_rect(x, y, g_app.rc_np_btn_flrc))
+			return HIT_NP_BTN_FLRC;
 		if (win_pt_in_rect(x, y, g_app.rc_np_btn_speed))
 			return HIT_NP_BTN_SPEED;
 		if (win_pt_in_rect(x, y, g_app.rc_np_btn_lyrics))
 			return HIT_NP_BTN_LYRICS;
+		if (g_app.np_split_mode && g_app.lyrics.count > 0) {
+			if (win_pt_in_rect(x, y, g_app.rc_np_lrc_minus))
+				return HIT_NP_LRC_MINUS;
+			if (win_pt_in_rect(x, y, g_app.rc_np_lrc_reset))
+				return HIT_NP_LRC_RESET;
+			if (win_pt_in_rect(x, y, g_app.rc_np_lrc_plus))
+				return HIT_NP_LRC_PLUS;
+		}
 		if (fabsf(dist - g_app.np_ring_r) <= 16.0f)
 			return HIT_NP_RING;
 		if (win_pt_in_circle(x, y, g_app.rc_np_cover))
@@ -5422,7 +6258,7 @@ static enum ui_hit hit_test(float x, float y, int *out_idx)
 		    win_pt_in_rect(x, y, g_app.rc_np_lyrics)) {
 			float ry = (y - (g_app.rc_np_lyrics.top + 20.0f)) +
 				   g_app.lyric_scroll_y;
-			int li = (int)floorf(ry / LYRIC_LINE_H);
+			int li = (int)floorf(ry / current_lyric_step_h());
 
 			if (li >= 0 && li < g_app.lyrics.count) {
 				if (out_idx)
@@ -5626,39 +6462,53 @@ static void execute_track_menu_action(int item)
 		do_toggle_favorite(target);
 		break;
 	case 2:
-		do_change_cover(target);
+		if (win_queue_play_next(&g_app.queue, g_app.tracks[target].path))
+			set_status(L"已插入为下一首播放");
 		break;
 	case 3:
-		do_reset_cover(target);
+		if (win_queue_enqueue(&g_app.queue, g_app.tracks[target].path))
+			set_status(L"已添加到待播队列末尾");
 		break;
 	case 4:
-		do_import_lrc_for_track(target);
+		do_change_cover(target);
 		break;
 	case 5:
-		do_fetch_online_lyrics(target);
+		do_reset_cover(target);
 		break;
 	case 6:
-		do_rename_track(target);
+		do_import_lrc_for_track(target);
 		break;
 	case 7:
-		do_export_track(target);
+		do_fetch_online_lyrics(target);
 		break;
 	case 8:
-		do_reveal_track(target);
+		do_edit_track_tags(target);
 		break;
 	case 9:
+		do_trim_track_dialog(target);
+		break;
+	case 10:
+		do_rename_track(target);
+		break;
+	case 11:
+		do_export_track(target);
+		break;
+	case 12:
+		do_reveal_track(target);
+		break;
+	case 13:
 		if (vis > 0) {
 			do_move_visible_track(vis, vis - 1);
 			set_status(L"已上移曲目");
 		}
 		break;
-	case 10:
+	case 14:
 		if (vis >= 0 && vis + 1 < g_app.vis_count) {
 			do_move_visible_track(vis, vis + 1);
 			set_status(L"已下移曲目");
 		}
 		break;
-	case 11:
+	case 15:
 		do_delete_track(target);
 		break;
 	default:
@@ -5767,6 +6617,7 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 		return;
 	case HIT_IMPORT:
 		if (g_app.importing) {
+			clear_batch_queue();
 			win_importer_cancel();
 			set_status(L"正在取消导入…");
 			return;
@@ -5784,6 +6635,22 @@ static void execute_hit_action(enum ui_hit h, int idx, float x, float y)
 	case HIT_NP_BTN_FAV:
 		if (cur >= 0)
 			do_toggle_favorite(cur);
+		return;
+	case HIT_NP_BTN_QUEUE:
+		show_up_next_popup();
+		return;
+	case HIT_NP_BTN_FLRC:
+		on_desktop_lyrics_changed_cb(!g_app.cfg.desktop_lyrics, NULL);
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+		return;
+	case HIT_NP_LRC_MINUS:
+		do_shift_current_lyrics(-500);
+		return;
+	case HIT_NP_LRC_RESET:
+		do_shift_current_lyrics(0);
+		return;
+	case HIT_NP_LRC_PLUS:
+		do_shift_current_lyrics(500);
 		return;
 	case HIT_NP_BTN_SPEED:
 		g_app.mode_menu_open = false;
@@ -6175,7 +7042,13 @@ static void step_animations(void)
 	DWORD now_ms = GetTickCount();
 	float dt;
 	bool playing = win_player_is_playing();
-	float target_amp = playing ? 2.6f : 0.0f;
+	float energy = (playing && g_app.cfg.audio_reactive)
+		       ? win_audio_fx_sample_energy(g_app.last_pos / 1000000LL)
+		       : 0.0f;
+	float target_amp = playing
+			   ? (g_app.cfg.audio_reactive
+				? (1.5f + energy * 3.3f) : 2.6f)
+			   : 0.0f;
 	float target_menu = g_app.mode_menu_open ? 1.0f : 0.0f;
 	float target_np = g_app.now_playing_open ? 1.0f : 0.0f;
 	float smooth;
@@ -6274,6 +7147,29 @@ static void step_animations(void)
 			if (g_app.cover_spin_deg >= 360.0f)
 				g_app.cover_spin_deg -= 360.0f;
 		}
+		if (g_app.fade_active && g_app.cfg.crossfade_ms > 0) {
+			float f;
+
+			g_app.fade_elapsed_ms += dt * 1000.0f;
+			f = g_app.fade_elapsed_ms /
+			    (float)g_app.cfg.crossfade_ms;
+			if (f >= 1.0f) {
+				f = 1.0f;
+				g_app.fade_active = false;
+			}
+			win_player_set_fade_factor(f);
+		}
+		if (g_app.stat_track_fname[0]) {
+			g_app.stat_accum_sec += (double)dt;
+			if (!g_app.stat_play_counted &&
+			    g_app.stat_accum_sec >= 15.0) {
+				g_app.stat_play_counted = true;
+				win_meta_record_play(g_app.stat_track_fname,
+						     true, 15);
+				g_app.stat_accum_sec -= 15.0;
+			}
+		}
+		sync_float_lyrics_now();
 	}
 	g_app.wave_amp += (target_amp - g_app.wave_amp) *
 			  (1.0f - expf(-12.0f * dt));
@@ -6364,6 +7260,12 @@ static void show_tray_context_menu(void)
 	AppendMenuW(menu, MF_STRING, IDM_TRAY_PREV, L"上一曲");
 	AppendMenuW(menu, MF_STRING, IDM_TRAY_NEXT, L"下一曲");
 	AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+	AppendMenuW(menu, MF_STRING, IDM_TRAY_FLRC,
+		    g_app.cfg.desktop_lyrics ? L"隐藏桌面歌词"
+					     : L"显示桌面歌词");
+	AppendMenuW(menu, MF_STRING, IDM_TRAY_MINI,
+		    g_app.mini_mode ? L"还原标准窗口" : L"切换迷你模式");
+	AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 	AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"退出 LumiGTK");
 	GetCursorPos(&pt);
 	SetForegroundWindow(g_app.hwnd);
@@ -6389,16 +7291,25 @@ static void handle_import_done(struct win_import_res *res)
 	}
 	scan_library();
 	idx = find_track(res->audio_path);
-	if (g_app.cfg.autoplay_import && idx >= 0)
+	if (g_app.cfg.autoplay_import && idx >= 0 &&
+	    g_app.batch_cursor >= g_app.batch_count)
 		play_track(idx);
 	free(res);
 	refresh_settings_snapshot();
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
+	if (g_app.batch_cursor < g_app.batch_count)
+		start_next_batch_url();
+	else
+		clear_batch_queue();
 }
 
 static void handle_keydown(WPARAM wp)
 {
 	if (wp == VK_ESCAPE) {
+		if (g_app.mini_mode) {
+			do_toggle_mini_mode();
+			return;
+		}
 		if (g_app.drag_active) {
 			g_app.drag_active = false;
 			g_app.drag_cand_vis = -1;
@@ -6838,6 +7749,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			do_prev_track();
 		else if (wp == HK_NEXT)
 			do_next_track();
+		else if (wp == HK_FLRC)
+			on_desktop_lyrics_changed_cb(!g_app.cfg.desktop_lyrics,
+						     NULL);
+		return 0;
+	case WM_DROPFILES:
+		handle_drop_files((HDROP)wp);
 		return 0;
 	case WM_APPCOMMAND: {
 		int cmd = GET_APPCOMMAND_LPARAM(lp);
@@ -6956,6 +7873,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		case IDM_TRAY_NEXT:
 			do_next_track();
 			return 0;
+		case IDM_TRAY_FLRC:
+			on_desktop_lyrics_changed_cb(!g_app.cfg.desktop_lyrics,
+						     NULL);
+			return 0;
+		case IDM_TRAY_MINI:
+			do_toggle_mini_mode();
+			return 0;
 		case IDM_TRAY_EXIT:
 			g_app.force_quit = true;
 			DestroyWindow(hwnd);
@@ -7060,6 +7984,95 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		}
 		return 0;
 	}
+	case WM_APP_AUDIO_FX_READY: {
+		struct win_audio_fx_ready *ev =
+			(struct win_audio_fx_ready *)lp;
+
+		if (ev) {
+			int cur = find_track(g_app.playing);
+
+			if (cur >= 0 &&
+			    _wcsicmp(g_app.tracks[cur].fname,
+				     ev->track_fname) == 0) {
+				if (ev->has_gain && g_app.cfg.replay_gain)
+					win_player_set_gain_linear(
+						win_audio_fx_db_to_linear(
+							ev->gain_db));
+				if (ev->has_envelope)
+					win_audio_fx_load_envelope(
+						ev->track_fname);
+			}
+			free(ev);
+		}
+		return 0;
+	}
+	case WM_APP_TRIM_DONE: {
+		struct win_trim_res *ev = (struct win_trim_res *)lp;
+
+		if (ev) {
+			if (ev->ok)
+				scan_library();
+			set_status(ev->message);
+			free(ev);
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_APP_UPDATE_CHECK_DONE: {
+		struct win_update_check_res *ev =
+			(struct win_update_check_res *)lp;
+
+		if (ev) {
+			set_status(ev->summary);
+			if (ev->ok && ev->has_update) {
+				if (MessageBoxW(hwnd, ev->summary,
+						L"发现 LumiGTK 新版本",
+						MB_YESNO |
+						MB_ICONINFORMATION) == IDYES)
+					ShellExecuteW(hwnd, L"open",
+						      ev->download_url,
+						      NULL, NULL,
+						      SW_SHOWNORMAL);
+			} else {
+				MessageBoxW(hwnd, ev->summary,
+					    L"检查更新",
+					    MB_OK | MB_ICONINFORMATION);
+			}
+			free(ev);
+		}
+		return 0;
+	}
+	case WM_APP_LAN_SYNC_DONE: {
+		struct win_sync_done_res *ev = (struct win_sync_done_res *)lp;
+
+		if (ev) {
+			if (ev->ok) {
+				clear_thumb_cache();
+				scan_library();
+			}
+			set_status(ev->message);
+			MessageBoxW(hwnd, ev->message, L"局域网同步",
+				    MB_OK | (ev->ok ? MB_ICONINFORMATION
+						    : MB_ICONWARNING));
+			free(ev);
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_APP_FLOAT_LRC_CMD:
+		if ((enum win_float_lrc_cmd)wp == WIN_FLRC_TOGGLE_LOCK) {
+			g_app.cfg.desktop_lyrics_locked =
+				!g_app.cfg.desktop_lyrics_locked;
+			win_settings_save(&g_app.cfg);
+			win_float_lrc_set_locked(
+				g_app.cfg.desktop_lyrics_locked);
+			set_status(g_app.cfg.desktop_lyrics_locked
+				   ? L"桌面歌词已锁定（鼠标穿透）"
+				   : L"桌面歌词已解锁拖动");
+		} else if ((enum win_float_lrc_cmd)wp == WIN_FLRC_HIDE) {
+			on_desktop_lyrics_changed_cb(false, NULL);
+		}
+		return 0;
 	case WM_APP_THUMB_READY:
 		handle_thumb_ready((uintptr_t)wp,
 				   (struct thumb_load_res *)lp);
@@ -7243,6 +8256,11 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		return 0;
 	}
 	case WM_DESTROY:
+		flush_listen_stats();
+		clear_batch_queue();
+		win_float_lrc_shutdown();
+		win_sync_server_stop();
+		win_audio_fx_shutdown();
 		persist_last_playback();
 		if (g_app.importing)
 			win_importer_cancel();
@@ -7410,6 +8428,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show)
 	apply_always_on_top(g_app.cfg.always_on_top);
 	sync_tray_icon(g_app.cfg.minimize_to_tray);
 	sync_global_hotkeys(g_app.cfg.global_hotkeys);
+	DragAcceptFiles(g_app.hwnd, TRUE);
+	if (g_app.cfg.desktop_lyrics)
+		win_float_lrc_show(g_app.hwnd, true,
+				   g_app.cfg.desktop_lyrics_locked);
 	win_smtc_init(g_app.hwnd);
 
 	ShowWindow(g_app.hwnd, show);

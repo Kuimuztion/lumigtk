@@ -138,4 +138,14 @@ void win_player_on_ready(uintptr_t gen);
  */
 float win_player_get_speed(void);
 
+/*
+ * win_player_set_gain_linear - 设置当前曲目响度均衡线性增益倍率（[0.15, 2.0]）
+ */
+void win_player_set_gain_linear(float gain);
+
+/*
+ * win_player_set_fade_factor - 设置淡入淡出过渡音量因子（[0.0, 1.0]）
+ */
+void win_player_set_fade_factor(float factor);
+
 #endif /* LUMIGTK_WIN_PLAYER_H */

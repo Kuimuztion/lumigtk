@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -116,6 +117,8 @@ fun NowPlayingOverlay(
         onImportLyrics: (TrackItem) -> Unit,
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
+        onShiftLyricsOffset: (Int) -> Unit,
+        onOpenUpNext: () -> Unit,
 ) {
         val npPal = remember(
                 state.settings.darkMode,
@@ -168,6 +171,8 @@ fun NowPlayingOverlay(
                         onImportLyrics = onImportLyrics,
                         onFetchOnlineLyrics = onFetchOnlineLyrics,
                         onClearLyrics = onClearLyrics,
+                        onShiftLyricsOffset = onShiftLyricsOffset,
+                        onOpenUpNext = onOpenUpNext,
                 )
         }
 }
@@ -191,6 +196,8 @@ private fun NowPlayingBody(
         onImportLyrics: (TrackItem) -> Unit,
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
+        onShiftLyricsOffset: (Int) -> Unit,
+        onOpenUpNext: () -> Unit,
 ) {
         val curTrack = state.tracks.firstOrNull {
                 it.path == state.currentTrackPath
@@ -274,6 +281,8 @@ private fun NowPlayingBody(
                                         vinylSpin = state.settings.coverVinylSpin,
                                         pal = pal,
                                         ringSize = 216.dp,
+                                        audioReactive = state.settings.audioReactive,
+                                        energy = state.currentEnergy,
                                         onCoverClick = {
                                                 curTrack?.let(onChangeCover)
                                         },
@@ -319,6 +328,8 @@ private fun NowPlayingBody(
                                                 vinylSpin = state.settings.coverVinylSpin,
                                                 pal = pal,
                                                 ringSize = 276.dp,
+                                                audioReactive = state.settings.audioReactive,
+                                                energy = state.currentEnergy,
                                                 onCoverClick = {
                                                         curTrack?.let(onChangeCover)
                                                 },
@@ -354,6 +365,8 @@ private fun NowPlayingBody(
                                 hasLyrics = state.currentLyrics.isNotEmpty(),
                                 showLyrics = state.showLyricsInNowPlaying,
                                 fetchingLyrics = state.fetchingLyrics,
+                                lyricOffsetMs = state.currentLyricOffsetMs,
+                                upNextCount = state.upNextPaths.size,
                                 speed = state.settings.playbackSpeed,
                                 frac = frac,
                                 posMs = pos,
@@ -376,6 +389,8 @@ private fun NowPlayingBody(
                                 onClearLyrics = {
                                         curTrack?.let(onClearLyrics)
                                 },
+                                onShiftLyricsOffset = onShiftLyricsOffset,
+                                onOpenUpNext = onOpenUpNext,
                                 onSeekMute = onSeekMute,
                                 onDragFraction = { dragPreviewFrac = it },
                                 onSeekCommit = { f ->
@@ -524,27 +539,46 @@ private fun CenteredLyricsView(
         ) {
                 itemsIndexed(lines) { idx, line ->
                         val active = idx == activeIdx
-                        Text(
-                                text = line.text,
-                                color = if (active) {
-                                        pal.primary
-                                } else {
-                                        pal.onSurface.copy(alpha = 0.66f)
-                                },
-                                fontSize = if (active) 18.sp else 15.sp,
-                                fontWeight = if (active) {
-                                        FontWeight.Bold
-                                } else {
-                                        FontWeight.Normal
-                                },
-                                textAlign = TextAlign.Center,
-                                lineHeight = if (active) 26.sp else 22.sp,
+                        Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(10.dp))
                                         .clickable { onSeekTo(line.timeMs) }
                                         .padding(vertical = 3.dp, horizontal = 8.dp),
-                        )
+                        ) {
+                                Text(
+                                        text = line.text,
+                                        color = if (active) {
+                                                pal.primary
+                                        } else {
+                                                pal.onSurface.copy(alpha = 0.66f)
+                                        },
+                                        fontSize = if (active) 18.sp else 15.sp,
+                                        fontWeight = if (active) {
+                                                FontWeight.Bold
+                                        } else {
+                                                FontWeight.Normal
+                                        },
+                                        textAlign = TextAlign.Center,
+                                        lineHeight = if (active) 26.sp else 22.sp,
+                                )
+                                if (line.trans.isNotEmpty()) {
+                                        Text(
+                                                text = line.trans,
+                                                color = if (active) {
+                                                        pal.primary.copy(alpha = 0.86f)
+                                                } else {
+                                                        pal.onSurface.copy(alpha = 0.48f)
+                                                },
+                                                fontSize = if (active) 14.sp else 12.sp,
+                                                fontWeight = FontWeight.Normal,
+                                                textAlign = TextAlign.Center,
+                                                lineHeight = if (active) 20.sp else 17.sp,
+                                                modifier = Modifier.padding(top = 2.dp),
+                                        )
+                                }
+                        }
                 }
         }
 }
@@ -556,6 +590,8 @@ private fun NowPlayingBottomDeck(
         hasLyrics: Boolean,
         showLyrics: Boolean,
         fetchingLyrics: Boolean,
+        lyricOffsetMs: Int,
+        upNextCount: Int,
         speed: Float,
         frac: Float,
         posMs: Long,
@@ -570,6 +606,8 @@ private fun NowPlayingBottomDeck(
         onImportLyrics: () -> Unit,
         onFetchOnlineLyrics: () -> Unit,
         onClearLyrics: () -> Unit,
+        onShiftLyricsOffset: (Int) -> Unit,
+        onOpenUpNext: () -> Unit,
         onSeekMute: (Boolean) -> Unit,
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
@@ -613,11 +651,18 @@ private fun NowPlayingBottomDeck(
                                         hasLyrics = hasLyrics,
                                         showLyrics = showLyrics,
                                         fetchingLyrics = fetchingLyrics,
+                                        lyricOffsetMs = lyricOffsetMs,
                                         pal = pal,
                                         onToggleLyrics = onToggleLyrics,
                                         onImportLyrics = onImportLyrics,
                                         onFetchOnlineLyrics = onFetchOnlineLyrics,
                                         onClearLyrics = onClearLyrics,
+                                        onShiftLyricsOffset = onShiftLyricsOffset,
+                                )
+                                UpNextPillButton(
+                                        count = upNextCount,
+                                        pal = pal,
+                                        onClick = onOpenUpNext,
                                 )
                         }
                         Spacer(Modifier.width(8.dp))
@@ -830,11 +875,13 @@ private fun LyricsActionPopup(
         hasLyrics: Boolean,
         showLyrics: Boolean,
         fetchingLyrics: Boolean,
+        lyricOffsetMs: Int,
         pal: MonetPalette,
         onToggleLyrics: () -> Unit,
         onImportLyrics: () -> Unit,
         onFetchOnlineLyrics: () -> Unit,
         onClearLyrics: () -> Unit,
+        onShiftLyricsOffset: (Int) -> Unit,
 ) {
         var expanded by remember { mutableStateOf(false) }
         val label = when {
@@ -922,6 +969,34 @@ private fun LyricsActionPopup(
                         )
                         if (hasLyrics) {
                                 PopupMenuPillItem(
+                                        label = "歌词提前 0.5s (+0.5s)",
+                                        active = false,
+                                        pal = pal,
+                                        onClick = {
+                                                onShiftLyricsOffset(500)
+                                        },
+                                )
+                                PopupMenuPillItem(
+                                        label = "歌词延后 0.5s (-0.5s)",
+                                        active = false,
+                                        pal = pal,
+                                        onClick = {
+                                                onShiftLyricsOffset(-500)
+                                        },
+                                )
+                                if (lyricOffsetMs != 0) {
+                                        val offSec = lyricOffsetMs / 1000.0
+                                        PopupMenuPillItem(
+                                                label = "重置歌词偏移 (当前 %+.1fs)".format(offSec),
+                                                active = true,
+                                                pal = pal,
+                                                onClick = {
+                                                        onShiftLyricsOffset(0)
+                                                        expanded = false
+                                                },
+                                        )
+                                }
+                                PopupMenuPillItem(
                                         label = "清除托管歌词",
                                         active = false,
                                         pal = pal,
@@ -931,6 +1006,54 @@ private fun LyricsActionPopup(
                                         },
                                 )
                         }
+                }
+        }
+}
+
+@Composable
+private fun UpNextPillButton(
+        count: Int,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+) {
+        Surface(
+                onClick = onClick,
+                shape = CircleShape,
+                color = if (count > 0) {
+                        pal.secondaryContainer.copy(alpha = 0.85f)
+                } else {
+                        pal.surfaceContainer.copy(alpha = 0.55f)
+                },
+                contentColor = if (count > 0) {
+                        pal.onSecondaryContainer
+                } else {
+                        pal.onSurface
+                },
+                border = BorderStroke(
+                        1.dp,
+                        pal.outlineVariant.copy(alpha = 0.55f),
+                ),
+        ) {
+                Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(
+                                horizontal = 9.dp,
+                                vertical = 6.dp,
+                        ),
+                ) {
+                        Icon(
+                                Icons.AutoMirrored.Rounded.QueueMusic,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                                text = if (count > 0) "待播($count)" else "待播",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
                 }
         }
 }

@@ -36,6 +36,16 @@ struct win_settings_callbacks {
 	void	(*on_bitrate_changed)(int kbps, void *ctx);
 	void	(*on_tray_changed)(bool enabled, void *ctx);
 	void	(*on_hotkeys_changed)(bool enabled, void *ctx);
+	void	(*on_replay_gain_changed)(bool enabled, void *ctx);
+	void	(*on_audio_reactive_changed)(bool enabled, void *ctx);
+	void	(*on_crossfade_changed)(int ms, void *ctx);
+	void	(*on_desktop_lyrics_changed)(bool enabled, void *ctx);
+	void	(*on_toggle_mini_mode)(void *ctx);
+	void	(*on_open_stats)(void *ctx);
+	void	(*on_open_lan_sync)(void *ctx);
+	void	(*on_export_backup)(void *ctx);
+	void	(*on_import_backup)(void *ctx);
+	void	(*on_check_update)(void *ctx);
 	void	(*on_import_local_audio)(void *ctx);
 	void	(*on_clear_temp_cache)(void *ctx);
 	void	(*on_import_cookies)(void *ctx);
@@ -74,6 +84,16 @@ bool win_pick_cookies_file(HWND owner, wchar_t *out, size_t cap);
  */
 bool win_pick_export_audio(HWND owner, const wchar_t *default_name,
 			   wchar_t *out, size_t cap);
+
+/*
+ * win_pick_backup_save - 弹出系统保存对话框选择 .lumibak 导出路径
+ */
+bool win_pick_backup_save(HWND owner, wchar_t *out, size_t cap);
+
+/*
+ * win_pick_backup_open - 弹出系统打开对话框选择 .lumibak 迁移包文件
+ */
+bool win_pick_backup_open(HWND owner, wchar_t *out, size_t cap);
 
 /*
  * win_open_name_dialog - 弹出通用 M3 风格单行文本输入模态对话框（新建/重命名）

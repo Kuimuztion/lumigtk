@@ -69,6 +69,10 @@ void settings_load(struct app_settings *s)
 	s->cover_vinyl_spin = true;
 	s->wavy_ring_enabled = true;
 	s->remember_playback = true;
+	s->replay_gain = true;
+	s->audio_reactive = true;
+	s->crossfade_ms = 600;
+	s->desktop_lyrics = false;
 	s->last_position_sec = 0.0;
 	set_default_colors(s);
 
@@ -105,6 +109,12 @@ void settings_load(struct app_settings *s)
 		if (g_key_file_has_key(kf, "ui", "wavy_ring_enabled", NULL))
 			s->wavy_ring_enabled = g_key_file_get_boolean(
 				kf, "ui", "wavy_ring_enabled", NULL);
+		if (g_key_file_has_key(kf, "ui", "audio_reactive", NULL))
+			s->audio_reactive = g_key_file_get_boolean(
+				kf, "ui", "audio_reactive", NULL);
+		if (g_key_file_has_key(kf, "ui", "desktop_lyrics", NULL))
+			s->desktop_lyrics = g_key_file_get_boolean(
+				kf, "ui", "desktop_lyrics", NULL);
 
 		if (g_key_file_has_key(kf, "player", "play_mode", NULL))
 			s->play_mode = g_key_file_get_integer(
@@ -141,6 +151,19 @@ void settings_load(struct app_settings *s)
 		if (g_key_file_has_key(kf, "player", "remember_playback", NULL))
 			s->remember_playback = g_key_file_get_boolean(
 				kf, "player", "remember_playback", NULL);
+		if (g_key_file_has_key(kf, "player", "replay_gain", NULL))
+			s->replay_gain = g_key_file_get_boolean(
+				kf, "player", "replay_gain", NULL);
+		if (g_key_file_has_key(kf, "player", "crossfade_ms", NULL)) {
+			int cf = g_key_file_get_integer(
+				kf, "player", "crossfade_ms", NULL);
+
+			if (cf < 0)
+				cf = 0;
+			if (cf > 3000)
+				cf = 3000;
+			s->crossfade_ms = cf;
+		}
 		str = g_key_file_get_string(kf, "player", "last_track", NULL);
 		if (str && *str)
 			s->last_track = str;
@@ -191,6 +214,8 @@ void settings_save(const struct app_settings *s)
 			       s->cover_vinyl_spin);
 	g_key_file_set_boolean(kf, "ui", "wavy_ring_enabled",
 			       s->wavy_ring_enabled);
+	g_key_file_set_boolean(kf, "ui", "audio_reactive", s->audio_reactive);
+	g_key_file_set_boolean(kf, "ui", "desktop_lyrics", s->desktop_lyrics);
 
 	g_key_file_set_integer(kf, "player", "play_mode", s->play_mode);
 	g_key_file_set_boolean(kf, "player", "autoplay_import",
@@ -205,6 +230,8 @@ void settings_save(const struct app_settings *s)
 	g_key_file_set_boolean(kf, "player", "muted", s->muted);
 	g_key_file_set_boolean(kf, "player", "remember_playback",
 			       s->remember_playback);
+	g_key_file_set_boolean(kf, "player", "replay_gain", s->replay_gain);
+	g_key_file_set_integer(kf, "player", "crossfade_ms", s->crossfade_ms);
 	if (s->last_track && *s->last_track)
 		g_key_file_set_string(kf, "player", "last_track",
 				      s->last_track);

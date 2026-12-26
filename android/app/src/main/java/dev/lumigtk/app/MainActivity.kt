@@ -105,6 +105,18 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.OpenDocument(),
         ) { uri -> uri?.let(vm::importCookies) }
 
+        private val exportBackupMetaLauncher = registerForActivityResult(
+                ActivityResultContracts.CreateDocument("application/octet-stream"),
+        ) { uri -> uri?.let { vm.exportBackupToUri(it, includeAudio = false) } }
+
+        private val exportBackupFullLauncher = registerForActivityResult(
+                ActivityResultContracts.CreateDocument("application/octet-stream"),
+        ) { uri -> uri?.let { vm.exportBackupToUri(it, includeAudio = true) } }
+
+        private val importBackupLauncher = registerForActivityResult(
+                ActivityResultContracts.OpenDocument(),
+        ) { uri -> uri?.let(vm::importBackupFromUri) }
+
         private val notifPermLauncher = registerForActivityResult(
                 ActivityResultContracts.RequestPermission(),
         ) { _ -> }
@@ -208,6 +220,33 @@ class MainActivity : ComponentActivity() {
                                 onRenameTrack = vm::renameTrack,
                                 onDeleteTrack = vm::deleteTrack,
                                 onShareTrack = ::shareTrackFile,
+                                onShiftLyricsOffset = vm::shiftCurrentLyricsOffset,
+                                onPlayNextTrack = vm::playNextTrack,
+                                onEnqueueTrack = vm::enqueueTrack,
+                                onRemoveUpNext = vm::removeUpNextAt,
+                                onClearUpNext = vm::clearUpNextQueue,
+                                onSetTrackTags = vm::setTrackTags,
+                                onTrimTrack = vm::trimTrackLossless,
+                                onReplayGainChange = vm::setReplayGain,
+                                onAudioReactiveChange = vm::setAudioReactive,
+                                onCrossfadeMsChange = vm::setCrossfadeMs,
+                                onFloatingLyricBarChange = vm::setFloatingLyricBar,
+                                onLoadStats = vm::loadListeningStats,
+                                onDismissStats = vm::dismissListeningStats,
+                                onToggleLanSyncServer = vm::toggleLanSyncServer,
+                                onPullFromLanPeer = vm::pullFromLanPeer,
+                                onExportBackupMeta = {
+                                        exportBackupMetaLauncher.launch("LumiGTK-meta.lumibak")
+                                },
+                                onExportBackupFull = {
+                                        exportBackupFullLauncher.launch("LumiGTK-full.lumibak")
+                                },
+                                onImportBackup = {
+                                        importBackupLauncher.launch(arrayOf("*/*"))
+                                },
+                                onCheckUpdate = vm::checkOfficialUpdate,
+                                onDismissUpdate = vm::dismissUpdateResult,
+                                onOpenExternalUrl = ::openOfficialUrl,
                         )
                 }
         }
@@ -265,6 +304,14 @@ class MainActivity : ComponentActivity() {
 
         private fun launchCookiesPicker() {
                 pickCookiesLauncher.launch(arrayOf("text/*", "*/*"))
+        }
+
+        private fun openOfficialUrl(url: String) {
+                if (!url.startsWith("https://lumigtk.mikutrive.us.ci/")) {
+                        return
+                }
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                runCatching { startActivity(intent) }
         }
 
         private fun applyKeepScreenOn(enabled: Boolean) {

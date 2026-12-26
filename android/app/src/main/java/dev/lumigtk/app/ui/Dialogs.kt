@@ -22,11 +22,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -35,15 +39,18 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -51,8 +58,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontFamily
+import dev.lumigtk.app.data.LanSyncServerState
+import dev.lumigtk.app.data.ListeningStatsSummary
+import dev.lumigtk.app.data.UpdateCheckResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -136,7 +148,7 @@ fun ImportLinkDialog(
                 text = {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                        text = "支持 B 站、抖音、快手、YouTube、TikTok 视频链接（自动抓取封面与可选字幕）。",
+                                        text = "支持单条或多条 B 站（多 P 自动展开）、抖音、快手、YouTube、TikTok 视频链接（自动抓取封面与可选字幕）。",
                                         fontSize = 13.sp,
                                 )
                                 OutlinedTextField(
@@ -370,9 +382,14 @@ fun TrackActionSheet(
         track: TrackItem,
         isFavorite: Boolean,
         inPlaylistName: String?,
+        currentTags: String,
         pal: MonetPalette,
+        onPlayNext: () -> Unit,
+        onEnqueue: () -> Unit,
         onAddToPlaylist: () -> Unit,
         onToggleFavorite: () -> Unit,
+        onEditTags: () -> Unit,
+        onTrimAudio: () -> Unit,
         onChangeCover: () -> Unit,
         onRestoreCover: () -> Unit,
         onImportLyrics: () -> Unit,
@@ -412,6 +429,24 @@ fun TrackActionSheet(
                                 ),
                         )
                         ActionSheetRow(
+                                icon = Icons.Rounded.QueuePlayNext,
+                                label = "下一首播放",
+                                tint = pal.primary,
+                                onClick = {
+                                        onDismiss()
+                                        onPlayNext()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.AutoMirrored.Rounded.QueueMusic,
+                                label = "加入待播队列",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onEnqueue()
+                                },
+                        )
+                        ActionSheetRow(
                                 icon = Icons.AutoMirrored.Rounded.PlaylistAdd,
                                 label = "添加到歌单",
                                 tint = pal.onSurface,
@@ -442,6 +477,28 @@ fun TrackActionSheet(
                                 onClick = {
                                         onDismiss()
                                         onToggleFavorite()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.Tag,
+                                label = if (currentTags.isNotEmpty()) {
+                                        "编辑标签 (#$currentTags)"
+                                } else {
+                                        "编辑标签 (#标签)"
+                                },
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onEditTags()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.ContentCut,
+                                label = "无损裁剪片头 / 片尾",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onTrimAudio()
                                 },
                         )
                         ActionSheetRow(
@@ -970,3 +1027,501 @@ private fun dialogFieldColors(pal: MonetPalette) =
                 unfocusedTextColor = pal.onSurface,
                 cursorColor = pal.primary,
         )
+
+/**
+ * 曲目自定义标签编辑对话框（逗号分隔，支持搜索框输入 #标签 快速筛选）。
+ */
+@Composable
+fun EditTagsDialog(
+        track: TrackItem,
+        currentTags: String,
+        pal: MonetPalette,
+        onConfirm: (String) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        var value by remember(currentTags) { mutableStateOf(currentTags) }
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("编辑曲目标签", fontWeight = FontWeight.SemiBold) },
+                text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                        text = "曲目：${track.title}\n用逗号分隔多个标签（例如：鸣潮, 纯音乐, 燃向），曲库搜索框输入 #标签 即可筛选。",
+                                        fontSize = 12.sp,
+                                )
+                                OutlinedTextField(
+                                        value = value,
+                                        onValueChange = { value = it },
+                                        placeholder = { Text("输入标签，留空清除") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = dialogFieldColors(pal),
+                                        modifier = Modifier.fillMaxWidth(),
+                                )
+                        }
+                },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        DialogPrimaryButton(
+                                label = "保存",
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
+                                onClick = {
+                                        onConfirm(value)
+                                        onDismiss()
+                                },
+                        )
+                },
+        )
+}
+
+/**
+ * 原生无损裁剪片头/片尾对话框（MediaExtractor + MediaMuxer，零重新编码）。
+ */
+@Composable
+fun TrimTrackDialog(
+        track: TrackItem,
+        pal: MonetPalette,
+        onConfirm: (Double, Double) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        var startStr by remember { mutableStateOf("00:00") }
+        var endStr by remember { mutableStateOf("") }
+        var errText by remember { mutableStateOf("") }
+
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("无损裁剪音频", fontWeight = FontWeight.SemiBold) },
+                text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                        text = "曲目：${track.title}\n填入保留区间（支持 mm:ss 或纯秒数），原文件将被无损原子替换。",
+                                        fontSize = 12.sp,
+                                )
+                                Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                        OutlinedTextField(
+                                                value = startStr,
+                                                onValueChange = {
+                                                        startStr = it
+                                                        errText = ""
+                                                },
+                                                placeholder = { Text("开始 00:05") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = dialogFieldColors(pal),
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                        OutlinedTextField(
+                                                value = endStr,
+                                                onValueChange = {
+                                                        endStr = it
+                                                        errText = ""
+                                                },
+                                                placeholder = { Text("结束 03:20") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                colors = dialogFieldColors(pal),
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                }
+                                if (errText.isNotEmpty()) {
+                                        Text(errText, fontSize = 12.sp, color = pal.error)
+                                }
+                        }
+                },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        DialogPrimaryButton(
+                                label = "执行裁剪",
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
+                                onClick = {
+                                        val s = parseTrimSeconds(startStr)
+                                        val e = parseTrimSeconds(endStr)
+                                        if (s < 0.0 || e < 0.0 || e <= s + 0.5) {
+                                                errText = "请输入有效起止时间（结束时间须比开始大至少 0.5 秒）"
+                                                return@DialogPrimaryButton
+                                        }
+                                        onConfirm(s, e)
+                                        onDismiss()
+                                },
+                        )
+                },
+        )
+}
+
+/**
+ * 临时待播队列弹窗（查看、单条移除、清空）。
+ */
+@Composable
+fun UpNextQueueDialog(
+        upNextPaths: List<String>,
+        allTracks: List<TrackItem>,
+        pal: MonetPalette,
+        onRemoveAt: (Int) -> Unit,
+        onClearAll: () -> Unit,
+        onDismiss: () -> Unit,
+) {
+        val byPath = remember(allTracks) { allTracks.associateBy { it.path } }
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = {
+                        Text(
+                                text = "待播队列 (${upNextPaths.size})",
+                                fontWeight = FontWeight.SemiBold,
+                        )
+                },
+                text = {
+                        if (upNextPaths.isEmpty()) {
+                                Text(
+                                        text = "待播队列为空。\n在曲目三点菜单点击“下一首播放”或“加入待播队列”即可临时插播。",
+                                        fontSize = 13.sp,
+                                )
+                        } else {
+                                LazyColumn(
+                                        modifier = Modifier.heightIn(max = 300.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                        itemsIndexed(upNextPaths) { idx, path ->
+                                                val title = byPath[path]?.title
+                                                        ?: File(path).nameWithoutExtension
+                                                Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .clip(CircleShape)
+                                                                .background(
+                                                                        pal.surfaceContainer.copy(alpha = 0.5f),
+                                                                )
+                                                                .padding(
+                                                                        start = 12.dp,
+                                                                        end = 4.dp,
+                                                                        top = 6.dp,
+                                                                        bottom = 6.dp,
+                                                                ),
+                                                ) {
+                                                        Text(
+                                                                text = "${idx + 1}. $title",
+                                                                color = pal.onSurface,
+                                                                fontSize = 13.sp,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f),
+                                                        )
+                                                        Box(
+                                                                contentAlignment = Alignment.Center,
+                                                                modifier = Modifier
+                                                                        .size(30.dp)
+                                                                        .clip(CircleShape)
+                                                                        .clickable { onRemoveAt(idx) },
+                                                        ) {
+                                                                Icon(
+                                                                        Icons.Rounded.Close,
+                                                                        contentDescription = "移除",
+                                                                        tint = pal.onSurfaceVariant,
+                                                                        modifier = Modifier.size(16.dp),
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                }
+                        }
+                },
+                dismissButton = {
+                        if (upNextPaths.isNotEmpty()) {
+                                TextButton(onClick = onClearAll, shape = CircleShape) {
+                                        Text("清空队列", color = pal.error)
+                                }
+                        }
+                },
+                confirmButton = { DialogCancelButton(pal, onDismiss) },
+        )
+}
+
+/**
+ * 纯本地听歌足迹 Top 10 统计弹窗。
+ */
+@Composable
+fun ListeningStatsDialog(
+        summary: ListeningStatsSummary,
+        pal: MonetPalette,
+        onDismiss: () -> Unit,
+) {
+        val totalMin = summary.totalListenSec / 60L
+        val hours = totalMin / 60L
+        val mins = totalMin % 60L
+        val durText = if (hours > 0) "${hours}小时${mins}分钟" else "${mins}分钟"
+
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("本地听歌足迹", fontWeight = FontWeight.SemiBold) },
+                text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = pal.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                        Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                                Text(
+                                                        text = "累计播放 ${summary.totalPlays} 次 · 聆听 $durText",
+                                                        color = pal.primary,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                )
+                                                Text(
+                                                        text = "已记录 ${summary.trackedSongs} 首曲目（100% 本地统计，零上传）",
+                                                        color = pal.onSurfaceVariant,
+                                                        fontSize = 11.sp,
+                                                )
+                                        }
+                                }
+                                if (summary.topTracks.isEmpty()) {
+                                        Text(
+                                                text = "还没有听歌记录，单曲播放满 15 秒将自动计入统计。",
+                                                fontSize = 13.sp,
+                                        )
+                                } else {
+                                        LazyColumn(
+                                                modifier = Modifier.heightIn(max = 260.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                                itemsIndexed(summary.topTracks) { idx, rec ->
+                                                        val title = rec.fileName.substringBeforeLast('.')
+                                                        Row(
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                                modifier = Modifier.fillMaxWidth(),
+                                                        ) {
+                                                                Text(
+                                                                        text = "${idx + 1}. $title",
+                                                                        color = pal.onSurface,
+                                                                        fontSize = 13.sp,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                        modifier = Modifier
+                                                                                .weight(1f)
+                                                                                .padding(end = 8.dp),
+                                                                )
+                                                                Text(
+                                                                        text = "${rec.playCount}次 · ${rec.listenSec / 60}分",
+                                                                        color = pal.onSurfaceVariant,
+                                                                        fontSize = 12.sp,
+                                                                        fontFamily = FontFamily.Monospace,
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                }
+                        }
+                },
+                confirmButton = {
+                        DialogPrimaryButton(
+                                label = "关闭",
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
+                                onClick = onDismiss,
+                        )
+                },
+        )
+}
+
+/**
+ * 零云端局域网增量同步对话框（LumiSync v1，与 Windows / Linux 100% 互通）。
+ */
+@Composable
+fun LanSyncDialog(
+        serverState: LanSyncServerState,
+        busy: Boolean,
+        pal: MonetPalette,
+        onToggleServer: () -> Unit,
+        onPullFromPeer: (String, String) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        var peerAddr by remember { mutableStateOf("") }
+        var peerPin by remember { mutableStateOf("") }
+
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text("局域网增量同步 (LumiSync)", fontWeight = FontWeight.SemiBold) },
+                text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = pal.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                        Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                                Text(
+                                                        text = if (serverState.running) {
+                                                                "本机共享服务已开启"
+                                                        } else {
+                                                                "开启后可由同局域网 Windows / Linux / Android 拉取本机曲库"
+                                                        },
+                                                        color = pal.onSurface,
+                                                        fontSize = 13.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                )
+                                                if (serverState.running) {
+                                                        Text(
+                                                                text = "地址：${serverState.endpoint}\n6 位配对码：${serverState.pin}",
+                                                                color = pal.primary,
+                                                                fontSize = 13.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                        )
+                                                }
+                                                FilledTonalButton(
+                                                        onClick = onToggleServer,
+                                                        shape = CircleShape,
+                                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                                                containerColor = if (serverState.running) {
+                                                                        pal.error.copy(alpha = 0.16f)
+                                                                } else {
+                                                                        pal.secondaryContainer
+                                                                },
+                                                                contentColor = if (serverState.running) {
+                                                                        pal.error
+                                                                } else {
+                                                                        pal.onSecondaryContainer
+                                                                },
+                                                        ),
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                ) {
+                                                        Text(
+                                                                if (serverState.running) {
+                                                                        "停止本机同步服务"
+                                                                } else {
+                                                                        "开启本机局域网共享"
+                                                                },
+                                                        )
+                                                }
+                                        }
+                                }
+                                Text(
+                                        text = "或输入另一台 LumiGTK 设备的地址与配对码进行增量拉取：",
+                                        fontSize = 12.sp,
+                                )
+                                OutlinedTextField(
+                                        value = peerAddr,
+                                        onValueChange = { peerAddr = it },
+                                        placeholder = { Text("对方地址，如 192.168.1.8:38542") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = dialogFieldColors(pal),
+                                        modifier = Modifier.fillMaxWidth(),
+                                )
+                                OutlinedTextField(
+                                        value = peerPin,
+                                        onValueChange = { peerPin = it.filter(Char::isDigit).take(6) },
+                                        placeholder = { Text("6 位配对码") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = dialogFieldColors(pal),
+                                        modifier = Modifier.fillMaxWidth(),
+                                )
+                        }
+                },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        Button(
+                                onClick = { onPullFromPeer(peerAddr, peerPin) },
+                                enabled = !busy && peerAddr.isNotBlank() && peerPin.length == 6,
+                                shape = CircleShape,
+                                colors = ButtonDefaults.buttonColors(
+                                        containerColor = pal.primary,
+                                        contentColor = pal.onPrimary,
+                                ),
+                        ) {
+                                if (busy) {
+                                        CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                color = pal.onPrimary,
+                                                modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("同步中…")
+                                } else {
+                                        Text("开始拉取")
+                                }
+                        }
+                },
+        )
+}
+
+/**
+ * 官方服务器版本检测结果弹窗。
+ */
+@Composable
+fun UpdateCheckDialog(
+        result: UpdateCheckResult,
+        pal: MonetPalette,
+        onOpenSite: (String) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = {
+                        Text(
+                                text = if (result.hasUpdate) "发现新版本" else "版本检测",
+                                fontWeight = FontWeight.SemiBold,
+                        )
+                },
+                text = { Text(result.summary, fontSize = 14.sp) },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        if (result.hasUpdate) {
+                                DialogPrimaryButton(
+                                        label = "前往服务器下载",
+                                        bg = pal.primary,
+                                        fg = pal.onPrimary,
+                                        onClick = {
+                                                onOpenSite(result.downloadUrl)
+                                                onDismiss()
+                                        },
+                                )
+                        } else {
+                                DialogPrimaryButton(
+                                        label = "好的",
+                                        bg = pal.primary,
+                                        fg = pal.onPrimary,
+                                        onClick = onDismiss,
+                                )
+                        }
+                },
+        )
+}

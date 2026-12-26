@@ -238,6 +238,58 @@ out_dlg:
 	return ok;
 }
 
+bool win_pick_backup_save(HWND owner, wchar_t *out, size_t cap)
+{
+	static const COMDLG_FILTERSPEC filters[] = {
+		{ L"LumiGTK 迁移备份包 (*.lumibak)", L"*.lumibak" },
+		{ L"所有文件 (*.*)", L"*.*" },
+	};
+	IFileSaveDialog *dlg = NULL;
+	IShellItem *item = NULL;
+	PWSTR path = NULL;
+	HRESULT hr;
+	bool ok = false;
+
+	if (!out || cap == 0)
+		return false;
+	hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+			      &IID_IFileSaveDialog, (void **)&dlg);
+	if (FAILED(hr) || !dlg)
+		return false;
+	IFileSaveDialog_SetTitle(dlg, L"导出 LumiGTK 迁移备份包");
+	IFileSaveDialog_SetFileTypes(dlg, 2, filters);
+	IFileSaveDialog_SetFileTypeIndex(dlg, 1);
+	IFileSaveDialog_SetDefaultExtension(dlg, L"lumibak");
+	IFileSaveDialog_SetFileName(dlg, L"LumiGTK-backup.lumibak");
+	hr = IFileSaveDialog_Show(dlg, owner);
+	if (FAILED(hr))
+		goto out_dlg;
+	hr = IFileSaveDialog_GetResult(dlg, &item);
+	if (FAILED(hr) || !item)
+		goto out_dlg;
+	hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+	if (SUCCEEDED(hr) && path) {
+		win_swprintf(out, cap, L"%ls", path);
+		CoTaskMemFree(path);
+		ok = true;
+	}
+	IShellItem_Release(item);
+out_dlg:
+	IFileSaveDialog_Release(dlg);
+	return ok;
+}
+
+bool win_pick_backup_open(HWND owner, wchar_t *out, size_t cap)
+{
+	static const COMDLG_FILTERSPEC filters[] = {
+		{ L"LumiGTK 迁移备份包 (*.lumibak)", L"*.lumibak" },
+		{ L"所有文件 (*.*)", L"*.*" },
+	};
+
+	return pick_file_open(owner, L"选择 LumiGTK 迁移备份包 (.lumibak)",
+			      filters, 2, out, cap);
+}
+
 /* ---------- 公共 Direct2D 渲染目标辅助 ---------- */
 
 static void release_d2d_pair(ID2D1HwndRenderTarget **rt,
@@ -1290,6 +1342,22 @@ enum settings_hit {
 	SHIT_IMPORT_COOKIES,
 	SHIT_CLEAR_COOKIES,
 	SHIT_UPDATE_YTDL,
+	SHIT_AUDIO_REACTIVE,
+	SHIT_DESKTOP_LYRICS,
+	SHIT_REPLAY_GAIN,
+	SHIT_CROSSFADE,
+	SHIT_OPEN_STATS,
+	SHIT_MINI_MODE,
+	SHIT_LAN_SYNC,
+	SHIT_EXPORT_BAK,
+	SHIT_IMPORT_BAK,
+	SHIT_CHECK_UPDATE,
+};
+
+#define CROSSFADE_CHIP_COUNT	4
+static const int crossfade_values[CROSSFADE_CHIP_COUNT] = { 0, 600, 1500, 3000 };
+static const wchar_t *const crossfade_labels[CROSSFADE_CHIP_COUNT] = {
+	L"关闭", L"0.6秒", L"1.5秒", L"3.0秒",
 };
 
 struct settings_win_state {
@@ -1325,6 +1393,8 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_card_nowplay;
 	D2D1_RECT_F	rc_np_blur;
 	D2D1_RECT_F	rc_vinyl_spin;
+	D2D1_RECT_F	rc_audio_reactive;
+	D2D1_RECT_F	rc_desktop_lyrics;
 	D2D1_RECT_F	rc_ring_seg;
 
 	D2D1_RECT_F	rc_card_play;
@@ -1333,6 +1403,8 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_keep_screen;
 	D2D1_RECT_F	rc_tray;
 	D2D1_RECT_F	rc_hotkeys;
+	D2D1_RECT_F	rc_replay_gain;
+	D2D1_RECT_F	rc_crossfades[CROSSFADE_CHIP_COUNT];
 	D2D1_RECT_F	rc_sleeps[SLEEP_CHIP_COUNT];
 
 	D2D1_RECT_F	rc_card_lib;
@@ -1346,6 +1418,14 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_import_cookies;
 	D2D1_RECT_F	rc_clear_cookies;
 	D2D1_RECT_F	rc_update_ytdl;
+
+	D2D1_RECT_F	rc_card_eco;
+	D2D1_RECT_F	rc_open_stats;
+	D2D1_RECT_F	rc_mini_mode;
+	D2D1_RECT_F	rc_lan_sync;
+	D2D1_RECT_F	rc_export_bak;
+	D2D1_RECT_F	rc_import_bak;
+	D2D1_RECT_F	rc_check_update;
 
 	D2D1_RECT_F	rc_footer1;
 	D2D1_RECT_F	rc_footer2;
@@ -1422,25 +1502,37 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	y += 282.0f + 12.0f;
 
 	/* 卡片 2：全屏播放页与动效 */
-	s->rc_card_nowplay = win_d2d_rect(pad, y, cw, 184.0f);
+	s->rc_card_nowplay = win_d2d_rect(pad, y, cw, 280.0f);
 	s->rc_np_blur = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
 	s->rc_vinyl_spin = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
-	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 132.0f, 204.0f, 34.0f);
-	y += 184.0f + 12.0f;
+	s->rc_audio_reactive = win_d2d_rect(rx - 52.0f, y + 132.0f,
+					    52.0f, 32.0f);
+	s->rc_desktop_lyrics = win_d2d_rect(rx - 52.0f, y + 180.0f,
+					    52.0f, 32.0f);
+	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 228.0f, 204.0f, 34.0f);
+	y += 280.0f + 12.0f;
 
 	/* 卡片 3：播放体验与系统集成（倍速切换已移至全屏播放页） */
-	s->rc_card_play = win_d2d_rect(pad, y, cw, 342.0f);
+	s->rc_card_play = win_d2d_rect(pad, y, cw, 456.0f);
 	s->rc_autoplay = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
 	s->rc_remember = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
 	s->rc_keep_screen = win_d2d_rect(rx - 52.0f, y + 132.0f, 52.0f, 32.0f);
 	s->rc_tray = win_d2d_rect(rx - 52.0f, y + 180.0f, 52.0f, 32.0f);
 	s->rc_hotkeys = win_d2d_rect(rx - 52.0f, y + 228.0f, 52.0f, 32.0f);
+	s->rc_replay_gain = win_d2d_rect(rx - 52.0f, y + 276.0f, 52.0f, 32.0f);
+	chip_w = (inner_w - 8.0f * (CROSSFADE_CHIP_COUNT - 1)) /
+		 CROSSFADE_CHIP_COUNT;
+	for (i = 0; i < CROSSFADE_CHIP_COUNT; ++i) {
+		s->rc_crossfades[i] = win_d2d_rect(
+			tx + (float)i * (chip_w + 8.0f), y + 344.0f,
+			chip_w, 30.0f);
+	}
 	chip_w = (inner_w - 8.0f * (SLEEP_CHIP_COUNT - 1)) / SLEEP_CHIP_COUNT;
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
 		s->rc_sleeps[i] = win_d2d_rect(tx + (float)i * (chip_w + 8.0f),
-					       y + 298.0f, chip_w, 32.0f);
+					       y + 412.0f, chip_w, 32.0f);
 	}
-	y += 342.0f + 12.0f;
+	y += 456.0f + 12.0f;
 
 	/* 卡片 4：本地曲库与存储 */
 	s->rc_card_lib = win_d2d_rect(pad, y, cw, 244.0f);
@@ -1474,6 +1566,21 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 						    inner_w, 34.0f);
 	}
 	s->rc_update_ytdl = win_d2d_rect(tx, y + 84.0f, inner_w, 34.0f);
+	y += 134.0f + 12.0f;
+
+	/* 卡片 6：跨端生态、统计与维护 */
+	s->rc_card_eco = win_d2d_rect(pad, y, cw, 134.0f);
+	chip_w = (inner_w - 16.0f) / 3.0f;
+	s->rc_open_stats = win_d2d_rect(tx, y + 38.0f, chip_w, 34.0f);
+	s->rc_mini_mode = win_d2d_rect(tx + chip_w + 8.0f, y + 38.0f,
+				       chip_w, 34.0f);
+	s->rc_lan_sync = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f, y + 38.0f,
+				      chip_w, 34.0f);
+	s->rc_export_bak = win_d2d_rect(tx, y + 84.0f, chip_w, 34.0f);
+	s->rc_import_bak = win_d2d_rect(tx + chip_w + 8.0f, y + 84.0f,
+					chip_w, 34.0f);
+	s->rc_check_update = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f,
+					  y + 84.0f, chip_w, 34.0f);
 	y += 134.0f + 14.0f;
 
 	/* 底部 GPL-3.0-only 许可声明 */
@@ -1675,6 +1782,34 @@ static void swin_paint(struct settings_win_state *s)
 			   s->cfg->cover_vinyl_spin,
 			   s->hover == SHIT_VINYL_SPIN, &pal);
 
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"实时音频能量律动",
+		      win_d2d_rect(tx, s->rc_audio_reactive.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"按实时音轨能量包络驱动波浪振幅，零录音权限",
+		      win_d2d_rect(tx, s->rc_audio_reactive.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_audio_reactive, -sy),
+			   s->cfg->audio_reactive,
+			   s->hover == SHIT_AUDIO_REACTIVE, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"桌面悬浮歌词条",
+		      win_d2d_rect(tx, s->rc_desktop_lyrics.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"独立透明置顶双语歌词条，右键可锁定鼠标穿透",
+		      win_d2d_rect(tx, s->rc_desktop_lyrics.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_desktop_lyrics, -sy),
+			   s->cfg->desktop_lyrics,
+			   s->hover == SHIT_DESKTOP_LYRICS, &pal);
+
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"外圈进度环风格",
 		      win_d2d_rect(tx, s->rc_ring_seg.top - sy, 140.0f, 34.0f),
 		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -1757,6 +1892,34 @@ static void swin_paint(struct settings_win_state *s)
 			   shift_rect(s->rc_hotkeys, -sy),
 			   s->cfg->global_hotkeys,
 			   s->hover == SHIT_HOTKEYS, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"响度均衡 (ReplayGain)",
+		      win_d2d_rect(tx, s->rc_replay_gain.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"自动平滑不同平台视频导入曲目的音量差异",
+		      win_d2d_rect(tx, s->rc_replay_gain.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_replay_gain, -sy),
+			   s->cfg->replay_gain,
+			   s->hover == SHIT_REPLAY_GAIN, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"切歌柔和淡入淡出",
+		      win_d2d_rect(tx, s->rc_crossfades[0].top - sy - 24.0f,
+				   180.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	for (i = 0; i < CROSSFADE_CHIP_COUNT; ++i) {
+		bool sel = s->cfg->crossfade_ms == crossfade_values[i];
+
+		win_draw_pill_chip(s->rt, s->gfx, s->br,
+				   shift_rect(s->rc_crossfades[i], -sy),
+				   crossfade_labels[i], sel,
+				   s->hover == SHIT_CROSSFADE &&
+				   s->hover_idx == i, &pal);
+	}
 
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"睡眠定时关闭",
 		      win_d2d_rect(tx, s->rc_sleeps[0].top - sy - 24.0f,
@@ -1874,6 +2037,27 @@ static void swin_paint(struct settings_win_state *s)
 			   false, s->hover == SHIT_UPDATE_YTDL,
 			   !s->info.updating_ytdl);
 
+	/* 卡片 6：跨端生态、统计与维护 */
+	swin_draw_card(s, &pal, s->rc_card_eco, L"跨端生态、统计与维护", sy);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_open_stats, -sy),
+			   L"听歌足迹", true, s->hover == SHIT_OPEN_STATS,
+			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_mini_mode, -sy),
+			   L"迷你模式", false, s->hover == SHIT_MINI_MODE,
+			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_lan_sync, -sy),
+			   L"局域网同步", true, s->hover == SHIT_LAN_SYNC,
+			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_export_bak, -sy),
+			   L"导出备份", false, s->hover == SHIT_EXPORT_BAK,
+			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_import_bak, -sy),
+			   L"恢复备份", false, s->hover == SHIT_IMPORT_BAK,
+			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_check_update, -sy),
+			   L"检查更新", true, s->hover == SHIT_CHECK_UPDATE,
+			   true);
+
 	/* 底部 GPL-3.0-only 版权声明 */
 	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
 		      L"GPL-3.0-only授权许可证",
@@ -1938,6 +2122,10 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_NP_BLUR;
 	if (win_pt_in_rect(x, cy, s->rc_vinyl_spin))
 		return SHIT_VINYL_SPIN;
+	if (win_pt_in_rect(x, cy, s->rc_audio_reactive))
+		return SHIT_AUDIO_REACTIVE;
+	if (win_pt_in_rect(x, cy, s->rc_desktop_lyrics))
+		return SHIT_DESKTOP_LYRICS;
 	if (win_pt_in_rect(x, cy, s->rc_ring_seg)) {
 		float mx = (s->rc_ring_seg.left + s->rc_ring_seg.right) * 0.5f;
 
@@ -1953,6 +2141,15 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_TRAY;
 	if (win_pt_in_rect(x, cy, s->rc_hotkeys))
 		return SHIT_HOTKEYS;
+	if (win_pt_in_rect(x, cy, s->rc_replay_gain))
+		return SHIT_REPLAY_GAIN;
+	for (i = 0; i < CROSSFADE_CHIP_COUNT; ++i) {
+		if (win_pt_in_rect(x, cy, s->rc_crossfades[i])) {
+			if (out_idx)
+				*out_idx = i;
+			return SHIT_CROSSFADE;
+		}
+	}
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
 		if (win_pt_in_rect(x, cy, s->rc_sleeps[i])) {
 			if (out_idx)
@@ -1981,6 +2178,18 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_CLEAR_COOKIES;
 	if (!s->info.updating_ytdl && win_pt_in_rect(x, cy, s->rc_update_ytdl))
 		return SHIT_UPDATE_YTDL;
+	if (win_pt_in_rect(x, cy, s->rc_open_stats))
+		return SHIT_OPEN_STATS;
+	if (win_pt_in_rect(x, cy, s->rc_mini_mode))
+		return SHIT_MINI_MODE;
+	if (win_pt_in_rect(x, cy, s->rc_lan_sync))
+		return SHIT_LAN_SYNC;
+	if (win_pt_in_rect(x, cy, s->rc_export_bak))
+		return SHIT_EXPORT_BAK;
+	if (win_pt_in_rect(x, cy, s->rc_import_bak))
+		return SHIT_IMPORT_BAK;
+	if (win_pt_in_rect(x, cy, s->rc_check_update))
+		return SHIT_CHECK_UPDATE;
 	return SHIT_NONE;
 }
 
@@ -2175,6 +2384,76 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 	case SHIT_UPDATE_YTDL:
 		if (s->cbs.on_update_ytdl)
 			s->cbs.on_update_ytdl(s->cbs.ctx);
+		break;
+	case SHIT_AUDIO_REACTIVE:
+		s->cfg->audio_reactive = !s->cfg->audio_reactive;
+		if (s->cbs.on_audio_reactive_changed)
+			s->cbs.on_audio_reactive_changed(s->cfg->audio_reactive,
+							 s->cbs.ctx);
+		break;
+	case SHIT_DESKTOP_LYRICS:
+		s->cfg->desktop_lyrics = !s->cfg->desktop_lyrics;
+		if (s->cbs.on_desktop_lyrics_changed)
+			s->cbs.on_desktop_lyrics_changed(s->cfg->desktop_lyrics,
+							 s->cbs.ctx);
+		break;
+	case SHIT_REPLAY_GAIN:
+		s->cfg->replay_gain = !s->cfg->replay_gain;
+		if (s->cbs.on_replay_gain_changed)
+			s->cbs.on_replay_gain_changed(s->cfg->replay_gain,
+						       s->cbs.ctx);
+		break;
+	case SHIT_CROSSFADE:
+		if (idx >= 0 && idx < CROSSFADE_CHIP_COUNT) {
+			s->cfg->crossfade_ms = crossfade_values[idx];
+			if (s->cbs.on_crossfade_changed)
+				s->cbs.on_crossfade_changed(
+					crossfade_values[idx], s->cbs.ctx);
+		}
+		break;
+	case SHIT_OPEN_STATS:
+		if (s->cbs.on_open_stats) {
+			s->in_modal = true;
+			s->cbs.on_open_stats(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
+	case SHIT_MINI_MODE:
+		if (s->cbs.on_toggle_mini_mode)
+			s->cbs.on_toggle_mini_mode(s->cbs.ctx);
+		break;
+	case SHIT_LAN_SYNC:
+		if (s->cbs.on_open_lan_sync) {
+			s->in_modal = true;
+			s->cbs.on_open_lan_sync(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
+	case SHIT_EXPORT_BAK:
+		if (s->cbs.on_export_backup) {
+			s->in_modal = true;
+			s->cbs.on_export_backup(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
+	case SHIT_IMPORT_BAK:
+		if (s->cbs.on_import_backup) {
+			s->in_modal = true;
+			s->cbs.on_import_backup(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
+	case SHIT_CHECK_UPDATE:
+		if (s->cbs.on_check_update)
+			s->cbs.on_check_update(s->cbs.ctx);
 		break;
 	default:
 		return;

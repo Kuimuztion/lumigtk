@@ -38,6 +38,9 @@ struct win_queue_nav {
 	int			bag_cap;
 	wchar_t			*history[WIN_QUEUE_MAX_HISTORY];
 	int			hist_count;
+	wchar_t			**up_next;
+	int			up_next_count;
+	int			up_next_cap;
 };
 
 /*
@@ -91,5 +94,35 @@ int win_queue_next(struct win_queue_nav *q, bool natural_end);
  * 返回值: 目标曲目在 tracks 中的下标 [0, count)；曲库为空时返回 -1。
  */
 int win_queue_prev(struct win_queue_nav *q);
+
+/*
+ * win_queue_play_next - 将曲目插入待播队列队首（下一首优先播放）
+ */
+bool win_queue_play_next(struct win_queue_nav *q, const wchar_t *path);
+
+/*
+ * win_queue_enqueue - 将曲目追加到待播队列末尾
+ */
+bool win_queue_enqueue(struct win_queue_nav *q, const wchar_t *path);
+
+/*
+ * win_queue_up_next_count - 查询当前临时待播队列中的曲目数量
+ */
+int win_queue_up_next_count(const struct win_queue_nav *q);
+
+/*
+ * win_queue_up_next_get - 获取待播队列第 index 条路径（只读内部指针）
+ */
+const wchar_t *win_queue_up_next_get(const struct win_queue_nav *q, int index);
+
+/*
+ * win_queue_up_next_remove - 移除待播队列指定下标条目
+ */
+void win_queue_up_next_remove(struct win_queue_nav *q, int index);
+
+/*
+ * win_queue_up_next_clear - 清空待播队列
+ */
+void win_queue_up_next_clear(struct win_queue_nav *q);
 
 #endif /* LUMIGTK_WIN_QUEUE_H */

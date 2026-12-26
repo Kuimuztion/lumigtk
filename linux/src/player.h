@@ -31,5 +31,7 @@ void player_set_drag_mute(bool drag_mute);
 
 void player_set_speed(double speed);
 double player_get_speed(void);
+void player_set_gain_linear(double gain);
+void player_set_fade_factor(double factor);
 
 #endif /* LUMIGTK_PLAYER_H */

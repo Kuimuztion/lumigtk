@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumiGTK Linux v1.4.0 (GTK4 + GStreamer + Cairo)：
+ * LumiGTK Linux v1.4.1 (GTK4 + GStreamer + Cairo)：
  * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ 平滑页面过渡；
  * - 完整歌单体系、我的收藏、每曲圆形封面头像、实时搜索 (Ctrl+F)、纯随机洗牌队列；
  * - 全屏沉浸播放页（自底向上平滑滑入、大圆形唱片旋转封面 + M3 动态极坐标波浪环、
@@ -15,17 +15,22 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "audio_fx.h"
 #include "audio_opt.h"
+#include "backup.h"
 #include "common.h"
 #include "covers.h"
+#include "desktop_ext.h"
 #include "dialogs_gtk.h"
 #include "importer.h"
 #include "lyrics.h"
+#include "meta.h"
 #include "monet.h"
 #include "player.h"
 #include "playlists.h"
 #include "queue.h"
 #include "settings.h"
+#include "sync.h"
 #include "widgets.h"
 
 enum app_page {
@@ -73,6 +78,7 @@ struct app_state {
 	GtkWidget		*np_title;
 	GtkWidget		*np_fav_btn;
 	GtkWidget		*np_speed_btn;
+	GtkWidget		*np_queue_btn;
 	GtkWidget		*np_lyrics_btn;
 	GtkWidget		*np_scrubber;
 	GtkWidget		*np_pos_lbl;
@@ -125,6 +131,17 @@ struct app_state {
 	uint64_t		opt_bytes_saved;
 	int64_t			last_saved_pos_ns;
 	char			*status_text;
+	GtkApplication		*gapp;
+	bool			mini_mode;
+	char			**batch_urls;
+	int			batch_count;
+	int			batch_cursor;
+	double			fade_elapsed_ms;
+	bool			fade_active;
+	double			stat_accum_sec;
+	bool			stat_play_counted;
+	char			*stat_track_fname;
+	int64_t			last_tick_us;
 };
 
 static struct app_state app;
@@ -340,9 +357,19 @@ static void rebuild_lyrics_clickable(void)
 		return;
 
 	for (i = 0; i < app.lyrics.count; ++i) {
-		GtkWidget *lbl = gtk_label_new(app.lyrics.lines[i].text);
+		GtkWidget *lbl;
 		GtkGesture *clk = gtk_gesture_click_new();
 
+		if (app.lyrics.lines[i].trans && app.lyrics.lines[i].trans[0]) {
+			char *comb = g_strdup_printf(
+				"%s\n%s", app.lyrics.lines[i].text,
+				app.lyrics.lines[i].trans);
+
+			lbl = gtk_label_new(comb);
+			g_free(comb);
+		} else {
+			lbl = gtk_label_new(app.lyrics.lines[i].text);
+		}
 		gtk_widget_add_css_class(lbl, "np-lyric-line");
 		gtk_label_set_justify(GTK_LABEL(lbl), GTK_JUSTIFY_CENTER);
 		gtk_label_set_wrap(GTK_LABEL(lbl), TRUE);
@@ -518,6 +545,92 @@ static void persist_last_playback(double pos_sec)
 	settings_save(&app.cfg);
 }
 
+static void flush_listen_stats(void)
+{
+	if (app.stat_track_fname && app.stat_accum_sec >= 1.0) {
+		uint32_t sec = (uint32_t)app.stat_accum_sec;
+
+		meta_record_play(app.stat_track_fname, false, sec);
+		app.stat_accum_sec -= (double)sec;
+	}
+}
+
+static void on_audio_fx_ready_cb(const char *track_fname, float gain_db,
+				 bool has_gain, bool has_env, void *unused)
+{
+	char *cur_fn;
+
+	(void)unused;
+	if (app.closing || !app.window || !app.playing || !track_fname)
+		return;
+	cur_fn = fname_of_path(app.playing);
+	if (strcmp(cur_fn, track_fname) == 0) {
+		if (has_gain && app.cfg.replay_gain)
+			player_set_gain_linear(audio_fx_db_to_linear(gain_db));
+		if (has_env)
+			audio_fx_load_envelope(track_fname);
+	}
+	g_free(cur_fn);
+}
+
+static void apply_track_audio_fx(const char *path, const char *fn)
+{
+	float db = 0.0f;
+
+	if (!path || !fn) {
+		player_set_gain_linear(1.0);
+		audio_fx_clear_active_envelope();
+		return;
+	}
+	if (app.cfg.replay_gain && audio_fx_get_gain_db(fn, &db))
+		player_set_gain_linear(audio_fx_db_to_linear(db));
+	else
+		player_set_gain_linear(1.0);
+	if (!audio_fx_load_envelope(fn) || !audio_fx_get_gain_db(fn, &db))
+		audio_fx_analyze_async(path, fn, on_audio_fx_ready_cb, NULL);
+}
+
+static void sync_float_lyrics_now(int64_t pos_ns)
+{
+	const char *pm = "LumiGTK";
+	const char *tr = "";
+	char *title_tmp = NULL;
+
+	if (!float_lyrics_is_visible())
+		return;
+	if (app.playing) {
+		title_tmp = title_of_path(app.playing);
+		pm = title_tmp;
+		if (app.lyrics.count > 0 && pos_ns >= 0) {
+			int li = lyrics_active_index(&app.lyrics,
+						     pos_ns / 1000000LL);
+
+			if (li >= 0 && li < app.lyrics.count) {
+				pm = app.lyrics.lines[li].text;
+				tr = app.lyrics.lines[li].trans
+				     ? app.lyrics.lines[li].trans : "";
+			}
+		}
+	}
+	float_lyrics_update(pm, tr, app.np_open ? &app.np_pal : &app.pal);
+	g_free(title_tmp);
+}
+
+static void update_queue_btn_label(void)
+{
+	int qcnt;
+	char buf[32];
+
+	if (!app.np_queue_btn)
+		return;
+	qcnt = queue_up_next_count(&app.queue);
+	if (qcnt > 0)
+		g_snprintf(buf, sizeof(buf), "待播(%d)", qcnt);
+	else
+		g_snprintf(buf, sizeof(buf), "待播");
+	gtk_button_set_label(GTK_BUTTON(app.np_queue_btn), buf);
+}
+
 static void play_track_path(const char *path, int64_t start_ns, bool paused)
 {
 	char *title;
@@ -526,7 +639,18 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 
 	if (!path || !*path)
 		return;
+	flush_listen_stats();
+	if (!paused && app.cfg.crossfade_ms > 0) {
+		app.fade_active = true;
+		app.fade_elapsed_ms = 0.0;
+		player_set_fade_factor(0.05);
+	} else {
+		app.fade_active = false;
+		player_set_fade_factor(1.0);
+	}
 	if (!player_open_at(path, start_ns, paused)) {
+		app.fade_active = false;
+		player_set_fade_factor(1.0);
 		set_status("无法播放该文件");
 		return;
 	}
@@ -534,9 +658,16 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	app.playing = g_strdup(path);
 	audio_opt_set_playing(app.playing);
 	queue_on_selected(&app.queue, app.playing);
+	update_queue_btn_label();
 
 	title = title_of_path(app.playing);
 	fn = fname_of_path(app.playing);
+	g_free(app.stat_track_fname);
+	app.stat_track_fname = g_strdup(fn);
+	app.stat_accum_sec = 0.0;
+	app.stat_play_counted = false;
+	app.last_tick_us = g_get_monotonic_time();
+
 	gtk_label_set_text(GTK_LABEL(app.bot_title), title);
 	gtk_label_set_text(GTK_LABEL(app.np_title), title);
 	g_free(title);
@@ -549,6 +680,8 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	app.last_lyric_idx = -2;
 	app.last_bot_lyric_idx = -2;
 	rebuild_lyrics_clickable();
+	apply_track_audio_fx(app.playing, fn);
+	sync_float_lyrics_now(start_ns);
 	g_free(fn);
 
 	/* 封面内嵌提取、柔焦底图与 Monet 取色全部异步化，切歌零主线程卡顿 */
@@ -760,6 +893,11 @@ static gboolean on_progress_tick(gpointer unused)
 				     playing && !app.np_open,
 				     app.playing && dur > 0);
 	if (app.np_open) {
+		double en = (playing && app.cfg.audio_reactive && pos >= 0)
+			    ? audio_fx_sample_energy(pos / 1000000LL) : 0.0;
+
+		lumi_polar_ring_set_energy(app.np_polar, en,
+					   app.cfg.audio_reactive);
 		lumi_wavy_scrubber_set_state(app.np_scrubber, frac, playing,
 					     app.playing && dur > 0);
 		lumi_polar_ring_set_state(app.np_polar, frac, playing,
@@ -773,20 +911,48 @@ static gboolean on_progress_tick(gpointer unused)
 					  app.cfg.cover_vinyl_spin);
 	}
 
+	if (playing) {
+		int64_t now_us = g_get_monotonic_time();
+		double dt = app.last_tick_us > 0
+			    ? (double)(now_us - app.last_tick_us) / 1e6 : 0.12;
+
+		app.last_tick_us = now_us;
+		if (dt < 0.0 || dt > 1.0)
+			dt = 0.12;
+		if (app.fade_active && app.cfg.crossfade_ms > 0) {
+			double f;
+
+			app.fade_elapsed_ms += dt * 1000.0;
+			f = app.fade_elapsed_ms / (double)app.cfg.crossfade_ms;
+			if (f >= 1.0) {
+				f = 1.0;
+				app.fade_active = false;
+			}
+			player_set_fade_factor(f);
+		}
+		if (app.stat_track_fname) {
+			app.stat_accum_sec += dt;
+			if (!app.stat_play_counted &&
+			    app.stat_accum_sec >= 15.0) {
+				app.stat_play_counted = true;
+				meta_record_play(app.stat_track_fname, true, 15);
+				app.stat_accum_sec -= 15.0;
+			}
+		}
+	}
+
 	if (app.lyrics.count > 0 && pos >= 0) {
 		int idx = lyrics_active_index(&app.lyrics, pos / 1000000LL);
 
 		highlight_active_lyric(idx);
 		if (idx != app.last_bot_lyric_idx &&
 		    idx >= 0 && idx < app.lyrics.count) {
-			char lbuf[300];
-
 			app.last_bot_lyric_idx = idx;
-			g_snprintf(lbuf, sizeof(lbuf), "♪ %s",
-				   app.lyrics.lines[idx].text);
-			gtk_label_set_text(GTK_LABEL(app.bot_sub), lbuf);
+			gtk_label_set_text(GTK_LABEL(app.bot_sub),
+					   app.lyrics.lines[idx].text);
 		}
 	}
+	sync_float_lyrics_now(pos);
 
 	if (playing && pos > 0 &&
 	    llabs(pos - app.last_saved_pos_ns) >= 5000000000LL) {
@@ -1248,6 +1414,8 @@ static void do_rename_track_cb(const char *raw, void *p)
 			}
 			if (g_rename(old_path, new_path) == 0) {
 				audio_opt_rename_record(old_fn, new_fn);
+				audio_fx_on_rename(old_fn, new_fn);
+				meta_on_rename(old_fn, new_fn);
 				covers_on_rename(old_fn, new_fn);
 				lyrics_on_rename(old_fn, new_fn);
 				playlists_on_track_rename(&app.playlists,
@@ -1285,6 +1453,8 @@ static void do_delete_track_cb(void *p)
 	}
 	if (g_unlink(path) == 0) {
 		audio_opt_remove_record(fn);
+		audio_fx_on_delete(fn);
+		meta_on_delete(fn);
 		covers_on_delete(fn);
 		lyrics_on_delete(fn);
 		playlists_on_track_delete(&app.playlists, fn);
@@ -1353,6 +1523,69 @@ static void on_add_to_pl_item(GtkWidget *btn, gpointer p)
 	g_free(fn);
 	if (pop)
 		gtk_popover_popdown(GTK_POPOVER(pop));
+}
+
+static void do_edit_tags_cb(const char *raw, void *p)
+{
+	char *fn = p;
+
+	if (!fn)
+		return;
+	meta_set_tags(fn, raw ? raw : "");
+	rebuild_current_view();
+	set_status((raw && *raw) ? "已更新曲目标签（搜索框输入 #标签名 筛选）"
+				 : "已清除曲目标签");
+}
+
+static void on_trim_done_cb(bool ok, const char *track_fname,
+			    const char *message, void *unused)
+{
+	(void)track_fname;
+	(void)unused;
+	if (app.closing || !app.window)
+		return;
+	if (ok) {
+		scan_library();
+		rebuild_current_view();
+	}
+	set_status(message ? message : "裁剪完成");
+}
+
+static void do_trim_track_cb(const char *raw, void *p)
+{
+	char *path = p;
+	char *fn;
+	const char *dash;
+	char *s_str;
+	double st, ed;
+
+	if (!path || !raw || !*raw)
+		return;
+	dash = strchr(raw, '-');
+	if (!dash) {
+		set_status("格式无效：请输入 起-止，例如 0:05-3:40");
+		return;
+	}
+	s_str = g_strndup(raw, (gsize)(dash - raw));
+	st = parse_trim_seconds(s_str);
+	ed = parse_trim_seconds(dash + 1);
+	g_free(s_str);
+	if (st < 0.0 || ed <= st + 0.5) {
+		set_status("裁剪起止时间无效（结束须大于起始 0.5 秒以上）");
+		return;
+	}
+	if (app.playing && strcmp(app.playing, path) == 0) {
+		player_stop();
+		audio_opt_set_playing(NULL);
+		g_clear_pointer(&app.playing, g_free);
+		update_play_buttons();
+	}
+	fn = fname_of_path(path);
+	if (audio_fx_trim_async(path, fn, st, ed, on_trim_done_cb, NULL))
+		set_status("正在毫秒级无损裁剪音频…");
+	else
+		set_status("无法启动无损裁剪线程");
+	g_free(fn);
 }
 
 static void on_track_menu_action(GtkWidget *btn, gpointer p)
@@ -1486,6 +1719,36 @@ static void on_track_menu_action(GtkWidget *btn, gpointer p)
 						 g_strdup(path_owned), g_free);
 		}
 		break;
+	case 13: /* 下一首播放 */
+		if (queue_play_next(&app.queue, path_owned)) {
+			update_queue_btn_label();
+			set_status("已插入为下一首播放");
+		}
+		break;
+	case 14: /* 加入待播队列 */
+		if (queue_enqueue(&app.queue, path_owned)) {
+			update_queue_btn_label();
+			set_status("已添加到待播队列末尾");
+		}
+		break;
+	case 15: /* 编辑标签 */
+		{
+			char *cur = meta_get_tags(fn);
+
+			lumi_open_name_dialog(
+				GTK_WINDOW(app.window), "编辑标签",
+				cur ? cur : "", "逗号分隔，如：鸣潮,纯音乐",
+				"保存", do_edit_tags_cb, g_strdup(fn), g_free);
+			g_free(cur);
+		}
+		break;
+	case 16: /* 无损裁剪片头/片尾 */
+		lumi_open_name_dialog(
+			GTK_WINDOW(app.window), "无损裁剪片头/片尾",
+			"0:00-3:00", "格式 分:秒-分:秒（如 0:05-3:40）",
+			"开始裁剪", do_trim_track_cb, g_strdup(path_owned),
+			g_free);
+		break;
 	default:
 		break;
 	}
@@ -1549,10 +1812,14 @@ static void open_track_popover(GtkWidget *anchor, const char *path,
 	if (pl_id)
 		add_menu_btn(box, "从当前歌单移除", 6, c, false);
 	add_menu_btn(box, fav ? "取消收藏" : "添加到收藏", 1, c, false);
+	add_menu_btn(box, "下一首播放", 13, c, false);
+	add_menu_btn(box, "加入待播队列", 14, c, false);
 	add_menu_btn(box, "更换封面", 2, c, false);
 	add_menu_btn(box, "恢复默认封面", 3, c, false);
 	add_menu_btn(box, "导入歌词 (.lrc)", 4, c, false);
 	add_menu_btn(box, "尝试匹配在线歌词", 5, c, false);
+	add_menu_btn(box, "编辑标签 (#标签)", 15, c, false);
+	add_menu_btn(box, "无损裁剪片头/片尾", 16, c, false);
 	add_menu_btn(box, "重命名曲目", 7, c, false);
 	add_menu_btn(box, "导出音频文件", 8, c, false);
 	add_menu_btn(box, "打开所在目录", 9, c, false);
@@ -2365,10 +2632,18 @@ static GPtrArray *filter_tracks_by_query(GPtrArray *src, const char *raw_q)
 
 		if (*q) {
 			char *t = title_of_path(p);
+			char *fn = fname_of_path(p);
 			char *low = g_utf8_strdown(t, -1);
-			bool hit = strstr(low, q) != NULL;
+			bool hit;
+
+			if (q[0] == '#' && q[1])
+				hit = meta_track_has_tag(fn, q + 1);
+			else
+				hit = strstr(low, q) != NULL ||
+				      meta_track_has_tag(fn, q);
 
 			g_free(low);
+			g_free(fn);
 			g_free(t);
 			if (!hit)
 				continue;
@@ -2493,6 +2768,34 @@ static void set_import_btn_state(bool importing)
 	}
 }
 
+static void clear_batch_queue(void)
+{
+	importer_free_urls(app.batch_urls, app.batch_count);
+	app.batch_urls = NULL;
+	app.batch_count = 0;
+	app.batch_cursor = 0;
+}
+
+static void on_import_done_cb(bool ok, const char *msg, const char *audio_path,
+			      void *unused);
+
+static void start_next_batch_url(void)
+{
+	char msg[128];
+
+	if (app.importing || app.batch_cursor >= app.batch_count)
+		return;
+	g_snprintf(msg, sizeof(msg), "批量导入中 (%d/%d)...",
+		   app.batch_cursor + 1, app.batch_count);
+	set_status(msg);
+	app.importing = true;
+	set_import_btn_state(true);
+	gtk_widget_set_visible(app.bot_imp_bar, TRUE);
+	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bot_imp_bar), 0.02);
+	importer_start_ex(app.batch_urls[app.batch_cursor++], -1.0, -1.0,
+			  on_import_progress_cb, on_import_done_cb, NULL);
+}
+
 static void on_import_done_cb(bool ok, const char *msg, const char *audio_path,
 			      void *unused)
 {
@@ -2503,20 +2806,26 @@ static void on_import_done_cb(bool ok, const char *msg, const char *audio_path,
 	gtk_widget_set_visible(app.bot_imp_bar, FALSE);
 	set_status(msg);
 	trigger_stats_scan_async(true);
-	if (!ok)
-		return;
-	scan_library();
-	rebuild_current_view();
-	if (app.cfg.autoplay_import && audio_path && *audio_path) {
-		sync_queue_to_library();
-		play_track_path(audio_path, 0, false);
+	if (ok) {
+		scan_library();
+		rebuild_current_view();
+		if (app.cfg.autoplay_import && audio_path && *audio_path &&
+		    app.batch_cursor >= app.batch_count) {
+			sync_queue_to_library();
+			play_track_path(audio_path, 0, false);
+		}
 	}
+	if (app.batch_cursor < app.batch_count)
+		start_next_batch_url();
+	else
+		clear_batch_queue();
 }
 
 static void on_import_url_dialog(const char *raw, double s, double e,
 				 void *unused)
 {
-	char *url;
+	char **urls = NULL;
+	int cnt = 0;
 
 	if (app.importing) {
 		set_status("已有导入任务在进行中");
@@ -2526,18 +2835,37 @@ static void on_import_url_dialog(const char *raw, double s, double e,
 		set_status("裁剪结束时间必须大于开始时间");
 		return;
 	}
-	url = importer_extract_url(raw ? raw : "");
-	if (!url) {
-		set_status("未找到受支持的链接（B 站 / 抖音 / 快手）");
+	urls = importer_extract_all_urls(raw ? raw : "", &cnt);
+	if (cnt == 0) {
+		set_status("未找到受支持的链接（B站 / 抖音 / 快手 / YouTube / TikTok）");
 		return;
 	}
-	app.importing = true;
-	set_import_btn_state(true);
-	gtk_widget_set_visible(app.bot_imp_bar, TRUE);
-	gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(app.bot_imp_bar), 0.02);
-	importer_start_ex(url, s, e, on_import_progress_cb, on_import_done_cb,
-			  NULL);
-	g_free(url);
+	if (cnt == 1 && s < 0.0 && e < 0.0) {
+		int exp_cnt = 0;
+		char **exp = importer_expand_playlist(urls[0], &exp_cnt);
+
+		if (exp && exp_cnt > 1) {
+			importer_free_urls(urls, cnt);
+			urls = exp;
+			cnt = exp_cnt;
+		}
+	}
+	if (cnt == 1) {
+		app.importing = true;
+		set_import_btn_state(true);
+		gtk_widget_set_visible(app.bot_imp_bar, TRUE);
+		gtk_progress_bar_set_fraction(
+			GTK_PROGRESS_BAR(app.bot_imp_bar), 0.02);
+		importer_start_ex(urls[0], s, e, on_import_progress_cb,
+				  on_import_done_cb, NULL);
+		importer_free_urls(urls, cnt);
+		return;
+	}
+	clear_batch_queue();
+	app.batch_urls = urls;
+	app.batch_count = cnt;
+	app.batch_cursor = 0;
+	start_next_batch_url();
 }
 
 struct local_import_job {
@@ -2687,6 +3015,7 @@ static void on_import_local_from_dlg(void *unused)
 static void on_open_import_clicked(GtkWidget *w, gpointer u)
 {
 	if (app.importing) {
+		clear_batch_queue();
 		importer_cancel();
 		set_status("正在取消导入…");
 		return;
@@ -3002,6 +3331,310 @@ static void cb_query_info(struct settings_view_info *out, void *u)
 	g_free(ck);
 }
 
+static void show_info_dialog(GtkWindow *parent, const char *title,
+			     const char *detail)
+{
+	GtkAlertDialog *dlg = gtk_alert_dialog_new("%s", title);
+
+	gtk_alert_dialog_set_detail(dlg, detail ? detail : "");
+	gtk_alert_dialog_show(dlg, parent ? parent : GTK_WINDOW(app.window));
+	g_object_unref(dlg);
+}
+
+static void cb_replay_gain_toggle(bool enabled, void *u)
+{
+	(void)u;
+	app.cfg.replay_gain = enabled;
+	settings_save(&app.cfg);
+	if (app.playing) {
+		char *fn = fname_of_path(app.playing);
+
+		apply_track_audio_fx(app.playing, fn);
+		g_free(fn);
+	}
+	set_status(enabled ? "已开启响度均衡 (ReplayGain)" : "已关闭响度均衡");
+}
+
+static void cb_audio_reactive_toggle(bool enabled, void *u)
+{
+	(void)u;
+	app.cfg.audio_reactive = enabled;
+	settings_save(&app.cfg);
+	set_status(enabled ? "已开启实时音频能量律动" : "已切回平滑正弦波浪");
+}
+
+static void cb_crossfade_changed(int ms, void *u)
+{
+	char msg[64];
+
+	(void)u;
+	app.cfg.crossfade_ms = ms;
+	settings_save(&app.cfg);
+	if (ms <= 0)
+		set_status("已关闭切歌淡入淡出");
+	else {
+		g_snprintf(msg, sizeof(msg), "切歌柔和淡入已设为 %.1f 秒",
+			   (double)ms / 1000.0);
+		set_status(msg);
+	}
+}
+
+static void cb_desktop_lyrics_toggle(bool enabled, void *u)
+{
+	(void)u;
+	app.cfg.desktop_lyrics = enabled;
+	settings_save(&app.cfg);
+	float_lyrics_show(app.gapp, enabled);
+	if (enabled)
+		sync_float_lyrics_now(player_position());
+	set_status(enabled ? "已开启桌面悬浮歌词条" : "已隐藏桌面悬浮歌词条");
+}
+
+static void cb_toggle_mini_mode(void *u)
+{
+	(void)u;
+	app.mini_mode = !app.mini_mode;
+	if (app.mini_mode) {
+		close_now_playing();
+		gtk_widget_set_visible(app.page_stack, FALSE);
+		gtk_window_set_default_size(GTK_WINDOW(app.window), 460, 190);
+		set_status("已切换迷你模式（再次点击还原）");
+	} else {
+		gtk_widget_set_visible(app.page_stack, TRUE);
+		gtk_window_set_default_size(GTK_WINDOW(app.window), 960, 680);
+		set_status("已还原标准窗口模式");
+	}
+}
+
+static void cb_open_stats(GtkWindow *parent, void *u)
+{
+	struct stats_summary st;
+	GString *s;
+	int i;
+
+	(void)u;
+	flush_listen_stats();
+	meta_get_summary(&st);
+	s = g_string_new("");
+	g_string_append_printf(
+		s,
+		"纯本地听歌足迹（零数据上传）\n\n"
+		"累计有效播放：%llu 次\n"
+		"累计聆听时长：%llu 分钟 (%llu 秒)\n"
+		"已记录曲目数：%d 首\n",
+		(unsigned long long)st.total_plays,
+		(unsigned long long)(st.total_listen_sec / 60ULL),
+		(unsigned long long)st.total_listen_sec,
+		st.tracked_songs);
+	if (st.top_count > 0) {
+		g_string_append_printf(s, "\n最常听 Top %d：\n", st.top_count);
+		for (i = 0; i < st.top_count; ++i) {
+			char *t = title_of_path(st.top[i].fname);
+
+			g_string_append_printf(
+				s, "%d. %s — %u 次 (%llu 分)\n", i + 1, t,
+				st.top[i].play_count,
+				(unsigned long long)(st.top[i].listen_sec /
+						     60ULL));
+			g_free(t);
+		}
+	}
+	show_info_dialog(parent, "LumiGTK 本地听歌足迹", s->str);
+	g_string_free(s, TRUE);
+	meta_free_summary(&st);
+}
+
+static void on_sync_pull_done(bool ok, int na, int nc, int nl,
+			      const char *msg, void *u)
+{
+	(void)na;
+	(void)nc;
+	(void)nl;
+	(void)u;
+	if (app.closing || !app.window)
+		return;
+	if (ok) {
+		lumi_avatar_cache_clear();
+		scan_library();
+		rebuild_current_view();
+	}
+	set_status(msg ? msg : "局域网同步结束");
+	show_info_dialog(GTK_WINDOW(app.window), "局域网同步", msg);
+}
+
+static void do_lan_pull_input_cb(const char *raw, void *u)
+{
+	gchar **parts;
+
+	(void)u;
+	if (!raw || !*raw)
+		return;
+	parts = g_strsplit(raw, " ", 2);
+	if (g_strv_length(parts) == 2) {
+		char *hp = g_strstrip(parts[0]);
+		char *pin = g_strstrip(parts[1]);
+
+		if (sync_pull_async(hp, pin, on_sync_pull_done, NULL))
+			set_status("正在从局域网设备增量同步…");
+		else
+			set_status("格式无效（须为 局域网IP:端口 6位配对码）");
+	} else {
+		set_status("格式无效：请输入“IP:端口 6位配对码”（空格分隔）");
+	}
+	g_strfreev(parts);
+}
+
+static void cb_open_lan_sync(GtkWindow *parent, void *u)
+{
+	struct sync_server_info info;
+	char msg[512];
+
+	(void)u;
+	sync_server_status(&info);
+	if (info.running) {
+		sync_server_stop();
+		set_status("已停止局域网同步服务");
+		show_info_dialog(parent, "局域网同步",
+				 "已停止本机 LumiSync 局域网同步服务。");
+		return;
+	}
+	if (sync_server_start(&info)) {
+		g_snprintf(
+			msg, sizeof(msg),
+			"本机已共享 %s | 配对码 %s — 输入“对方IP:端口 6位PIN”拉取",
+			info.endpoint, info.pin);
+		set_status(msg);
+		lumi_open_name_dialog(parent, "局域网同步（本机已开启共享）",
+				      "", msg, "开始拉取",
+				      do_lan_pull_input_cb, NULL, NULL);
+	}
+}
+
+static void on_export_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
+{
+	GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
+	char err[256] = { 0 };
+	int cnt = 0;
+
+	(void)u;
+	g_object_unref(src);
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		return;
+	}
+	{
+		char *p = g_file_get_path(f);
+
+		flush_listen_stats();
+		settings_save(&app.cfg);
+		if (p && backup_export(p, true, &cnt, err, sizeof(err))) {
+			char m[128];
+
+			g_snprintf(m, sizeof(m),
+				   "迁移包导出成功（共打包 %d 个文件）", cnt);
+			set_status(m);
+		} else {
+			set_status(err[0] ? err : "导出迁移包失败");
+		}
+		g_free(p);
+	}
+	g_object_unref(f);
+}
+
+static void cb_export_backup(GtkWindow *parent, void *u)
+{
+	GtkFileDialog *fd = gtk_file_dialog_new();
+
+	(void)u;
+	gtk_file_dialog_set_title(fd, "导出 LumiGTK 迁移备份包 (.lumibak)");
+	gtk_file_dialog_set_initial_name(fd, "LumiGTK-backup.lumibak");
+	gtk_file_dialog_save(fd, parent, app.win_cancel, on_export_bak_chosen,
+			     NULL);
+}
+
+static void on_import_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
+{
+	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
+	char err[256] = { 0 };
+	int cnt = 0;
+
+	(void)u;
+	g_object_unref(src);
+	if (!f || app.closing || !app.window) {
+		if (f)
+			g_object_unref(f);
+		return;
+	}
+	{
+		char *p = g_file_get_path(f);
+
+		if (p && backup_import(p, &cnt, err, sizeof(err))) {
+			char m[128];
+
+			settings_free(&app.cfg);
+			settings_load(&app.cfg);
+			playlists_free(&app.playlists);
+			playlists_load(&app.playlists);
+			favorites_free(&app.favorites);
+			favorites_load(&app.favorites);
+			lumi_avatar_cache_clear();
+			scan_library();
+			apply_theme_and_backdrop();
+			rebuild_current_view();
+			g_snprintf(m, sizeof(m),
+				   "迁移包恢复成功（共恢复 %d 个文件）", cnt);
+			set_status(m);
+		} else {
+			set_status(err[0] ? err : "恢复迁移包失败");
+		}
+		g_free(p);
+	}
+	g_object_unref(f);
+}
+
+static void cb_import_backup(GtkWindow *parent, void *u)
+{
+	GtkFileDialog *fd = gtk_file_dialog_new();
+
+	(void)u;
+	gtk_file_dialog_set_title(fd, "恢复 LumiGTK 迁移备份包 (.lumibak)");
+	gtk_file_dialog_open(fd, parent, app.win_cancel, on_import_bak_chosen,
+			     NULL);
+}
+
+static void on_update_check_done_cb(bool ok, bool has_update,
+				    const char *latest_ver,
+				    const char *summary,
+				    const char *download_url, void *u)
+{
+	char detail[512];
+
+	(void)ok;
+	(void)latest_ver;
+	(void)u;
+	if (app.closing || !app.window)
+		return;
+	set_status(summary ? summary : "检查更新完成");
+	if (has_update)
+		g_snprintf(detail, sizeof(detail), "%s\n\n官方直链：%s",
+			   summary, download_url);
+	else
+		g_snprintf(detail, sizeof(detail), "%s", summary);
+	show_info_dialog(GTK_WINDOW(app.window),
+			 has_update ? "发现 LumiGTK 新版本" : "检查更新",
+			 detail);
+}
+
+static void cb_check_update(void *u)
+{
+	(void)u;
+	if (update_check_async(on_update_check_done_cb, NULL))
+		set_status("正在连接官方服务器检查更新…");
+	else
+		set_status("无法启动更新检查线程");
+}
+
 static void open_settings_dialog(void)
 {
 	static const struct settings_callbacks cbs = {
@@ -3017,6 +3650,16 @@ static void open_settings_dialog(void)
 		.on_import_cookies = cb_import_cookies,
 		.on_clear_cookies = cb_clear_cookies,
 		.on_update_ytdl = cb_update_ytdl,
+		.on_replay_gain_toggle = cb_replay_gain_toggle,
+		.on_audio_reactive_toggle = cb_audio_reactive_toggle,
+		.on_crossfade_changed = cb_crossfade_changed,
+		.on_desktop_lyrics_toggle = cb_desktop_lyrics_toggle,
+		.on_toggle_mini_mode = cb_toggle_mini_mode,
+		.on_open_stats = cb_open_stats,
+		.on_open_lan_sync = cb_open_lan_sync,
+		.on_export_backup = cb_export_backup,
+		.on_import_backup = cb_import_backup,
+		.on_check_update = cb_check_update,
 		.on_query_info = cb_query_info,
 	};
 
@@ -3074,7 +3717,85 @@ static void on_np_lyrics_act(GtkWidget *btn, gpointer p)
 			set_status("已清除托管歌词");
 		}
 		g_free(fn);
+	} else if (act == 5 || act == 6 || act == 7) {
+		int delta = act == 5 ? -500 : (act == 6 ? 500 : 0);
+		int new_off = 0;
+		char *fn = fname_of_path(app.playing);
+
+		if (lyrics_shift_offset(app.playing, fn, delta, &new_off)) {
+			char m[96];
+
+			lyrics_load(app.playing, fn, &app.lyrics);
+			rebuild_lyrics_clickable();
+			g_snprintf(m, sizeof(m), "歌词时间偏移已设为 %+.1fs",
+				   (double)new_off / 1000.0);
+			set_status(m);
+		}
+		g_free(fn);
+	} else if (act == 8) {
+		cb_desktop_lyrics_toggle(!app.cfg.desktop_lyrics, NULL);
 	}
+}
+
+static void on_queue_item_remove(GtkWidget *btn, gpointer p)
+{
+	int idx = GPOINTER_TO_INT(p);
+	GtkWidget *pop = gtk_widget_get_ancestor(btn, GTK_TYPE_POPOVER);
+
+	if (pop)
+		gtk_popover_popdown(GTK_POPOVER(pop));
+	if (idx < 0) {
+		queue_up_next_clear(&app.queue);
+		set_status("已清空待播队列");
+	} else {
+		queue_up_next_remove(&app.queue, idx);
+		set_status("已从待播队列移出");
+	}
+	update_queue_btn_label();
+}
+
+static void open_queue_popover(GtkWidget *anchor, gpointer u)
+{
+	int cnt = queue_up_next_count(&app.queue);
+	GtkWidget *pop;
+	GtkWidget *box;
+	int i;
+
+	(void)u;
+	if (cnt <= 0) {
+		set_status("待播队列为空（可在曲目三点菜单选择“下一首播放”）");
+		return;
+	}
+	pop = gtk_popover_new();
+	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+	for (i = 0; i < cnt && i < 20; ++i) {
+		const char *path = queue_up_next_get(&app.queue, i);
+		char *t = path ? title_of_path(path) : g_strdup("未知曲目");
+		char lb[160];
+		GtkWidget *b;
+
+		g_snprintf(lb, sizeof(lb), "%d. %s（点击移出）", i + 1, t);
+		b = gtk_button_new_with_label(lb);
+		gtk_widget_add_css_class(b, "menu-item");
+		g_signal_connect(b, "clicked", G_CALLBACK(on_queue_item_remove),
+				 GINT_TO_POINTER(i));
+		gtk_box_append(GTK_BOX(box), b);
+		g_free(t);
+	}
+	{
+		GtkWidget *clr = gtk_button_new_with_label("清空全部待播队列");
+
+		gtk_widget_add_css_class(clr, "menu-item");
+		gtk_widget_add_css_class(clr, "danger");
+		g_signal_connect(clr, "clicked",
+				 G_CALLBACK(on_queue_item_remove),
+				 GINT_TO_POINTER(-1));
+		gtk_box_append(GTK_BOX(box), clr);
+	}
+	gtk_popover_set_child(GTK_POPOVER(pop), box);
+	gtk_widget_set_parent(pop, anchor);
+	g_signal_connect(pop, "closed", G_CALLBACK(gtk_widget_unparent), NULL);
+	gtk_popover_popup(GTK_POPOVER(pop));
 }
 
 static void open_lyrics_popover(GtkWidget *anchor, gpointer u)
@@ -3105,13 +3826,42 @@ static void open_lyrics_popover(GtkWidget *anchor, gpointer u)
 		gtk_box_append(GTK_BOX(box), b3);
 	}
 	if (app.lyrics.count > 0) {
+		char off_lbl[48];
+		GtkWidget *bm = gtk_button_new_with_label("歌词延后 -0.5s");
+		GtkWidget *bp = gtk_button_new_with_label("歌词提前 +0.5s");
+		GtkWidget *br;
 		GtkWidget *b4 = gtk_button_new_with_label("清除托管歌词");
 
+		g_snprintf(off_lbl, sizeof(off_lbl), "归零偏移 (%+.1fs)",
+			   (double)app.lyrics.offset_ms / 1000.0);
+		br = gtk_button_new_with_label(off_lbl);
+		gtk_widget_add_css_class(bm, "menu-item");
+		gtk_widget_add_css_class(bp, "menu-item");
+		gtk_widget_add_css_class(br, "menu-item");
 		gtk_widget_add_css_class(b4, "menu-item");
 		gtk_widget_add_css_class(b4, "danger");
+		g_signal_connect(bm, "clicked", G_CALLBACK(on_np_lyrics_act),
+				 GINT_TO_POINTER(5));
+		g_signal_connect(bp, "clicked", G_CALLBACK(on_np_lyrics_act),
+				 GINT_TO_POINTER(6));
+		g_signal_connect(br, "clicked", G_CALLBACK(on_np_lyrics_act),
+				 GINT_TO_POINTER(7));
 		g_signal_connect(b4, "clicked", G_CALLBACK(on_np_lyrics_act),
 				 GINT_TO_POINTER(4));
+		gtk_box_append(GTK_BOX(box), bp);
+		gtk_box_append(GTK_BOX(box), bm);
+		gtk_box_append(GTK_BOX(box), br);
 		gtk_box_append(GTK_BOX(box), b4);
+	}
+	{
+		GtkWidget *bf = gtk_button_new_with_label(
+			app.cfg.desktop_lyrics ? "隐藏桌面悬浮歌词"
+					       : "开启桌面悬浮歌词");
+
+		gtk_widget_add_css_class(bf, "menu-item");
+		g_signal_connect(bf, "clicked", G_CALLBACK(on_np_lyrics_act),
+				 GINT_TO_POINTER(8));
+		gtk_box_append(GTK_BOX(box), bf);
 	}
 	gtk_popover_set_child(GTK_POPOVER(pop), box);
 	gtk_widget_set_parent(pop, anchor);
@@ -3406,13 +4156,17 @@ static GtkWidget *build_now_playing_shell(void)
 	gtk_widget_set_hexpand(app.np_title, TRUE);
 
 	app.np_fav_btn = gtk_button_new_with_label("♡");
+	app.np_queue_btn = gtk_button_new_with_label("待播");
 	app.np_speed_btn = gtk_button_new_with_label("倍速 1x");
 	app.np_lyrics_btn = gtk_button_new_with_label("歌词");
 	gtk_widget_add_css_class(app.np_fav_btn, "np-fav");
+	gtk_widget_add_css_class(app.np_queue_btn, "np-pill");
 	gtk_widget_add_css_class(app.np_speed_btn, "np-pill");
 	gtk_widget_add_css_class(app.np_lyrics_btn, "np-pill");
 	g_signal_connect(app.np_fav_btn, "clicked",
 			 G_CALLBACK(on_np_fav_click), NULL);
+	g_signal_connect(app.np_queue_btn, "clicked",
+			 G_CALLBACK(open_queue_popover), NULL);
 	g_signal_connect(app.np_speed_btn, "clicked",
 			 G_CALLBACK(open_speed_popover), NULL);
 	g_signal_connect(app.np_lyrics_btn, "clicked",
@@ -3420,6 +4174,7 @@ static GtkWidget *build_now_playing_shell(void)
 
 	gtk_box_append(GTK_BOX(trow), app.np_title);
 	gtk_box_append(GTK_BOX(trow), app.np_fav_btn);
+	gtk_box_append(GTK_BOX(trow), app.np_queue_btn);
 	gtk_box_append(GTK_BOX(trow), app.np_speed_btn);
 	gtk_box_append(GTK_BOX(trow), app.np_lyrics_btn);
 
@@ -3481,11 +4236,101 @@ static GtkWidget *build_now_playing_shell(void)
 	return ov;
 }
 
+static int import_dropped_path(const char *src, int depth)
+{
+	int added = 0;
+
+	if (!src || depth > 3)
+		return 0;
+	if (g_file_test(src, G_FILE_TEST_IS_DIR)) {
+		GDir *d = g_dir_open(src, 0, NULL);
+		const char *name;
+
+		if (!d)
+			return 0;
+		while ((name = g_dir_read_name(d)) != NULL) {
+			char *child = g_build_filename(src, name, NULL);
+
+			added += import_dropped_path(child, depth + 1);
+			g_free(child);
+		}
+		g_dir_close(d);
+		return added;
+	}
+	if (g_file_test(src, G_FILE_TEST_IS_REGULAR)) {
+		char *base = g_path_get_basename(src);
+
+		if (is_supported_audio(base)) {
+			char *adir = audio_dir();
+			char *dst = g_build_filename(adir, base, NULL);
+			GFile *gf_s = g_file_new_for_path(src);
+			GFile *gf_d = g_file_new_for_path(dst);
+
+			if (!g_file_test(dst, G_FILE_TEST_EXISTS) &&
+			    g_file_copy(gf_s, gf_d, G_FILE_COPY_NONE, NULL,
+					NULL, NULL, NULL)) {
+				covers_extract_embedded(dst, base);
+				++added;
+			}
+			g_object_unref(gf_s);
+			g_object_unref(gf_d);
+			g_free(dst);
+			g_free(adir);
+		}
+		g_free(base);
+	}
+	return added;
+}
+
+static gboolean on_files_dropped(GtkDropTarget *t, const GValue *val,
+				 double x, double y, gpointer u)
+{
+	GdkFileList *fl;
+	GSList *list;
+	GSList *it;
+	int added = 0;
+
+	(void)t;
+	(void)x;
+	(void)y;
+	(void)u;
+	if (!G_VALUE_HOLDS(val, GDK_TYPE_FILE_LIST))
+		return FALSE;
+	fl = g_value_get_boxed(val);
+	list = gdk_file_list_get_files(fl);
+	for (it = list; it; it = it->next) {
+		char *p = g_file_get_path(G_FILE(it->data));
+
+		if (p) {
+			added += import_dropped_path(p, 0);
+			g_free(p);
+		}
+	}
+	g_slist_free(list);
+	if (added > 0) {
+		char msg[96];
+
+		scan_library();
+		rebuild_current_view();
+		trigger_library_opt();
+		g_snprintf(msg, sizeof(msg), "拖拽导入完成：新增 %d 首本地音频",
+			   added);
+		set_status(msg);
+	}
+	return TRUE;
+}
+
 static void on_window_destroy(GtkWidget *w, gpointer u)
 {
 	int64_t pos = player_position();
 
 	app.closing = true;
+	flush_listen_stats();
+	clear_batch_queue();
+	float_lyrics_shutdown();
+	sync_server_stop();
+	audio_fx_shutdown();
+	g_clear_pointer(&app.stat_track_fname, g_free);
 	if (app.win_cancel) {
 		g_cancellable_cancel(app.win_cancel);
 		g_clear_object(&app.win_cancel);
@@ -3619,9 +4464,21 @@ static void on_activate(GtkApplication *gapp, gpointer unused)
 			    "now_playing");
 	gtk_window_set_child(GTK_WINDOW(app.window), app.root_stack);
 
+	app.gapp = gapp;
 	kctrl = gtk_event_controller_key_new();
 	g_signal_connect(kctrl, "key-pressed", G_CALLBACK(on_key_pressed), NULL);
 	gtk_widget_add_controller(app.window, kctrl);
+
+	{
+		GtkDropTarget *dt = gtk_drop_target_new(GDK_TYPE_FILE_LIST,
+							GDK_ACTION_COPY);
+
+		g_signal_connect(dt, "drop", G_CALLBACK(on_files_dropped),
+				 NULL);
+		gtk_widget_add_controller(app.window, GTK_EVENT_CONTROLLER(dt));
+	}
+	if (app.cfg.desktop_lyrics)
+		float_lyrics_show(app.gapp, true);
 
 	/* 应用持久化配置 */
 	app.show_lyrics = true;

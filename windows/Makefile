@@ -14,7 +14,9 @@ SRCS := src/win32/win_main.c src/win32/win_common.c \
 	src/win32/win_queue.c src/win32/win_colorpicker.c \
 	src/win32/win_audio_opt.c src/win32/win_covers.c \
 	src/win32/win_lyrics.c src/win32/win_smtc.c \
-	src/win32/win_playlists.c
+	src/win32/win_playlists.c src/win32/win_audio_fx.c \
+	src/win32/win_meta.c src/win32/win_backup.c \
+	src/win32/win_sync.c src/win32/win_desktop.c
 OBJS := $(patsubst src/win32/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 RES := $(BUILD_DIR)/lumigtk.res
 
@@ -30,7 +32,7 @@ endif
 LDFLAGS += -municode -mwindows -static-libgcc
 LDLIBS += -ld2d1 -ldwrite -lwindowscodecs -ldwmapi \
 	-lmfplay -lmfplat -lmfuuid -lole32 -lshell32 -luuid \
-	-ladvapi32 -luser32 -lgdi32 -lm
+	-ladvapi32 -luser32 -lgdi32 -lws2_32 -lm
 
 all: $(TARGET)
 

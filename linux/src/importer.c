@@ -154,6 +154,163 @@ char *importer_extract_url(const char *text)
 	return NULL;
 }
 
+char **importer_extract_all_urls(const char *text, int *out_count)
+{
+	const char *pos = text;
+	GPtrArray *arr = g_ptr_array_new();
+
+	*out_count = 0;
+	while (pos && *pos && arr->len < 30) {
+		const char *p_https = strstr(pos, "https://");
+		const char *p_http = strstr(pos, "http://");
+		const char *start;
+		GString *s;
+		char *url;
+
+		if (p_https && p_http)
+			start = p_https < p_http ? p_https : p_http;
+		else
+			start = p_https ? p_https : p_http;
+		if (!start)
+			break;
+		s = g_string_new(NULL);
+		pos = start;
+		while (url_char((unsigned char)*pos))
+			g_string_append_c(s, *pos++);
+		url = g_string_free(s, FALSE);
+		if (host_supported(url)) {
+			char *safe = normalize_https(url);
+			bool dup = false;
+			guint i;
+
+			for (i = 0; i < arr->len; ++i) {
+				if (g_ascii_strcasecmp(
+					    g_ptr_array_index(arr, i),
+					    safe) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup)
+				g_ptr_array_add(arr, safe);
+			else
+				g_free(safe);
+		}
+		g_free(url);
+		if (pos == start)
+			++pos;
+	}
+	if (arr->len == 0) {
+		g_ptr_array_unref(arr);
+		return NULL;
+	}
+	*out_count = (int)arr->len;
+	return (char **)g_ptr_array_free(arr, FALSE);
+}
+
+char **importer_expand_playlist(const char *url, int *out_count)
+{
+	GPtrArray *arr = g_ptr_array_new();
+	const char *bv;
+
+	*out_count = 0;
+	if (!url || !*url || !host_supported(url)) {
+		g_ptr_array_unref(arr);
+		return NULL;
+	}
+	bv = strstr(url, "BV1");
+	if (bv && !strstr(url, "?p=") && !strstr(url, "&p=")) {
+		char bvid[24];
+		size_t blen = 0;
+
+		while (blen < 12 && g_ascii_isalnum(bv[blen])) {
+			bvid[blen] = bv[blen];
+			++blen;
+		}
+		bvid[blen] = '\0';
+		if (blen == 12) {
+			char *api = g_strdup_printf(
+				"https://api.bilibili.com/x/player/pagelist?bvid=%s",
+				bvid);
+			const char *argv[] = {
+				"curl", "-fsSL", "--max-redirs", "0",
+				"--max-time", "8", "-A", BILI_UA, api, NULL,
+			};
+			char *out = NULL;
+			char *err = NULL;
+
+			if (run_command(argv, &out, &err) && out) {
+				const char *q = out;
+				int pages = 0;
+				int i;
+
+				while ((q = strstr(q, "\"cid\":")) != NULL) {
+					++pages;
+					q += 6;
+				}
+				if (pages > 1) {
+					if (pages > 30)
+						pages = 30;
+					for (i = 0; i < pages; ++i)
+						g_ptr_array_add(
+							arr,
+							g_strdup_printf(
+								"https://www.bilibili.com/video/%s?p=%d",
+								bvid, i + 1));
+				}
+			}
+			g_free(out);
+			g_free(err);
+			g_free(api);
+		}
+	} else if (strstr(url, "list=") &&
+		   (strstr(url, "youtube.com") || strstr(url, "youtu.be"))) {
+		const char *argv[] = {
+			"yt-dlp", "--flat-playlist", "--playlist-end", "30",
+			"--print", "webpage_url", "--no-warnings", "--", url,
+			NULL,
+		};
+		char *out = NULL;
+		char *err = NULL;
+
+		if (run_command(argv, &out, &err) && out) {
+			gchar **lines = g_strsplit(out, "\n", -1);
+			guint i;
+
+			for (i = 0; lines[i] && arr->len < 30; ++i) {
+				char *s = g_strstrip(lines[i]);
+
+				if (*s && host_supported(s))
+					g_ptr_array_add(arr, normalize_https(s));
+			}
+			g_strfreev(lines);
+		}
+		g_free(out);
+		g_free(err);
+	}
+	if (arr->len <= 1) {
+		guint i;
+
+		for (i = 0; i < arr->len; ++i)
+			g_free(g_ptr_array_index(arr, i));
+		g_ptr_array_unref(arr);
+		return NULL;
+	}
+	*out_count = (int)arr->len;
+	return (char **)g_ptr_array_free(arr, FALSE);
+}
+
+void importer_free_urls(char **urls, int count)
+{
+	int i;
+
+	if (!urls)
+		return;
+	for (i = 0; i < count; ++i)
+		g_free(urls[i]);
+	g_free(urls);
+}
+
 static bool is_short_link(const char *url)
 {
 	GUri *uri = url ? g_uri_parse(url, G_URI_FLAGS_NONE, NULL) : NULL;

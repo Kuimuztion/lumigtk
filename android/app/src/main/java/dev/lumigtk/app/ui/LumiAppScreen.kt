@@ -185,6 +185,27 @@ fun LumiAppScreen(
         onRenameTrack: (TrackItem, String) -> Unit,
         onDeleteTrack: (TrackItem) -> Unit,
         onShareTrack: (TrackItem) -> Unit,
+        onShiftLyricsOffset: (Int) -> Unit,
+        onPlayNextTrack: (TrackItem) -> Unit,
+        onEnqueueTrack: (TrackItem) -> Unit,
+        onRemoveUpNext: (Int) -> Unit,
+        onClearUpNext: () -> Unit,
+        onSetTrackTags: (TrackItem, String) -> Unit,
+        onTrimTrack: (TrackItem, Double, Double) -> Unit,
+        onReplayGainChange: (Boolean) -> Unit,
+        onAudioReactiveChange: (Boolean) -> Unit,
+        onCrossfadeMsChange: (Int) -> Unit,
+        onFloatingLyricBarChange: (Boolean) -> Unit,
+        onLoadStats: () -> Unit,
+        onDismissStats: () -> Unit,
+        onToggleLanSyncServer: () -> Unit,
+        onPullFromLanPeer: (String, String) -> Unit,
+        onExportBackupMeta: () -> Unit,
+        onExportBackupFull: () -> Unit,
+        onImportBackup: () -> Unit,
+        onCheckUpdate: () -> Unit,
+        onDismissUpdate: () -> Unit,
+        onOpenExternalUrl: (String) -> Unit,
 ) {
         val basePal = remember(
                 state.settings.darkMode,
@@ -222,6 +243,10 @@ fun LumiAppScreen(
         var actionHomeCard by remember { mutableStateOf<HomeCardKind?>(null) }
         var renameTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
         var deleteTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
+        var editTagsTarget by remember { mutableStateOf<TrackItem?>(null) }
+        var trimTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
+        var showUpNextDialog by remember { mutableStateOf(false) }
+        var showLanSyncDialog by remember { mutableStateOf(false) }
 
         val activePlaylist = remember(state.playlists, state.activePlaylistId) {
                 state.playlists.firstOrNull { it.id == state.activePlaylistId }
@@ -280,6 +305,8 @@ fun LumiAppScreen(
                                 onImportLyrics = onPickLyricsFile,
                                 onFetchOnlineLyrics = onFetchOnlineLyrics,
                                 onClearLyrics = onClearLyrics,
+                                onShiftLyricsOffset = onShiftLyricsOffset,
+                                onOpenUpNext = { showUpNextDialog = true },
                         )
                 }
 
@@ -299,6 +326,9 @@ fun LumiAppScreen(
                                 sleepSelectedMinutes = state.sleepSelectedMinutes,
                                 hasCookies = state.hasCookies,
                                 updatingYtdl = state.updatingYtdl,
+                                checkingUpdate = state.checkingUpdate,
+                                backupBusy = state.backupBusy,
+                                lanSyncRunning = state.lanSyncState.running,
                                 onDismiss = { showSettings = false },
                                 onDarkModeChange = onDarkModeChange,
                                 onSeedSelect = onSeedSelect,
@@ -313,9 +343,13 @@ fun LumiAppScreen(
                                 onNowPlayingBlurBgChange = onNowPlayingBlurBgChange,
                                 onCoverVinylSpinChange = onCoverVinylSpinChange,
                                 onWavyRingEnabledChange = onWavyRingEnabledChange,
+                                onAudioReactiveChange = onAudioReactiveChange,
+                                onFloatingLyricBarChange = onFloatingLyricBarChange,
                                 onAutoplayChange = onAutoplayChange,
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
+                                onReplayGainChange = onReplayGainChange,
+                                onCrossfadeMsChange = onCrossfadeMsChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
                                 onOptimizeAudioChange = onOptimizeAudioChange,
                                 onAudioBitrateChange = onAudioBitrateChange,
@@ -329,6 +363,27 @@ fun LumiAppScreen(
                                 onImportCookies = onImportCookies,
                                 onClearCookies = onClearCookies,
                                 onUpdateYtdl = onUpdateYtdl,
+                                onOpenStats = {
+                                        showSettings = false
+                                        onLoadStats()
+                                },
+                                onOpenLanSync = {
+                                        showSettings = false
+                                        showLanSyncDialog = true
+                                },
+                                onExportBackupMeta = {
+                                        showSettings = false
+                                        onExportBackupMeta()
+                                },
+                                onExportBackupFull = {
+                                        showSettings = false
+                                        onExportBackupFull()
+                                },
+                                onImportBackup = {
+                                        showSettings = false
+                                        onImportBackup()
+                                },
+                                onCheckUpdate = onCheckUpdate,
                         )
                 }
 
@@ -377,9 +432,14 @@ fun LumiAppScreen(
                                 track = trk,
                                 isFavorite = fn in state.favorites,
                                 inPlaylistName = inPl?.name,
+                                currentTags = state.trackTags[fn].orEmpty(),
                                 pal = basePal,
+                                onPlayNext = { onPlayNextTrack(trk) },
+                                onEnqueue = { onEnqueueTrack(trk) },
                                 onAddToPlaylist = { pickPlaylistForTrack = trk },
                                 onToggleFavorite = { onToggleFavorite(trk) },
+                                onEditTags = { editTagsTarget = trk },
+                                onTrimAudio = { trimTrackTarget = trk },
                                 onChangeCover = { onPickTrackCover(trk) },
                                 onRestoreCover = { onClearTrackCover(trk) },
                                 onImportLyrics = { onPickLyricsFile(trk) },
@@ -499,6 +559,65 @@ fun LumiAppScreen(
                                 onDismiss = { deleteTrackTarget = null },
                         )
                 }
+
+                editTagsTarget?.let { trk ->
+                        val fn = File(trk.path).name
+                        EditTagsDialog(
+                                track = trk,
+                                currentTags = state.trackTags[fn].orEmpty(),
+                                pal = basePal,
+                                onConfirm = { raw -> onSetTrackTags(trk, raw) },
+                                onDismiss = { editTagsTarget = null },
+                        )
+                }
+
+                trimTrackTarget?.let { trk ->
+                        TrimTrackDialog(
+                                track = trk,
+                                pal = basePal,
+                                onConfirm = { s, e -> onTrimTrack(trk, s, e) },
+                                onDismiss = { trimTrackTarget = null },
+                        )
+                }
+
+                if (showUpNextDialog) {
+                        UpNextQueueDialog(
+                                upNextPaths = state.upNextPaths,
+                                allTracks = state.tracks,
+                                pal = basePal,
+                                onRemoveAt = onRemoveUpNext,
+                                onClearAll = onClearUpNext,
+                                onDismiss = { showUpNextDialog = false },
+                        )
+                }
+
+                state.statsSummary?.let { summary ->
+                        ListeningStatsDialog(
+                                summary = summary,
+                                pal = basePal,
+                                onDismiss = onDismissStats,
+                        )
+                }
+
+                if (showLanSyncDialog) {
+                        LanSyncDialog(
+                                serverState = state.lanSyncState,
+                                busy = state.lanSyncBusy,
+                                pal = basePal,
+                                onToggleServer = onToggleLanSyncServer,
+                                onPullFromPeer = onPullFromLanPeer,
+                                onDismiss = { showLanSyncDialog = false },
+                        )
+                }
+
+                state.updateCheckResult?.let { res ->
+                        UpdateCheckDialog(
+                                result = res,
+                                pal = basePal,
+                                onOpenSite = onOpenExternalUrl,
+                                onDismiss = onDismissUpdate,
+                        )
+                }
         }
 }
 
@@ -572,6 +691,60 @@ private fun LumiMainScaffold(
                                 onOpenImportDialog = onOpenImportDialog,
                                 onCancelImport = onCancelImport,
                         )
+
+                        // 可选顶部悬浮双语歌词条（开启且非全屏播放页时呈现，轻点直达播放页）
+                        if (state.settings.floatingLyricBar && !state.nowPlayingOpen) {
+                                val floatLine = remember(state.currentLyrics, state.positionMs) {
+                                        val i = LyricsManager.activeIndex(
+                                                state.currentLyrics,
+                                                state.positionMs,
+                                        )
+                                        state.currentLyrics.getOrNull(i)
+                                }
+                                if (floatLine != null && floatLine.text.isNotEmpty()) {
+                                        Surface(
+                                                onClick = onOpenNowPlaying,
+                                                shape = CircleShape,
+                                                color = pal.surfaceContainer.copy(alpha = 0.78f),
+                                                border = BorderStroke(
+                                                        1.dp,
+                                                        pal.outlineVariant.copy(alpha = 0.45f),
+                                                ),
+                                                modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(
+                                                                horizontal = 16.dp,
+                                                                vertical = 4.dp,
+                                                        ),
+                                        ) {
+                                                Column(
+                                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                                        modifier = Modifier.padding(
+                                                                horizontal = 14.dp,
+                                                                vertical = 6.dp,
+                                                        ),
+                                                ) {
+                                                        Text(
+                                                                text = floatLine.text,
+                                                                color = pal.primary,
+                                                                fontSize = 13.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                        )
+                                                        if (floatLine.trans.isNotEmpty()) {
+                                                                Text(
+                                                                        text = floatLine.trans,
+                                                                        color = pal.onSurfaceVariant,
+                                                                        fontSize = 11.sp,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                }
+                        }
 
                         // M3 Shared-Axis 页面平滑切换（首页三大封面入口 / 歌单 / 收藏 / 曲库）
                         AnimatedContent(
@@ -1377,10 +1550,8 @@ private fun FavoritesPage(
         val allFavs = remember(state.favorites, byName) {
                 state.favorites.mapNotNull { byName[it] }
         }
-        val shown = remember(allFavs, state.searchQuery) {
-                val q = state.searchQuery.trim().lowercase()
-                if (q.isEmpty()) allFavs
-                else allFavs.filter { it.title.lowercase().contains(q) }
+        val shown = remember(allFavs, state.searchQuery, state.trackTags) {
+                filterTracksByQueryAndTag(allFavs, state.searchQuery, state.trackTags)
         }
 
         Column(
@@ -1428,7 +1599,7 @@ private fun FavoritesPage(
                 }
                 CompactSearchBar(
                         query = state.searchQuery,
-                        placeholder = "搜索收藏歌曲…",
+                        placeholder = "搜索收藏歌曲或 #标签…",
                         pal = pal,
                         onQueryChange = onSearchChange,
                 )
@@ -1461,10 +1632,8 @@ private fun LibraryPage(
         onOpenTrackMenu: (TrackItem) -> Unit,
 ) {
         val searching = state.searchQuery.trim().isNotEmpty()
-        val shown = remember(state.tracks, state.searchQuery) {
-                val q = state.searchQuery.trim().lowercase()
-                if (q.isEmpty()) state.tracks
-                else state.tracks.filter { it.title.lowercase().contains(q) }
+        val shown = remember(state.tracks, state.searchQuery, state.trackTags) {
+                filterTracksByQueryAndTag(state.tracks, state.searchQuery, state.trackTags)
         }
 
         Column(
@@ -1488,7 +1657,7 @@ private fun LibraryPage(
                 }
                 CompactSearchBar(
                         query = state.searchQuery,
-                        placeholder = "搜索曲库歌曲…",
+                        placeholder = "搜索曲库歌曲或 #标签…",
                         pal = pal,
                         onQueryChange = onSearchChange,
                 )
@@ -1942,7 +2111,7 @@ private fun FramelessBottomPlayer(
                                 )
                                 Text(
                                         text = if (activeLyric.isNotEmpty()) {
-                                                "♪ $activeLyric"
+                                                activeLyric
                                         } else {
                                                 state.statusText
                                         },
@@ -2290,6 +2459,31 @@ private fun modeIcon(mode: PlayMode): ImageVector {
                 PlayMode.LOOP -> Icons.Rounded.Repeat
                 PlayMode.REPEAT_ONE -> Icons.Rounded.RepeatOne
                 PlayMode.SHUFFLE -> Icons.Rounded.Shuffle
+        }
+}
+
+private fun filterTracksByQueryAndTag(
+        tracks: List<TrackItem>,
+        query: String,
+        trackTags: Map<String, String>,
+): List<TrackItem> {
+        val raw = query.trim().lowercase()
+        if (raw.isEmpty()) {
+                return tracks
+        }
+        if (raw.startsWith("#")) {
+                val tag = raw.removePrefix("#").trim()
+                if (tag.isEmpty()) {
+                        return tracks
+                }
+                return tracks.filter { t ->
+                        val csv = trackTags[File(t.path).name].orEmpty().lowercase()
+                        csv.isNotEmpty() && csv.split(',').any { it.trim().contains(tag) }
+                }
+        }
+        return tracks.filter { t ->
+                t.title.lowercase().contains(raw) ||
+                        trackTags[File(t.path).name].orEmpty().lowercase().contains(raw)
         }
 }
 

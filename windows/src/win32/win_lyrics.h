@@ -11,13 +11,15 @@
 #include "win_common.h"
 
 /*
- * struct win_lyric_line - 单条带时间轴歌词
- * @time_ms: 歌词触发时间戳（毫秒）
- * @text:    宽字符歌词文本（单行）
+ * struct win_lyric_line - 单条带时间轴歌词（支持原文 + 双语翻译）
+ * @time_ms: 歌词触发时间戳（毫秒，已应用 offset_ms）
+ * @text:    主歌词文本
+ * @trans:   可选双语翻译文本（无翻译时为空串）
  */
 struct win_lyric_line {
 	int64_t	time_ms;
 	wchar_t	text[256];
+	wchar_t	trans[256];
 };
 
 /*
@@ -27,6 +29,7 @@ struct win_lyrics_doc {
 	struct win_lyric_line	*lines;
 	int			count;
 	int			cap;
+	int			offset_ms;
 };
 
 /*
@@ -124,6 +127,17 @@ bool win_lyrics_convert_srt_to_lrc_ex(const wchar_t *srt_path,
 bool win_lyrics_convert_bili_json_to_lrc(const char *json_text,
 					 const wchar_t *track_fname,
 					 bool overwrite);
+
+/*
+ * win_lyrics_shift_offset - 调整并持久化曲目 LRC 时间轴偏移（[offset:ms]）
+ * @audio_path:    音频完整路径（用于将同目录 .lrc 纳管）
+ * @track_fname:   曲目文件名（不含目录）
+ * @delta_ms:      本次增减毫秒数（+500 提前 0.5s，-500 延后 0.5s，0 表示归零）
+ * @out_offset_ms: 可选输出更新后的总偏移毫秒数
+ */
+bool win_lyrics_shift_offset(const wchar_t *audio_path,
+			     const wchar_t *track_fname, int delta_ms,
+			     int *out_offset_ms);
 
 /*
  * win_lyrics_fetch_online_async - 多源异步匹配同步歌词（零本地模型）

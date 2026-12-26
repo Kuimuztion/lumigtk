@@ -1571,6 +1571,71 @@ class VideoImporter(
                         return null
                 }
 
+                /**
+                 * 从粘贴文本中提取全部去重后的受支持平台视频链接（最多 30 条）。
+                 */
+                fun extractAllSupportedUrls(text: String?): List<String> {
+                        if (text.isNullOrBlank()) return emptyList()
+                        val out = ArrayList<String>()
+                        val seen = HashSet<String>()
+                        var pos = 0
+                        while (pos < text.length && out.size < 30) {
+                                val start = findHttpStart(text, pos)
+                                if (start < 0) break
+                                var end = start
+                                while (end < text.length && isUrlChar(text[end])) end++
+                                val cand = text.substring(start, end)
+                                if (isSupportedUrl(cand)) {
+                                        val norm = normalizeToHttps(cand)
+                                        if (seen.add(norm.lowercase())) out.add(norm)
+                                }
+                                pos = end.coerceAtLeast(start + 1)
+                        }
+                        return out
+                }
+
+                /**
+                 * 对 B 站多 P 视频通过官方 pagelist API 展开所有分 P 链接（最多 30 集）。
+                 */
+                fun expandBiliMultiPartUrls(url: String): List<String> {
+                        if (!isSupportedUrl(url) || url.contains("?p=") || url.contains("&p=")) {
+                                return emptyList()
+                        }
+                        val m = Regex("BV1[0-9A-Za-z]{9}").find(url) ?: return emptyList()
+                        val bvid = m.value
+                        return runCatching {
+                                val api = java.net.URL(
+                                        "https://api.bilibili.com/x/player/pagelist?bvid=$bvid",
+                                )
+                                val conn = (api.openConnection() as java.net.HttpURLConnection).apply {
+                                        instanceFollowRedirects = false
+                                        connectTimeout = 6000
+                                        readTimeout = 8000
+                                        setRequestProperty(
+                                                "User-Agent",
+                                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+                                        )
+                                }
+                                try {
+                                        if (conn.responseCode != 200) return emptyList()
+                                        val body = conn.inputStream.use {
+                                                dev.lumigtk.app.data.SafeFileOps.readTextBounded(
+                                                        it, 256 * 1024L,
+                                                )
+                                        }.orEmpty()
+                                        val data = org.json.JSONObject(body).optJSONArray("data")
+                                                ?: return emptyList()
+                                        if (data.length() <= 1) return emptyList()
+                                        val n = minOf(data.length(), 30)
+                                        List(n) { i ->
+                                                "https://www.bilibili.com/video/$bvid?p=${i + 1}"
+                                        }
+                                } finally {
+                                        conn.disconnect()
+                                }
+                        }.getOrDefault(emptyList())
+                }
+
                 private fun findHttpStart(text: String, from: Int): Int {
                         val iHttps = text.indexOf("https://", from)
                         val iHttp = text.indexOf("http://", from)

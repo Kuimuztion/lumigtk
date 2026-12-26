@@ -214,6 +214,9 @@ void win_queue_free(struct win_queue_nav *q)
 	free(q->bag);
 	for (i = 0; i < q->hist_count; ++i)
 		free(q->history[i]);
+	for (i = 0; i < q->up_next_count; ++i)
+		free(q->up_next[i]);
+	free(q->up_next);
 	memset(q, 0, sizeof(*q));
 }
 
@@ -269,6 +272,16 @@ void win_queue_set_tracks(struct win_queue_nav *q, const wchar_t *const *paths,
 	}
 	q->hist_count = dst;
 
+	/* 过滤待播队列中已从曲库删除的曲目 */
+	dst = 0;
+	for (i = 0; i < q->up_next_count; ++i) {
+		if (find_in_tracks(q, q->up_next[i]) >= 0)
+			q->up_next[dst++] = q->up_next[i];
+		else
+			free(q->up_next[i]);
+	}
+	q->up_next_count = dst;
+
 	if (q->current[0] && find_in_tracks(q, q->current) < 0)
 		q->current[0] = L'\0';
 }
@@ -305,6 +318,23 @@ int win_queue_next(struct win_queue_nav *q, bool natural_end)
 
 	if (!q || q->count <= 0)
 		return -1;
+	/* 待播队列优先消费（仅在非单曲循环自然播完时触发） */
+	if (!(natural_end && q->mode == WIN_MODE_REPEAT_ONE)) {
+		while (q->up_next_count > 0) {
+			wchar_t *head = q->up_next[0];
+			int hit;
+
+			if (q->up_next_count > 1)
+				memmove(&q->up_next[0], &q->up_next[1],
+					(size_t)(q->up_next_count - 1) *
+					sizeof(q->up_next[0]));
+			--q->up_next_count;
+			hit = find_in_tracks(q, head);
+			free(head);
+			if (hit >= 0)
+				return move_to_index(q, hit);
+		}
+	}
 	/* 单曲曲库：任意模式下自然播完或切歌均持续重播 */
 	if (q->count == 1) {
 		_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
@@ -373,4 +403,93 @@ int win_queue_prev(struct win_queue_nav *q)
 	_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[prev]);
 	q->current[WIN_PATH_CAP - 1] = L'\0';
 	return prev;
+}
+
+static bool ensure_up_next_cap(struct win_queue_nav *q, int need)
+{
+	wchar_t **nu;
+
+	if (need <= q->up_next_cap)
+		return true;
+	{
+		int ncap = q->up_next_cap ? q->up_next_cap * 2 : 16;
+
+		while (ncap < need)
+			ncap *= 2;
+		nu = realloc(q->up_next, (size_t)ncap * sizeof(*nu));
+		if (!nu)
+			return false;
+		q->up_next = nu;
+		q->up_next_cap = ncap;
+		return true;
+	}
+}
+
+bool win_queue_play_next(struct win_queue_nav *q, const wchar_t *path)
+{
+	wchar_t *copy;
+
+	if (!q || !path || !*path || q->up_next_count >= 256)
+		return false;
+	if (!ensure_up_next_cap(q, q->up_next_count + 1))
+		return false;
+	copy = dup_wide(path);
+	if (!copy)
+		return false;
+	if (q->up_next_count > 0)
+		memmove(&q->up_next[1], &q->up_next[0],
+			(size_t)q->up_next_count * sizeof(q->up_next[0]));
+	q->up_next[0] = copy;
+	++q->up_next_count;
+	return true;
+}
+
+bool win_queue_enqueue(struct win_queue_nav *q, const wchar_t *path)
+{
+	wchar_t *copy;
+
+	if (!q || !path || !*path || q->up_next_count >= 256)
+		return false;
+	if (!ensure_up_next_cap(q, q->up_next_count + 1))
+		return false;
+	copy = dup_wide(path);
+	if (!copy)
+		return false;
+	q->up_next[q->up_next_count++] = copy;
+	return true;
+}
+
+int win_queue_up_next_count(const struct win_queue_nav *q)
+{
+	return q ? q->up_next_count : 0;
+}
+
+const wchar_t *win_queue_up_next_get(const struct win_queue_nav *q, int index)
+{
+	if (!q || index < 0 || index >= q->up_next_count)
+		return NULL;
+	return q->up_next[index];
+}
+
+void win_queue_up_next_remove(struct win_queue_nav *q, int index)
+{
+	if (!q || index < 0 || index >= q->up_next_count)
+		return;
+	free(q->up_next[index]);
+	if (index + 1 < q->up_next_count)
+		memmove(&q->up_next[index], &q->up_next[index + 1],
+			(size_t)(q->up_next_count - index - 1) *
+			sizeof(q->up_next[0]));
+	--q->up_next_count;
+}
+
+void win_queue_up_next_clear(struct win_queue_nav *q)
+{
+	int i;
+
+	if (!q)
+		return;
+	for (i = 0; i < q->up_next_count; ++i)
+		free(q->up_next[i]);
+	q->up_next_count = 0;
 }

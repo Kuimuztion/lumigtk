@@ -31,6 +31,10 @@ struct app_settings {
 	bool		cover_vinyl_spin;
 	bool		wavy_ring_enabled;
 	bool		remember_playback;
+	bool		replay_gain;
+	bool		audio_reactive;
+	int		crossfade_ms;
+	bool		desktop_lyrics;
 	char		*last_track;
 	double		last_position_sec;
 	int		colors[3][3];

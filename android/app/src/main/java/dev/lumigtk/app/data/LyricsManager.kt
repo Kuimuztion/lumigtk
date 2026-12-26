@@ -220,6 +220,53 @@ class LyricsManager(private val context: Context) {
                 clearLyrics(trackFileName)
         }
 
+        fun readOffsetMs(audioPath: String, trackFileName: String): Int {
+                val f = resolveReadableLrc(audioPath, trackFileName) ?: return 0
+                val raw = runCatching {
+                        f.inputStream().use {
+                                SafeFileOps.readTextBounded(it, SafeFileOps.MAX_TEXT_BYTES)
+                        }
+                }.getOrNull() ?: return 0
+                return parseOffsetMs(raw)
+        }
+
+        fun shiftOffset(
+                audioPath: String,
+                trackFileName: String,
+                deltaMs: Int,
+        ): Int? {
+                val dst = managedLrcFile(trackFileName) ?: return null
+                val src = resolveReadableLrc(audioPath, trackFileName) ?: return null
+                val raw = runCatching {
+                        src.inputStream().use {
+                                SafeFileOps.readTextBounded(it, SafeFileOps.MAX_TEXT_BYTES)
+                        }
+                }.getOrNull() ?: return null
+                val curOff = parseOffsetMs(raw)
+                val newOff = (if (deltaMs == 0) 0 else curOff + deltaMs).coerceIn(-60_000, 60_000)
+                val sb = StringBuilder()
+                if (newOff != 0) {
+                        sb.append("[offset:").append(newOff).append("]\n")
+                }
+                raw.removePrefix("\uFEFF").lineSequence().forEach { line ->
+                        if (!line.trimStart().startsWith("[offset:", ignoreCase = true)) {
+                                sb.append(line).append('\n')
+                        }
+                }
+                return if (writeLrcAtomic(dst, sb.toString())) newOff else null
+        }
+
+        private fun resolveReadableLrc(audioPath: String, trackFileName: String): File? {
+                val managed = managedLrcFile(trackFileName)
+                if (managed != null && managed.isFile) return managed
+                if (audioPath.isNotEmpty()) {
+                        val af = File(audioPath)
+                        val sidecar = File(af.parentFile, "${af.nameWithoutExtension}.lrc")
+                        if (sidecar.isFile) return sidecar
+                }
+                return null
+        }
+
         private fun writeLrcAtomic(dst: File, text: String): Boolean {
                 val tmp = File(dst.parentFile, "${dst.name}.tmp")
                 val ok = runCatching {
@@ -846,9 +893,21 @@ class LyricsManager(private val context: Context) {
 
         companion object {
                 private val LRC_TAG = Regex("\\[(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
+                private val OFFSET_TAG = Regex("^\\[offset:\\s*([+-]?\\d+)\\s*\\]", RegexOption.IGNORE_CASE)
+
+                fun parseOffsetMs(raw: String): Int {
+                        val cleaned = raw.removePrefix("\uFEFF")
+                        for (line in cleaned.lineSequence()) {
+                                val m = OFFSET_TAG.find(line.trim()) ?: continue
+                                return (m.groupValues[1].toIntOrNull() ?: 0)
+                                        .coerceIn(-60_000, 60_000)
+                        }
+                        return 0
+                }
 
                 fun parseLrcText(raw: String): List<LyricLine> {
                         val cleaned = raw.removePrefix("\uFEFF")
+                        val offsetMs = parseOffsetMs(cleaned).toLong()
                         val out = ArrayList<LyricLine>()
                         for (line in cleaned.lineSequence()) {
                                 val matches = LRC_TAG.findAll(line).toList()
@@ -859,6 +918,17 @@ class LyricsManager(private val context: Context) {
                                 val lyric = line.substring(textStart).trim()
                                 if (lyric.isEmpty()) {
                                         continue
+                                }
+                                val sepIdx = lyric.indexOf(" // ")
+                                val mainTxt = if (sepIdx > 0 && sepIdx + 4 < lyric.length) {
+                                        lyric.substring(0, sepIdx).trim()
+                                } else {
+                                        lyric
+                                }
+                                val inlineTrans = if (sepIdx > 0 && sepIdx + 4 < lyric.length) {
+                                        lyric.substring(sepIdx + 4).trim()
+                                } else {
+                                        ""
                                 }
                                 for (m in matches) {
                                         val min = m.groupValues[1].toLongOrNull()
@@ -875,17 +945,33 @@ class LyricsManager(private val context: Context) {
                                                 2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
                                                 else -> fracRaw.take(3).toLongOrNull() ?: 0L
                                         }
+                                        val rawMs = min * 60_000L + sec * 1000L + ms
                                         out.add(
                                                 LyricLine(
-                                                        timeMs = min * 60_000L +
-                                                                sec * 1000L + ms,
-                                                        text = lyric,
+                                                        timeMs = (rawMs - offsetMs).coerceAtLeast(0L),
+                                                        text = mainTxt,
+                                                        trans = inlineTrans,
                                                 ),
                                         )
                                 }
                         }
                         out.sortBy { it.timeMs }
-                        return out
+                        // 合并同时间戳（<= 20ms）的原文与译文双行
+                        val merged = ArrayList<LyricLine>(out.size)
+                        for (ln in out) {
+                                val prev = merged.lastOrNull()
+                                if (prev != null &&
+                                        prev.trans.isEmpty() &&
+                                        ln.trans.isEmpty() &&
+                                        kotlin.math.abs(ln.timeMs - prev.timeMs) <= 20L &&
+                                        ln.text != prev.text
+                                ) {
+                                        merged[merged.lastIndex] = prev.copy(trans = ln.text)
+                                } else {
+                                        merged.add(ln)
+                                }
+                        }
+                        return merged
                 }
 
                 fun activeIndex(lines: List<LyricLine>, posMs: Long): Int {

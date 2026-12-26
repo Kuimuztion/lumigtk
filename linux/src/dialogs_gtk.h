@@ -66,6 +66,16 @@ struct settings_callbacks {
 	void (*on_import_cookies)(GtkWindow *win, void *data);
 	void (*on_clear_cookies)(void *data);
 	void (*on_update_ytdl)(void *data);
+	void (*on_replay_gain_toggle)(bool enabled, void *data);
+	void (*on_audio_reactive_toggle)(bool enabled, void *data);
+	void (*on_crossfade_changed)(int ms, void *data);
+	void (*on_desktop_lyrics_toggle)(bool enabled, void *data);
+	void (*on_toggle_mini_mode)(void *data);
+	void (*on_open_stats)(GtkWindow *win, void *data);
+	void (*on_open_lan_sync)(GtkWindow *win, void *data);
+	void (*on_export_backup)(GtkWindow *win, void *data);
+	void (*on_import_backup)(GtkWindow *win, void *data);
+	void (*on_check_update)(void *data);
 	void (*on_query_info)(struct settings_view_info *out, void *data);
 };
 

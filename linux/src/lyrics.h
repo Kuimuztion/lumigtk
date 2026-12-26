@@ -8,12 +8,14 @@
 struct lyric_line {
 	int64_t	time_ms;
 	char	*text;
+	char	*trans;
 };
 
 struct lyrics_doc {
 	struct lyric_line	*lines;
 	int			count;
 	int			cap;
+	int			offset_ms;
 };
 
 typedef void (*lyrics_fetch_done_fn)(bool ok, const char *track_fname,
@@ -37,6 +39,8 @@ bool lyrics_convert_srt_to_lrc_ex(const char *srt_path, const char *track_fname,
 				  bool overwrite);
 bool lyrics_convert_bili_json_to_lrc(const char *json_text,
 				     const char *track_fname, bool overwrite);
+bool lyrics_shift_offset(const char *audio_path, const char *track_fname,
+			 int delta_ms, int *out_offset_ms);
 bool lyrics_fetch_online_async(const char *track_fname, const char *title,
 			       lyrics_fetch_done_fn done, void *data);
 

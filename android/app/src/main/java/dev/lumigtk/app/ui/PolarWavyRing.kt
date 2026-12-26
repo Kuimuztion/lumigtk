@@ -68,6 +68,8 @@ fun PolarWavyCoverRing(
         vinylSpin: Boolean,
         pal: MonetPalette,
         ringSize: Dp,
+        audioReactive: Boolean = false,
+        energy: Float = 0f,
         onCoverClick: () -> Unit,
         onRingDragStart: () -> Unit,
         onRingDragFraction: (Float) -> Unit,
@@ -107,9 +109,14 @@ fun PolarWavyCoverRing(
                 }
         }
 
+        val targetWaveAmp = when {
+                !isPlaying || !wavyEnabled -> 0f
+                audioReactive -> 3.0f + energy.coerceIn(0f, 1f) * 6.5f
+                else -> 5.5f
+        }
         val waveAmpState = animateFloatAsState(
-                targetValue = if (isPlaying && wavyEnabled) 5.5f else 0f,
-                animationSpec = tween(durationMillis = 280),
+                targetValue = targetWaveAmp,
+                animationSpec = tween(durationMillis = if (audioReactive) 120 else 280),
                 label = "polarWaveAmp",
         )
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)

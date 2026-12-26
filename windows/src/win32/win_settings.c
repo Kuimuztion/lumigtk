@@ -147,6 +147,15 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		} else if (strcmp(k, "always_on_top") == 0) {
 			s->always_on_top = strcmp(v, "true") == 0 ||
 					   strcmp(v, "1") == 0;
+		} else if (strcmp(k, "desktop_lyrics") == 0) {
+			s->desktop_lyrics = strcmp(v, "true") == 0 ||
+					    strcmp(v, "1") == 0;
+		} else if (strcmp(k, "desktop_lyrics_locked") == 0) {
+			s->desktop_lyrics_locked = strcmp(v, "true") == 0 ||
+						   strcmp(v, "1") == 0;
+		} else if (strcmp(k, "audio_reactive") == 0) {
+			s->audio_reactive = strcmp(v, "true") == 0 ||
+					    strcmp(v, "1") == 0;
 		}
 		return;
 	}
@@ -187,6 +196,17 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 		} else if (strcmp(k, "remember_playback") == 0) {
 			s->remember_playback = strcmp(v, "true") == 0 ||
 					       strcmp(v, "1") == 0;
+		} else if (strcmp(k, "replay_gain") == 0) {
+			s->replay_gain = strcmp(v, "true") == 0 ||
+					 strcmp(v, "1") == 0;
+		} else if (strcmp(k, "crossfade_ms") == 0) {
+			int cf = atoi(v);
+
+			if (cf < 0)
+				cf = 0;
+			if (cf > 3000)
+				cf = 3000;
+			s->crossfade_ms = cf;
 		} else if (strcmp(k, "last_track") == 0) {
 			char unesc[WIN_PATH_CAP * 3];
 			wchar_t *wt;
@@ -245,6 +265,11 @@ void win_settings_load(struct win_settings *s)
 	s->global_hotkeys = false;
 	s->remember_playback = true;
 	s->always_on_top = false;
+	s->replay_gain = true;
+	s->audio_reactive = true;
+	s->crossfade_ms = 600;
+	s->desktop_lyrics = false;
+	s->desktop_lyrics_locked = false;
 	set_default_colors(s);
 
 	if (!settings_path(path, WIN_PATH_CAP))
@@ -318,7 +343,10 @@ void win_settings_save(const struct win_settings *s)
 		"wavy_ring_enabled=%s\n"
 		"minimize_to_tray=%s\n"
 		"global_hotkeys=%s\n"
-		"always_on_top=%s\n\n",
+		"always_on_top=%s\n"
+		"desktop_lyrics=%s\n"
+		"desktop_lyrics_locked=%s\n"
+		"audio_reactive=%s\n\n",
 		s->panel_alpha,
 		s->now_playing_blur_bg ? "true" : "false",
 		s->cover_dynamic_color ? "true" : "false",
@@ -326,11 +354,15 @@ void win_settings_save(const struct win_settings *s)
 		s->wavy_ring_enabled ? "true" : "false",
 		s->minimize_to_tray ? "true" : "false",
 		s->global_hotkeys ? "true" : "false",
-		s->always_on_top ? "true" : "false");
+		s->always_on_top ? "true" : "false",
+		s->desktop_lyrics ? "true" : "false",
+		s->desktop_lyrics_locked ? "true" : "false",
+		s->audio_reactive ? "true" : "false");
 	fprintf(fp, "[player]\nplay_mode=%d\nautoplay_import=%s\n"
 		"playback_speed=%.2f\nkeep_screen_on=%s\noptimize_audio=%s\n"
 		"audio_bitrate_kbps=%d\nvolume=%.3f\nmuted=%s\n"
-		"remember_playback=%s\nlast_position_sec=%.2f\n",
+		"remember_playback=%s\nreplay_gain=%s\ncrossfade_ms=%d\n"
+		"last_position_sec=%.2f\n",
 		s->play_mode, s->autoplay_import ? "true" : "false",
 		speed, s->keep_screen_on ? "true" : "false",
 		s->optimize_audio ? "true" : "false",
@@ -339,6 +371,8 @@ void win_settings_save(const struct win_settings *s)
 		s->volume < 0.0 ? 0.0 : (s->volume > 1.0 ? 1.0 : s->volume),
 		s->muted ? "true" : "false",
 		s->remember_playback ? "true" : "false",
+		s->replay_gain ? "true" : "false",
+		s->crossfade_ms,
 		s->last_position_sec > 0.0 ? s->last_position_sec : 0.0);
 	if (s->last_track[0]) {
 		char *u8 = win_wide_to_utf8(s->last_track);

@@ -201,16 +201,21 @@ void lyrics_free(struct lyrics_doc *doc)
 
 	if (!doc)
 		return;
-	for (i = 0; i < doc->count; ++i)
+	for (i = 0; i < doc->count; ++i) {
 		g_free(doc->lines[i].text);
+		g_free(doc->lines[i].trans);
+	}
 	g_free(doc->lines);
 	doc->lines = NULL;
 	doc->count = 0;
 	doc->cap = 0;
+	doc->offset_ms = 0;
 }
 
 static void doc_push(struct lyrics_doc *doc, int64_t ms, const char *text)
 {
+	const char *sep;
+
 	if (!text || !*text)
 		return;
 	if (doc->count >= doc->cap) {
@@ -222,7 +227,15 @@ static void doc_push(struct lyrics_doc *doc, int64_t ms, const char *text)
 		doc->cap = ncap;
 	}
 	doc->lines[doc->count].time_ms = ms;
-	doc->lines[doc->count].text = g_strdup(text);
+	sep = strstr(text, " // ");
+	if (sep && sep > text && sep[4]) {
+		doc->lines[doc->count].text = g_strndup(text,
+							(gsize)(sep - text));
+		doc->lines[doc->count].trans = g_strdup(sep + 4);
+	} else {
+		doc->lines[doc->count].text = g_strdup(text);
+		doc->lines[doc->count].trans = NULL;
+	}
 	++doc->count;
 }
 
@@ -289,10 +302,13 @@ static bool parse_lrc_text(const char *content, struct lyrics_doc *out)
 {
 	const char *src = content;
 	gchar **lines;
+	int offset_ms = 0;
 	guint i;
+	int k;
 
 	if (!src)
 		return false;
+	out->offset_ms = 0;
 	if ((unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
 	    (unsigned char)src[2] == 0xBF)
 		src += 3;
@@ -301,8 +317,17 @@ static bool parse_lrc_text(const char *content, struct lyrics_doc *out)
 		char *p = g_strstrip(lines[i]);
 		int64_t tags[16];
 		int ntags = 0;
-		int k;
 
+		if (g_ascii_strncasecmp(p, "[offset:", 8) == 0) {
+			long v = strtol(p + 8, NULL, 10);
+
+			if (v < -60000)
+				v = -60000;
+			if (v > 60000)
+				v = 60000;
+			offset_ms = (int)v;
+			continue;
+		}
 		while (*p == '[' && ntags < 16) {
 			int64_t ms = 0;
 			const char *next = NULL;
@@ -325,8 +350,123 @@ static bool parse_lrc_text(const char *content, struct lyrics_doc *out)
 		lyrics_free(out);
 		return false;
 	}
-	qsort(out->lines, (size_t)out->count, sizeof(*out->lines), cmp_lines);
-	return true;
+	out->offset_ms = offset_ms;
+	for (k = 0; k < out->count; ++k) {
+		int64_t adj = out->lines[k].time_ms - (int64_t)offset_ms;
+
+		out->lines[k].time_ms = adj < 0 ? 0 : adj;
+	}
+	/* 稳定插入排序保留同时间戳原文在前、译文在后的顺序 */
+	for (k = 1; k < out->count; ++k) {
+		struct lyric_line key = out->lines[k];
+		int j = k - 1;
+
+		while (j >= 0 && out->lines[j].time_ms > key.time_ms) {
+			out->lines[j + 1] = out->lines[j];
+			--j;
+		}
+		out->lines[j + 1] = key;
+	}
+	/* 合并同时间戳（<= 20ms）双语行 */
+	{
+		int dst = 0;
+
+		for (k = 0; k < out->count; ++k) {
+			if (dst > 0 && !out->lines[dst - 1].trans &&
+			    !out->lines[k].trans &&
+			    llabs(out->lines[k].time_ms -
+				  out->lines[dst - 1].time_ms) <= 20 &&
+			    strcmp(out->lines[k].text,
+				   out->lines[dst - 1].text) != 0) {
+				out->lines[dst - 1].trans = out->lines[k].text;
+				out->lines[k].text = NULL;
+				continue;
+			}
+			if (dst != k)
+				out->lines[dst] = out->lines[k];
+			++dst;
+		}
+		out->count = dst;
+	}
+	(void)cmp_lines;
+	return out->count >= 1;
+}
+
+bool lyrics_shift_offset(const char *audio_path, const char *track_fname,
+			 int delta_ms, int *out_offset_ms)
+{
+	char *dst = managed_lrc_path(track_fname);
+	char *src = NULL;
+	char *content = NULL;
+	GString *out;
+	gchar **lines;
+	int cur_off = 0;
+	int new_off;
+	guint i;
+	bool ok = false;
+
+	if (!dst)
+		return false;
+	if (g_file_test(dst, G_FILE_TEST_IS_REGULAR)) {
+		src = g_strdup(dst);
+	} else if (audio_path && *audio_path) {
+		const char *dot = strrchr(audio_path, '.');
+
+		if (dot && dot > audio_path) {
+			char *stem = g_strndup(audio_path,
+					       (gsize)(dot - audio_path));
+
+			src = g_strdup_printf("%s.lrc", stem);
+			g_free(stem);
+		}
+	}
+	if (!src || !read_file_bounded(src, MAX_LYRICS_FILE_BYTES,
+				       &content, NULL))
+		goto cleanup;
+
+	lines = g_strsplit(content, "\n", -1);
+	for (i = 0; lines[i]; ++i) {
+		const char *p = lines[i];
+
+		if (i == 0 && (unsigned char)p[0] == 0xEF &&
+		    (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+			p += 3;
+		if (g_ascii_strncasecmp(p, "[offset:", 8) == 0) {
+			cur_off = (int)strtol(p + 8, NULL, 10);
+			break;
+		}
+	}
+	new_off = delta_ms == 0 ? 0 : (cur_off + delta_ms);
+	if (new_off < -60000)
+		new_off = -60000;
+	if (new_off > 60000)
+		new_off = 60000;
+
+	out = g_string_new("");
+	if (new_off != 0)
+		g_string_append_printf(out, "[offset:%d]\n", new_off);
+	for (i = 0; lines[i]; ++i) {
+		const char *p = lines[i];
+
+		if (i == 0 && (unsigned char)p[0] == 0xEF &&
+		    (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+			p += 3;
+		if (g_ascii_strncasecmp(p, "[offset:", 8) != 0) {
+			g_string_append(out, p);
+			g_string_append_c(out, '\n');
+		}
+	}
+	g_strfreev(lines);
+	ok = atomic_write_file(dst, out->str, out->len);
+	g_string_free(out, TRUE);
+	if (ok && out_offset_ms)
+		*out_offset_ms = new_off;
+
+cleanup:
+	g_free(content);
+	g_free(src);
+	g_free(dst);
+	return ok;
 }
 
 static bool parse_lrc_file(const char *path, struct lyrics_doc *out)

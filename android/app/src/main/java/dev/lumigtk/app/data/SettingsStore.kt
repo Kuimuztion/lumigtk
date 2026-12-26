@@ -82,6 +82,11 @@ class SettingsStore(private val context: Context) {
                                 KEY_REMEMBER_PLAYBACK,
                                 true,
                         ),
+                        replayGain = prefs.getBoolean(KEY_REPLAY_GAIN, true),
+                        audioReactive = prefs.getBoolean(KEY_AUDIO_REACTIVE, true),
+                        crossfadeMs = prefs.getInt(KEY_CROSSFADE_MS, 600)
+                                .coerceIn(0, 3000),
+                        floatingLyricBar = prefs.getBoolean(KEY_FLOATING_LYRIC_BAR, false),
                         lastTrackName = prefs.getString(
                                 KEY_LAST_TRACK,
                                 "",
@@ -125,6 +130,10 @@ class SettingsStore(private val context: Context) {
                         .putBoolean(KEY_COVER_VINYL_SPIN, cfg.coverVinylSpin)
                         .putBoolean(KEY_WAVY_RING, cfg.wavyRingEnabled)
                         .putBoolean(KEY_REMEMBER_PLAYBACK, cfg.rememberPlayback)
+                        .putBoolean(KEY_REPLAY_GAIN, cfg.replayGain)
+                        .putBoolean(KEY_AUDIO_REACTIVE, cfg.audioReactive)
+                        .putInt(KEY_CROSSFADE_MS, cfg.crossfadeMs.coerceIn(0, 3000))
+                        .putBoolean(KEY_FLOATING_LYRIC_BAR, cfg.floatingLyricBar)
                         .apply()
         }
 
@@ -352,6 +361,10 @@ class SettingsStore(private val context: Context) {
                 private const val KEY_COVER_VINYL_SPIN = "cover_vinyl_spin"
                 private const val KEY_WAVY_RING = "wavy_ring_enabled"
                 private const val KEY_REMEMBER_PLAYBACK = "remember_playback"
+                private const val KEY_REPLAY_GAIN = "replay_gain"
+                private const val KEY_AUDIO_REACTIVE = "audio_reactive"
+                private const val KEY_CROSSFADE_MS = "crossfade_ms"
+                private const val KEY_FLOATING_LYRIC_BAR = "floating_lyric_bar"
                 private const val KEY_LAST_TRACK = "last_track_name"
                 private const val KEY_LAST_POS_MS = "last_position_ms"
         }

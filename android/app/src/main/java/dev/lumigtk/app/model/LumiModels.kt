@@ -66,6 +66,10 @@ data class LumiSettings(
         val coverVinylSpin: Boolean = true,
         val wavyRingEnabled: Boolean = true,
         val rememberPlayback: Boolean = true,
+        val replayGain: Boolean = true,
+        val audioReactive: Boolean = true,
+        val crossfadeMs: Int = 600,
+        val floatingLyricBar: Boolean = false,
         val lastTrackName: String = "",
         val lastPositionMs: Long = 0L,
 )
@@ -90,11 +94,12 @@ data class PlaylistItem(
 )
 
 /**
- * 单条同步歌词记录。
+ * 单条同步歌词记录（支持原文 + 双语翻译）。
  */
 data class LyricLine(
         val timeMs: Long,
         val text: String,
+        val trans: String = "",
 )
 
 /**

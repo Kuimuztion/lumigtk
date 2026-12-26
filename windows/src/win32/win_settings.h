@@ -57,6 +57,11 @@ struct win_settings {
 	bool			global_hotkeys;
 	bool			remember_playback;
 	bool			always_on_top;
+	bool			replay_gain;
+	bool			audio_reactive;
+	int			crossfade_ms;
+	bool			desktop_lyrics;
+	bool			desktop_lyrics_locked;
 	wchar_t			last_track[WIN_PATH_CAP];
 	double			last_position_sec;
 	int			colors[3][3];

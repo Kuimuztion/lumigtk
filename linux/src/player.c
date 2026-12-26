@@ -17,7 +17,20 @@ static bool want_play;
 static bool user_muted;
 static bool drag_muted;
 static double cur_volume = 1.0;
+static double gain_linear = 1.0;
+static double fade_factor = 1.0;
 static double cur_speed = 1.0;
+
+static double effective_volume(void)
+{
+	double eff = cur_volume * gain_linear * fade_factor;
+
+	if (eff < 0.0)
+		eff = 0.0;
+	if (eff > 1.0)
+		eff = 1.0;
+	return eff;
+}
 static int64_t pending_start_ns = -1;
 static bool pending_apply_speed;
 
@@ -106,7 +119,7 @@ bool player_init(player_eos_fn on_eos, void *data)
 	if (tempo)
 		g_object_set(playbin, "audio-filter", tempo, NULL);
 
-	g_object_set(playbin, "volume", cur_volume, NULL);
+	g_object_set(playbin, "volume", effective_volume(), NULL);
 	sync_mute();
 
 	bus = gst_element_get_bus(playbin);
@@ -140,7 +153,7 @@ bool player_open_at(const char *path, int64_t start_ns, bool start_paused)
 	if (!uri)
 		return false;
 	gst_element_set_state(playbin, GST_STATE_NULL);
-	g_object_set(playbin, "uri", uri, "volume", cur_volume, NULL);
+	g_object_set(playbin, "uri", uri, "volume", effective_volume(), NULL);
 	sync_mute();
 	g_free(uri);
 
@@ -238,7 +251,7 @@ void player_set_volume(double vol)
 		vol = 1.0;
 	cur_volume = vol;
 	if (playbin)
-		g_object_set(playbin, "volume", cur_volume, NULL);
+		g_object_set(playbin, "volume", effective_volume(), NULL);
 }
 
 double player_get_volume(void)
@@ -281,4 +294,26 @@ void player_set_speed(double speed)
 double player_get_speed(void)
 {
 	return cur_speed;
+}
+
+void player_set_gain_linear(double gain)
+{
+	if (gain < 0.15)
+		gain = 0.15;
+	if (gain > 2.0)
+		gain = 2.0;
+	gain_linear = gain;
+	if (playbin)
+		g_object_set(playbin, "volume", effective_volume(), NULL);
+}
+
+void player_set_fade_factor(double factor)
+{
+	if (factor < 0.0)
+		factor = 0.0;
+	if (factor > 1.0)
+		factor = 1.0;
+	fade_factor = factor;
+	if (playbin)
+		g_object_set(playbin, "volume", effective_volume(), NULL);
 }

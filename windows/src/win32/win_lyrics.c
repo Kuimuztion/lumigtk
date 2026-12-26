@@ -331,12 +331,14 @@ void win_lyrics_free(struct win_lyrics_doc *doc)
 	doc->lines = NULL;
 	doc->count = 0;
 	doc->cap = 0;
+	doc->offset_ms = 0;
 }
 
 static void doc_push(struct win_lyrics_doc *doc, int64_t time_ms,
 		     const wchar_t *text)
 {
 	struct win_lyric_line *ln;
+	const wchar_t *sep;
 
 	if (!text || !*text)
 		return;
@@ -351,9 +353,21 @@ static void doc_push(struct win_lyrics_doc *doc, int64_t time_ms,
 		doc->cap = ncap;
 	}
 	ln = &doc->lines[doc->count++];
+	memset(ln, 0, sizeof(*ln));
 	ln->time_ms = time_ms;
-	_snwprintf(ln->text, 256, L"%ls", text);
-	ln->text[255] = L'\0';
+	/* 支持行内 " // " 双语分隔符（原文 // 翻译） */
+	sep = wcsstr(text, L" // ");
+	if (sep && sep > text && sep[4]) {
+		size_t mlen = (size_t)(sep - text);
+
+		if (mlen >= 255)
+			mlen = 255;
+		wmemcpy(ln->text, text, mlen);
+		ln->text[mlen] = L'\0';
+		win_swprintf(ln->trans, 256, L"%ls", sep + 4);
+	} else {
+		win_swprintf(ln->text, 256, L"%ls", text);
+	}
 }
 
 static int cmp_lyric_lines(const void *a, const void *b)
@@ -422,9 +436,12 @@ static bool parse_lrc_text(const char *text, struct win_lyrics_doc *out)
 {
 	const char *p = text;
 	bool first = true;
+	int offset_ms = 0;
+	int i;
 
 	if (!p || !*p)
 		return false;
+	out->offset_ms = 0;
 	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
 	    (unsigned char)p[2] == 0xBF)
 		p += 3;
@@ -436,7 +453,6 @@ static bool parse_lrc_text(const char *text, struct win_lyrics_doc *out)
 		int64_t tags[16];
 		int ntags = 0;
 		wchar_t *wt;
-		int i;
 
 		while (*eol && *eol != '\n' && *eol != '\r')
 			++eol;
@@ -459,6 +475,17 @@ static bool parse_lrc_text(const char *text, struct win_lyrics_doc *out)
 		len = strlen(s);
 		while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
 			s[--len] = '\0';
+
+		if (_strnicmp(s, "[offset:", 8) == 0) {
+			long v = strtol(s + 8, NULL, 10);
+
+			if (v < -60000)
+				v = -60000;
+			if (v > 60000)
+				v = 60000;
+			offset_ms = (int)v;
+			continue;
+		}
 
 		while (*s == '[' && ntags < 16) {
 			int64_t ms = 0;
@@ -486,9 +513,46 @@ static bool parse_lrc_text(const char *text, struct win_lyrics_doc *out)
 		win_lyrics_free(out);
 		return false;
 	}
-	qsort(out->lines, (size_t)out->count, sizeof(*out->lines),
-	      cmp_lyric_lines);
-	return true;
+	out->offset_ms = offset_ms;
+	for (i = 0; i < out->count; ++i) {
+		int64_t adj = out->lines[i].time_ms - (int64_t)offset_ms;
+
+		out->lines[i].time_ms = adj < 0 ? 0 : adj;
+	}
+	/* 稳定冒泡/归并保持同时间戳原文在前、译文在后，先用插入排序保序 */
+	for (i = 1; i < out->count; ++i) {
+		struct win_lyric_line key = out->lines[i];
+		int j = i - 1;
+
+		while (j >= 0 && out->lines[j].time_ms > key.time_ms) {
+			out->lines[j + 1] = out->lines[j];
+			--j;
+		}
+		out->lines[j + 1] = key;
+	}
+	/* 合并同时间戳（差值 <= 20ms）的原文与译文双行 */
+	{
+		int dst = 0;
+
+		for (i = 0; i < out->count; ++i) {
+			if (dst > 0 && out->lines[dst - 1].trans[0] == L'\0' &&
+			    out->lines[i].trans[0] == L'\0' &&
+			    llabs(out->lines[i].time_ms -
+				  out->lines[dst - 1].time_ms) <= 20 &&
+			    wcscmp(out->lines[i].text,
+				   out->lines[dst - 1].text) != 0) {
+				win_swprintf(out->lines[dst - 1].trans, 256,
+					     L"%ls", out->lines[i].text);
+				continue;
+			}
+			if (dst != i)
+				out->lines[dst] = out->lines[i];
+			++dst;
+		}
+		out->count = dst;
+	}
+	(void)cmp_lyric_lines;
+	return out->count >= 1;
 }
 
 static bool parse_lrc_file(const wchar_t *path, struct win_lyrics_doc *out)
@@ -524,6 +588,115 @@ static bool parse_lrc_file(const wchar_t *path, struct win_lyrics_doc *out)
 	buf[sz] = '\0';
 	ok = parse_lrc_text(buf, out);
 	free(buf);
+	return ok;
+}
+
+bool win_lyrics_shift_offset(const wchar_t *audio_path,
+			     const wchar_t *track_fname, int delta_ms,
+			     int *out_offset_ms)
+{
+	wchar_t dst[WIN_PATH_CAP];
+	wchar_t src[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	FILE *fp = NULL;
+	char *buf = NULL;
+	size_t sz = 0;
+	int cur_off = 0;
+	int new_off;
+	const char *p;
+	bool ok = false;
+
+	if (!track_fname || !*track_fname ||
+	    !managed_lrc_path(track_fname, dst, WIN_PATH_CAP))
+		return false;
+	if (win_is_regular_file(dst)) {
+		win_swprintf(src, WIN_PATH_CAP, L"%ls", dst);
+	} else if (audio_path && *audio_path) {
+		wchar_t *dot;
+
+		win_swprintf(src, WIN_PATH_CAP, L"%ls", audio_path);
+		dot = wcsrchr(src, L'.');
+		if (!dot)
+			return false;
+		win_swprintf(dot, WIN_PATH_CAP - (size_t)(dot - src), L".lrc");
+		if (!win_is_regular_file(src))
+			return false;
+	} else {
+		return false;
+	}
+
+	if (!GetFileAttributesExW(src, GetFileExInfoStandard, &fad) ||
+	    fad.nFileSizeHigh != 0 || fad.nFileSizeLow == 0 ||
+	    fad.nFileSizeLow > 4U * 1024U * 1024U)
+		return false;
+	sz = (size_t)fad.nFileSizeLow;
+	buf = malloc(sz + 1);
+	if (!buf)
+		return false;
+	fp = _wfopen(src, L"rb");
+	if (!fp || fread(buf, 1, sz, fp) != sz) {
+		if (fp)
+			fclose(fp);
+		free(buf);
+		return false;
+	}
+	fclose(fp);
+	buf[sz] = '\0';
+
+	/* 扫描现有 [offset:...] */
+	p = buf;
+	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+	    (unsigned char)p[2] == 0xBF)
+		p += 3;
+	while (*p) {
+		const char *eol = p;
+
+		while (*eol && *eol != '\n' && *eol != '\r')
+			++eol;
+		if (_strnicmp(p, "[offset:", 8) == 0) {
+			cur_off = (int)strtol(p + 8, NULL, 10);
+			break;
+		}
+		p = eol;
+		while (*p == '\r' || *p == '\n')
+			++p;
+	}
+	new_off = delta_ms == 0 ? 0 : (cur_off + delta_ms);
+	if (new_off < -60000)
+		new_off = -60000;
+	if (new_off > 60000)
+		new_off = 60000;
+
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.off_tmp", dst);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp) {
+		free(buf);
+		return false;
+	}
+	if (new_off != 0)
+		fprintf(fp, "[offset:%d]\n", new_off);
+	p = buf;
+	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+	    (unsigned char)p[2] == 0xBF)
+		p += 3;
+	while (*p) {
+		const char *eol = p;
+
+		while (*eol && *eol != '\n' && *eol != '\r')
+			++eol;
+		if (_strnicmp(p, "[offset:", 8) != 0) {
+			fwrite(p, 1, (size_t)(eol - p), fp);
+			fputc('\n', fp);
+		}
+		p = eol;
+		while (*p == '\r' || *p == '\n')
+			++p;
+	}
+	free(buf);
+	ok = win_atomic_fclose_replace(fp, tmp, dst);
+	if (ok && out_offset_ms)
+		*out_offset_ms = new_off;
 	return ok;
 }
 

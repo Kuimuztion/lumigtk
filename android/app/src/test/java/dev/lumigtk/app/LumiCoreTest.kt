@@ -3,9 +3,14 @@ package dev.lumigtk.app
 
 import android.media.AudioFormat
 import androidx.compose.ui.geometry.Offset
+import dev.lumigtk.app.data.AudioFxEngine
 import dev.lumigtk.app.data.AudioOptimizer
+import dev.lumigtk.app.data.BackupAndUpdateManager
+import dev.lumigtk.app.data.LanSyncManager
+import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.data.TrackLibrary
+import dev.lumigtk.app.data.TrackMetaStore
 import dev.lumigtk.app.data.convertPcmTo16Bit
 import dev.lumigtk.app.data.isSupportedAacSampleRate
 import dev.lumigtk.app.importer.VideoImporter
@@ -579,5 +584,72 @@ class LumiCoreTest {
                 assertFalse(SafeFileOps.isPublicHost("169.254.169.254"))
                 assertFalse(SafeFileOps.isPublicHost("::1"))
                 assertFalse(SafeFileOps.isPublicHost("::ffff:127.0.0.1"))
+        }
+
+        @Test
+        fun upNextQueuePrioritizesPlayNextAndEnqueue() {
+                val nav = QueueNavigator(Random(42))
+                val items = listOf(
+                        TrackItem("/a.m4a", "A", 10L),
+                        TrackItem("/b.m4a", "B", 10L),
+                        TrackItem("/c.m4a", "C", 10L),
+                )
+                nav.updateTracks(items)
+                nav.setPlayMode(PlayMode.LOOP)
+                nav.onTrackSelected("/a.m4a")
+                assertTrue(nav.enqueue("/c.m4a"))
+                assertTrue(nav.playNext("/b.m4a"))
+                assertEquals(listOf("/b.m4a", "/c.m4a"), nav.upNextSnapshot())
+                assertEquals("/b.m4a", nav.nextTrack(naturalEnd = false)?.path)
+                assertEquals(listOf("/c.m4a"), nav.upNextSnapshot())
+                nav.removeUpNext(0)
+                assertTrue(nav.upNextSnapshot().isEmpty())
+                nav.enqueue("/c.m4a")
+                nav.clearUpNext()
+                assertTrue(nav.upNextSnapshot().isEmpty())
+        }
+
+        @Test
+        fun bilingualLyricsAndOffsetParsingWork() {
+                val lrc = """
+                        [offset:500]
+                        [00:10.00]Hello World
+                        [00:10.01]你好世界
+                        [00:20.00]Second Line // 第二行译文
+                """.trimIndent()
+                assertEquals(500, LyricsManager.parseOffsetMs(lrc))
+                val parsed = LyricsManager.parseLrcText(lrc)
+                assertEquals(2, parsed.size)
+                assertEquals(9_500L, parsed[0].timeMs)
+                assertEquals("Hello World", parsed[0].text)
+                assertEquals("你好世界", parsed[0].trans)
+                assertEquals(19_500L, parsed[1].timeMs)
+                assertEquals("Second Line", parsed[1].text)
+                assertEquals("第二行译文", parsed[1].trans)
+        }
+
+        @Test
+        fun batchUrlExtractTagsReplayGainVersionAndLanGuardWork() {
+                val urls = VideoImporter.extractAllSupportedUrls(
+                        "看 https://www.bilibili.com/video/BV1owU9znEsr 和 https://youtu.be/55moNn0leAU 以及重复 https://www.bilibili.com/video/BV1owU9znEsr",
+                )
+                assertEquals(2, urls.size)
+
+                assertEquals(1.0f, AudioFxEngine.dbToLinear(0f), 0.001f)
+                assertTrue(AudioFxEngine.dbToLinear(-6f) in 0.49f..0.51f)
+                assertEquals(
+                        "鸣潮,纯音乐,燃向",
+                        TrackMetaStore.normalizeTags("#鸣潮，纯音乐、 燃向, 鸣潮"),
+                )
+
+                assertTrue(BackupAndUpdateManager.isVersionNewer("v1.5.0", "v1.4.0"))
+                assertFalse(BackupAndUpdateManager.isVersionNewer("v1.4.0", "v1.4.0"))
+                assertFalse(BackupAndUpdateManager.isVersionNewer("v1.3.2", "v1.4.0"))
+
+                assertTrue(LanSyncManager.isPrivateLanIpv4("192.168.1.25"))
+                assertTrue(LanSyncManager.isPrivateLanIpv4("10.0.0.2"))
+                assertTrue(LanSyncManager.isPrivateLanIpv4("172.16.5.9"))
+                assertFalse(LanSyncManager.isPrivateLanIpv4("8.8.8.8"))
+                assertFalse(LanSyncManager.isPrivateLanIpv4("172.32.0.1"))
         }
 }

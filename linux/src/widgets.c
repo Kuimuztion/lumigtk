@@ -167,6 +167,8 @@ struct wavy_scrubber_data {
 	double			frac;
 	double			drag_frac;
 	double			wave_amp;
+	double			energy;
+	bool			reactive;
 	double			phase;
 	int64_t			last_us;
 	guint			tick_id;
@@ -422,6 +424,8 @@ struct polar_ring_data {
 	double			frac;
 	double			drag_frac;
 	double			wave_amp;
+	double			energy;
+	bool			reactive;
 	double			phase;
 	double			spin_rad;
 	int64_t			last_us;
@@ -444,7 +448,9 @@ static gboolean polar_tick(GtkWidget *w, GdkFrameClock *clk, gpointer p)
 	struct polar_ring_data *d = p;
 	int64_t now = gdk_frame_clock_get_frame_time(clk);
 	double dt = d->last_us > 0 ? (double)(now - d->last_us) / 1e6 : 0.016;
-	double target_amp = (d->playing && d->wavy_enabled) ? 6.0 : 0.0;
+	double target_amp = (d->playing && d->wavy_enabled)
+			    ? (d->reactive ? (3.2 + d->energy * 6.8) : 6.0)
+			    : 0.0;
 
 	if (dt < 0.0)
 		dt = 0.0;
@@ -760,6 +766,20 @@ void lumi_polar_ring_set_state(GtkWidget *w, double frac, bool playing,
 	polar_ensure_tick(w, d);
 	if (!d->tick_id)
 		gtk_widget_queue_draw(w);
+}
+
+void lumi_polar_ring_set_energy(GtkWidget *w, double energy, bool reactive)
+{
+	struct polar_ring_data *d = g_object_get_data(G_OBJECT(w), "polar-data");
+
+	if (!d)
+		return;
+	if (energy < 0.0)
+		energy = 0.0;
+	if (energy > 1.0)
+		energy = 1.0;
+	d->energy = energy;
+	d->reactive = reactive;
 }
 
 void lumi_polar_ring_set_cover(GtkWidget *w, const char *cover_path)

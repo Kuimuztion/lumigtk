@@ -34,15 +34,24 @@ internal object SafeFileOps {
         }
 
         /**
+         * 校验单段文件名是否安全（禁止空串、`.`、`..`、路径分隔符与控制字符）。
+         */
+        fun isSafeBaseName(singleName: String): Boolean {
+                if (singleName.isEmpty() || singleName == "." ||
+                        singleName == ".." || singleName.length > 240
+                ) {
+                        return false
+                }
+                return singleName.none {
+                        it == '/' || it == '\\' || it.code < 0x20 || it.code == 0x7F
+                }
+        }
+
+        /**
          * 构造严格位于基准目录下的单段子文件名，拒绝路径分隔符与 `..`。
          */
         fun safeChildFile(baseDir: File, singleName: String): File? {
-                if (singleName.isEmpty() || singleName == "." ||
-                        singleName == ".."
-                ) {
-                        return null
-                }
-                if (singleName.any { it == '/' || it == '\\' || it == '\u0000' }) {
+                if (!isSafeBaseName(singleName)) {
                         return null
                 }
                 val child = File(baseDir, singleName)

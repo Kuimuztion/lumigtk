@@ -11,6 +11,9 @@ typedef void (*import_done_fn)(bool ok, const char *message,
 typedef void (*ytdl_update_done_fn)(bool ok, const char *message, void *data);
 
 char *importer_extract_url(const char *text);
+char **importer_extract_all_urls(const char *text, int *out_count);
+char **importer_expand_playlist(const char *url, int *out_count);
+void importer_free_urls(char **urls, int count);
 
 void importer_start(const char *url, import_progress_fn progress,
 		    import_done_fn done, void *data);
