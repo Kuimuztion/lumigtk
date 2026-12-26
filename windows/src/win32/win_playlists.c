@@ -158,6 +158,8 @@ void win_playlists_load(struct win_playlist_store *store)
 		fclose(fp);
 		return;
 	}
+	int cur_idx = -1;
+
 	while (fgets(line, (int)line_cap, fp)) {
 		char *p = line;
 		size_t len;
@@ -194,10 +196,13 @@ void win_playlists_load(struct win_playlist_store *store)
 			    store_find_id(store, wid) < 0) {
 				pl = store_push(store);
 				if (pl) {
+					cur_idx = store->count - 1;
 					_snwprintf(pl->id, 48, L"%ls", wid);
 					pl->id[47] = L'\0';
 					sanitize_field(pl->name, 128, wname);
-					if (win_is_safe_basename(wcov)) {
+					if (wcov &&
+					    (_wcsicmp(wcov, WIN_COVER_NONE) == 0 ||
+					     win_is_safe_basename(wcov))) {
 						_snwprintf(pl->cover_file, 256,
 							   L"%ls", wcov);
 						pl->cover_file[255] = L'\0';
@@ -208,25 +213,37 @@ void win_playlists_load(struct win_playlist_store *store)
 			free(wname);
 			free(wcov);
 		} else if (p[0] == 'T' && p[1] == '\t') {
-			char *id = p + 2;
-			char *t1 = strchr(id, '\t');
-			wchar_t *wid;
-			wchar_t *wtr;
-			int idx;
+			char *rest = p + 2;
+			char *t1 = strchr(rest, '\t');
 
-			if (!t1 || !t1[1])
-				continue;
-			*t1 = '\0';
-			wid = win_utf8_to_wide(id);
-			wtr = win_utf8_to_wide(t1 + 1);
-			if (wid && wtr && *wtr) {
-				idx = store_find_id(store, wid);
-				if (idx >= 0)
+			if (t1 && t1[1]) {
+				/* Windows 三列格式：T\t<pl_id>\t<track> */
+				wchar_t *wid;
+				wchar_t *wtr;
+				int idx;
+
+				*t1 = '\0';
+				wid = win_utf8_to_wide(rest);
+				wtr = win_utf8_to_wide(t1 + 1);
+				if (wid && wtr && *wtr) {
+					idx = store_find_id(store, wid);
+					if (idx >= 0)
+						playlist_append_track(
+							&store->items[idx],
+							wtr);
+				}
+				free(wid);
+				free(wtr);
+			} else if (*rest && cur_idx >= 0 &&
+				   cur_idx < store->count) {
+				/* 兼容 Linux 两列格式：T\t<track>（修复跨端迁移丢歌） */
+				wchar_t *wtr = win_utf8_to_wide(rest);
+
+				if (wtr && *wtr)
 					playlist_append_track(
-						&store->items[idx], wtr);
+						&store->items[cur_idx], wtr);
+				free(wtr);
 			}
-			free(wid);
-			free(wtr);
 		}
 	}
 	free(line);
@@ -354,8 +371,9 @@ bool win_playlists_delete(struct win_playlist_store *store, int idx)
 	return win_playlists_save(store);
 }
 
-bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
-			     const wchar_t *src_image)
+bool win_playlists_set_cover_cropped(struct win_playlist_store *store, int idx,
+				     const wchar_t *src_image,
+				     float cx, float cy, float cw, float ch)
 {
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t tmp_path[WIN_PATH_CAP];
@@ -375,7 +393,8 @@ bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
 		   (long)InterlockedIncrement(&pl_seq));
 	tmp_path[WIN_PATH_CAP - 1] = L'\0';
 
-	if (!win_covers_save_image(src_image, tmp_path, PL_COVER_MAX_DIM))
+	if (!win_covers_save_cropped_image(src_image, tmp_path, cx, cy, cw, ch,
+					   PL_COVER_MAX_DIM))
 		return false;
 	if (!win_covers_sha256_file_hex(tmp_path, hex)) {
 		DeleteFileW(tmp_path);
@@ -402,13 +421,57 @@ bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
 	return win_playlists_save(store);
 }
 
+bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
+			     const wchar_t *src_image)
+{
+	return win_playlists_set_cover_cropped(store, idx, src_image,
+					       0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool win_playlists_set_cover_none(struct win_playlist_store *store, int idx)
+{
+	wchar_t old_cov[256];
+
+	if (!store || idx < 0 || idx >= store->count)
+		return false;
+	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	old_cov[255] = L'\0';
+	_snwprintf(store->items[idx].cover_file, 256, L"%ls", WIN_COVER_NONE);
+	store->items[idx].cover_file[255] = L'\0';
+	if (old_cov[0] && _wcsicmp(old_cov, WIN_COVER_NONE) != 0)
+		delete_cover_if_unused(store, old_cov, idx);
+	return win_playlists_save(store);
+}
+
+bool win_playlists_clear_cover(struct win_playlist_store *store, int idx)
+{
+	wchar_t old_cov[256];
+
+	if (!store || idx < 0 || idx >= store->count)
+		return false;
+	if (!store->items[idx].cover_file[0])
+		return false;
+	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	old_cov[255] = L'\0';
+	store->items[idx].cover_file[0] = L'\0';
+	if (old_cov[0] && _wcsicmp(old_cov, WIN_COVER_NONE) != 0)
+		delete_cover_if_unused(store, old_cov, idx);
+	return win_playlists_save(store);
+}
+
+bool win_playlists_cover_is_none(const struct win_playlist *pl)
+{
+	return pl && _wcsicmp(pl->cover_file, WIN_COVER_NONE) == 0;
+}
+
 bool win_playlists_cover_path(const struct win_playlist *pl, wchar_t *out,
 			      size_t cap)
 {
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t full[WIN_PATH_CAP];
 
-	if (!pl || !win_is_safe_basename(pl->cover_file) || !out || cap == 0)
+	if (!pl || win_playlists_cover_is_none(pl) ||
+	    !win_is_safe_basename(pl->cover_file) || !out || cap == 0)
 		return false;
 	out[0] = L'\0';
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
@@ -788,17 +851,134 @@ static const wchar_t *home_card_filename(enum win_home_card card)
 	}
 }
 
+static const char *home_card_key(enum win_home_card card)
+{
+	switch (card) {
+	case HOME_CARD_PLAYLISTS:
+		return "playlists";
+	case HOME_CARD_FAVORITES:
+		return "favorites";
+	case HOME_CARD_LIBRARY:
+		return "library";
+	default:
+		return NULL;
+	}
+}
+
+static bool home_covers_tsv_path(wchar_t *out, size_t cap)
+{
+	wchar_t base[WIN_PATH_CAP];
+
+	if (!win_config_dir(base, WIN_PATH_CAP))
+		return false;
+	return win_swprintf(out, cap, L"%ls\\home_covers.tsv", base) > 0;
+}
+
+static void home_state_load(wchar_t vals[HOME_CARD_COUNT][256])
+{
+	wchar_t path[WIN_PATH_CAP];
+	FILE *fp;
+	char line[1024];
+	int i;
+
+	for (i = 0; i < HOME_CARD_COUNT; ++i)
+		vals[i][0] = L'\0';
+	if (!home_covers_tsv_path(path, WIN_PATH_CAP))
+		return;
+	fp = _wfopen(path, L"rb");
+	if (!fp)
+		return;
+	while (fgets(line, sizeof(line), fp)) {
+		char *tab;
+		size_t len = strlen(line);
+
+		while (len > 0 && (line[len - 1] == '\r' ||
+				   line[len - 1] == '\n'))
+			line[--len] = '\0';
+		if (!line[0] || line[0] == '#')
+			continue;
+		tab = strchr(line, '\t');
+		if (!tab || !tab[1])
+			continue;
+		*tab = '\0';
+		for (i = 0; i < HOME_CARD_COUNT; ++i) {
+			const char *k = home_card_key((enum win_home_card)i);
+
+			if (k && strcmp(line, k) == 0) {
+				wchar_t *wv = win_utf8_to_wide(tab + 1);
+
+				if (wv && (_wcsicmp(wv, WIN_COVER_NONE) == 0 ||
+					   win_is_safe_basename(wv)))
+					win_swprintf(vals[i], 256, L"%ls", wv);
+				free(wv);
+				break;
+			}
+		}
+	}
+	fclose(fp);
+}
+
+static bool home_state_save(wchar_t vals[HOME_CARD_COUNT][256])
+{
+	wchar_t path[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+	FILE *fp;
+	int i;
+
+	if (!home_covers_tsv_path(path, WIN_PATH_CAP))
+		return false;
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fprintf(fp, "# lumigtk-home-covers v1\n");
+	for (i = 0; i < HOME_CARD_COUNT; ++i) {
+		const char *k = home_card_key((enum win_home_card)i);
+
+		if (k && vals[i][0]) {
+			char *uv = win_wide_to_utf8(vals[i]);
+
+			if (uv) {
+				fprintf(fp, "%s\t%s\n", k, uv);
+				free(uv);
+			}
+		}
+	}
+	return win_atomic_fclose_replace(fp, tmp, path);
+}
+
+bool win_home_cover_is_none(enum win_home_card card)
+{
+	wchar_t vals[HOME_CARD_COUNT][256];
+
+	if (card < 0 || card >= HOME_CARD_COUNT)
+		return false;
+	home_state_load(vals);
+	return _wcsicmp(vals[card], WIN_COVER_NONE) == 0;
+}
+
 bool win_home_cover_get(enum win_home_card card, wchar_t *out, size_t cap)
 {
 	const wchar_t *fn = home_card_filename(card);
+	wchar_t vals[HOME_CARD_COUNT][256];
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t full[WIN_PATH_CAP];
 
 	if (!fn || !out || cap == 0)
 		return false;
 	out[0] = L'\0';
+	home_state_load(vals);
+	if (_wcsicmp(vals[card], WIN_COVER_NONE) == 0)
+		return false;
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return false;
+	if (win_is_safe_basename(vals[card])) {
+		win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, vals[card]);
+		if (win_is_regular_file(full)) {
+			win_swprintf(out, cap, L"%ls", full);
+			return true;
+		}
+	}
 	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
 	full[WIN_PATH_CAP - 1] = L'\0';
 	if (!win_is_regular_file(full))
@@ -808,9 +988,12 @@ bool win_home_cover_get(enum win_home_card card, wchar_t *out, size_t cap)
 	return true;
 }
 
-bool win_home_cover_set(enum win_home_card card, const wchar_t *src_image)
+bool win_home_cover_set_cropped(enum win_home_card card,
+				const wchar_t *src_image,
+				float cx, float cy, float cw, float ch)
 {
 	const wchar_t *fn = home_card_filename(card);
+	wchar_t vals[HOME_CARD_COUNT][256];
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t dst[WIN_PATH_CAP];
 
@@ -820,20 +1003,61 @@ bool win_home_cover_set(enum win_home_card card, const wchar_t *src_image)
 		return false;
 	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
 	dst[WIN_PATH_CAP - 1] = L'\0';
-	return win_covers_save_image(src_image, dst, 960);
+	if (!win_covers_save_cropped_image(src_image, dst, cx, cy, cw, ch, 960))
+		return false;
+	home_state_load(vals);
+	win_swprintf(vals[card], 256, L"%ls", fn);
+	home_state_save(vals);
+	return true;
+}
+
+bool win_home_cover_set(enum win_home_card card, const wchar_t *src_image)
+{
+	return win_home_cover_set_cropped(card, src_image,
+					  0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool win_home_cover_set_none(enum win_home_card card)
+{
+	const wchar_t *fn = home_card_filename(card);
+	wchar_t vals[HOME_CARD_COUNT][256];
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t full[WIN_PATH_CAP];
+
+	if (!fn)
+		return false;
+	if (win_playlists_dir(dir, WIN_PATH_CAP)) {
+		win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
+		DeleteFileW(full);
+	}
+	home_state_load(vals);
+	win_swprintf(vals[card], 256, L"%ls", WIN_COVER_NONE);
+	return home_state_save(vals);
 }
 
 bool win_home_cover_clear(enum win_home_card card)
 {
 	const wchar_t *fn = home_card_filename(card);
+	wchar_t vals[HOME_CARD_COUNT][256];
 	wchar_t dir[WIN_PATH_CAP];
 	wchar_t full[WIN_PATH_CAP];
+	bool changed = false;
 
-	if (!fn || !win_playlists_dir(dir, WIN_PATH_CAP))
+	if (!fn)
 		return false;
-	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
-	full[WIN_PATH_CAP - 1] = L'\0';
-	return DeleteFileW(full) != FALSE;
+	if (win_playlists_dir(dir, WIN_PATH_CAP)) {
+		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
+		full[WIN_PATH_CAP - 1] = L'\0';
+		if (DeleteFileW(full) != FALSE)
+			changed = true;
+	}
+	home_state_load(vals);
+	if (vals[card][0]) {
+		vals[card][0] = L'\0';
+		home_state_save(vals);
+		changed = true;
+	}
+	return changed;
 }
 
 static bool playlist_file_is_referenced(const struct win_playlist_store *st,

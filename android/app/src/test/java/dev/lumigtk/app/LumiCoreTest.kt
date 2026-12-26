@@ -702,4 +702,47 @@ class LumiCoreTest {
                         tmpDir.deleteRecursively()
                 }
         }
+
+        @Test
+        fun updateMetadataSecuritySha256NotesAndExtWhitelistWork() {
+                val goodSha = "CB75E50D869DEC1E35D6BFCA8061FEAA921BF30BD40A776268732D612CDB4284"
+                assertTrue(BackupAndUpdateManager.isValidSha256Hex(goodSha))
+                assertTrue(BackupAndUpdateManager.constantTimeHexEq(goodSha, goodSha.lowercase()))
+                assertFalse(BackupAndUpdateManager.constantTimeHexEq(goodSha, goodSha.dropLast(1) + "0"))
+                assertFalse(BackupAndUpdateManager.isValidSha256Hex("short"))
+                assertFalse(BackupAndUpdateManager.isValidSha256Hex("Z".repeat(64)))
+
+                val md = "## 新特性\n- **封面裁剪**：支持拖动与缩放\n---\n### 修复\n* 修复 `302` 问题"
+                val formatted = BackupAndUpdateManager.formatMarkdownNotes(md)
+                assertTrue(formatted.contains("▌ 新特性"))
+                assertTrue(formatted.contains("• 封面裁剪：支持拖动与缩放"))
+                assertTrue(formatted.contains("▌ 修复"))
+                assertFalse(formatted.contains("**"))
+                assertFalse(formatted.contains("`"))
+
+                assertTrue(SafeFileOps.isAllowedImageExt("cover.JPG"))
+                assertTrue(SafeFileOps.isAllowedImageExt("a.webp"))
+                assertFalse(SafeFileOps.isAllowedImageExt("evil.exe"))
+                assertFalse(SafeFileOps.isAllowedImageExt("script.sh"))
+                assertTrue(SafeFileOps.isAllowedLrcExt("song.lrc"))
+                assertFalse(SafeFileOps.isAllowedLrcExt("song.sh"))
+
+                val goodRes = dev.lumigtk.app.data.UpdateCheckResult(
+                        ok = true,
+                        hasUpdate = true,
+                        currentVersion = "v1.4.3",
+                        latestVersion = "v1.4.4",
+                        summary = "ok",
+                        assetName = "LumiGTK-v1.4.4-android-arm64-v8a.apk",
+                        assetUrl = "https://lumigtk.mikutrive.us.ci/downloads/LumiGTK-v1.4.4-android-arm64-v8a.apk",
+                        assetSha256 = goodSha,
+                )
+                assertTrue(goodRes.canAutoUpdate)
+                val badHostRes = goodRes.copy(
+                        assetUrl = "https://evil.example.com/downloads/LumiGTK-v1.4.4-android-arm64-v8a.apk",
+                )
+                assertFalse(badHostRes.canAutoUpdate)
+                val noShaRes = goodRes.copy(assetSha256 = "")
+                assertFalse(noShaRes.canAutoUpdate)
+        }
 }

@@ -93,6 +93,13 @@ void win_settings_save(const struct win_settings *s);
 void win_settings_set_wallpaper(struct win_settings *s, const wchar_t *path);
 
 /*
+ * win_settings_set_wallpaper_cropped - 按归一化裁剪区域保存壁纸到配置目录并取色
+ */
+bool win_settings_set_wallpaper_cropped(struct win_settings *s,
+					const wchar_t *src_path,
+					float cx, float cy, float cw, float ch);
+
+/*
  * win_settings_clear_wallpaper - 清除当前壁纸路径（保留现有配色）
  */
 void win_settings_clear_wallpaper(struct win_settings *s);

@@ -246,6 +246,35 @@ class CoverStore(private val context: Context) {
         }
 
         /**
+         * 从已裁剪区域保存曲目自定义封面（基于 SHA-256 去重）。
+         */
+        fun setCustomCoverCropped(
+                trackFileName: String,
+                srcFile: File,
+                cx: Float,
+                cy: Float,
+                cw: Float,
+                ch: Float,
+        ): String? {
+                if (trackFileName.isEmpty() || !srcFile.isFile) {
+                        return null
+                }
+                val tmpFile = File(
+                        coversDir(),
+                        ".cov_${UUID.randomUUID().toString().take(8)}.tmp",
+                )
+                val saved = SafeFileOps.saveCroppedImageFile(
+                        srcFile, tmpFile, cx, cy, cw, ch, COVER_MAX_DIM,
+                )
+                if (!saved) {
+                        tmpFile.delete()
+                        return null
+                }
+                val dstName = finalizeContentAddressedCover(tmpFile) ?: return null
+                return commitCoverFile(trackFileName, dstName, isCustom = true)
+        }
+
+        /**
          * 从本地图片文件登记自动抓取的视频/音频封面（不覆盖用户自定义封面，基于 SHA-256 去重）。
          */
         fun setAutoCover(trackFileName: String, srcImage: File): String? {

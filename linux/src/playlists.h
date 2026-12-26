@@ -34,8 +34,16 @@ bool playlists_save(const struct playlist_store *st);
 int playlists_create(struct playlist_store *st, const char *name);
 bool playlists_rename(struct playlist_store *st, int idx, const char *name);
 bool playlists_delete(struct playlist_store *st, int idx);
+#define COVER_NONE_SENTINEL	":none"
+
 bool playlists_set_cover(struct playlist_store *st, int idx,
 			 const char *src_image);
+bool playlists_set_cover_cropped(struct playlist_store *st, int idx,
+				 const char *src_image,
+				 float cx, float cy, float cw, float ch);
+bool playlists_set_cover_none(struct playlist_store *st, int idx);
+bool playlists_clear_cover(struct playlist_store *st, int idx);
+bool playlists_cover_is_none(const struct playlist_item *pl);
 char *playlists_cover_path(const struct playlist_item *pl);
 bool playlists_contains(const struct playlist_item *pl, const char *fname);
 int playlists_add_track(struct playlist_store *st, int idx, const char *fname);
@@ -59,7 +67,11 @@ void favorites_on_track_rename(struct favorites_store *fav,
 void favorites_on_track_delete(struct favorites_store *fav, const char *fname);
 
 char *home_cover_get(enum home_card_kind card);
+bool home_cover_is_none(enum home_card_kind card);
 bool home_cover_set(enum home_card_kind card, const char *src_image);
+bool home_cover_set_cropped(enum home_card_kind card, const char *src_image,
+			    float cx, float cy, float cw, float ch);
+bool home_cover_set_none(enum home_card_kind card);
 bool home_cover_clear(enum home_card_kind card);
 
 uint64_t playlists_orphan_bytes(const struct playlist_store *st);

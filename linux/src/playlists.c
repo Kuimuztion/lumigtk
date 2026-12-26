@@ -80,20 +80,49 @@ void playlists_load(struct playlist_store *st)
 					cur->id = g_strdup(cols[0]);
 					cur->name = g_strdup(cols[1]);
 					if (g_strv_length(cols) >= 3 &&
-					    is_safe_basename(cols[2]))
+					    (strcmp(cols[2],
+						    COVER_NONE_SENTINEL) == 0 ||
+					     is_safe_basename(cols[2])))
 						cur->cover_file = g_strdup(cols[2]);
 					cur->tracks = g_ptr_array_new_with_free_func(
 						g_free);
 					g_ptr_array_add(st->items, cur);
 				}
 				g_strfreev(cols);
-			} else if (ln[0] == 'T' && ln[1] == '\t' && cur) {
-				char *t = g_strstrip(g_strdup(ln + 2));
+			} else if (ln[0] == 'T' && ln[1] == '\t') {
+				const char *rest = ln + 2;
+				const char *tab = strchr(rest, '\t');
 
-				if (*t)
-					g_ptr_array_add(cur->tracks, t);
-				else
+				if (tab && tab[1]) {
+					/* 兼容 Windows 三列格式 T\t<pl_id>\t<track> */
+					char *pid = g_strndup(
+						rest, (gsize)(tab - rest));
+					char *t = g_strstrip(g_strdup(tab + 1));
+					guint k;
+
+					for (k = 0; k < st->items->len; ++k) {
+						struct playlist_item *it =
+							g_ptr_array_index(
+								st->items, k);
+
+						if (strcmp(it->id, pid) == 0 &&
+						    *t) {
+							g_ptr_array_add(
+								it->tracks, t);
+							t = NULL;
+							break;
+						}
+					}
 					g_free(t);
+					g_free(pid);
+				} else if (cur) {
+					char *t = g_strstrip(g_strdup(rest));
+
+					if (*t)
+						g_ptr_array_add(cur->tracks, t);
+					else
+						g_free(t);
+				}
 			}
 		}
 		g_strfreev(lines);
@@ -122,7 +151,7 @@ bool playlists_save(const struct playlist_store *st)
 		for (j = 0; j < pl->tracks->len; ++j) {
 			const char *t = g_ptr_array_index(pl->tracks, j);
 
-			g_string_append_printf(buf, "T\t%s\n", t);
+			g_string_append_printf(buf, "T\t%s\t%s\n", pl->id, t);
 		}
 	}
 	ok = atomic_write_file(p, buf->str, buf->len);
@@ -226,8 +255,9 @@ bool playlists_delete(struct playlist_store *st, int idx)
 	return playlists_save(st);
 }
 
-bool playlists_set_cover(struct playlist_store *st, int idx,
-			 const char *src_image)
+bool playlists_set_cover_cropped(struct playlist_store *st, int idx,
+				 const char *src_image,
+				 float cx, float cy, float cw, float ch)
 {
 	struct playlist_item *pl;
 	char *dir;
@@ -244,7 +274,7 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 	tmp_name = g_strdup_printf(".pl_%08x.tmp", g_random_int());
 	tmp_path = g_build_filename(dir, tmp_name, NULL);
 	g_free(tmp_name);
-	if (!covers_save_scaled_jpeg(src_image, tmp_path, 640, true)) {
+	if (!covers_save_cropped_jpeg(src_image, tmp_path, cx, cy, cw, ch, 640)) {
 		g_unlink(tmp_path);
 		g_free(tmp_path);
 		g_free(dir);
@@ -257,7 +287,6 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 		g_free(dir);
 		return false;
 	}
-	/* 歌单封面按内容 SHA-256 去重：多个歌单共用同一封面仅存一份 */
 	new_file = g_strdup_printf("pl_%s.jpg", hex);
 	g_free(hex);
 	dst = g_build_filename(dir, new_file, NULL);
@@ -287,12 +316,69 @@ bool playlists_set_cover(struct playlist_store *st, int idx,
 	return playlists_save(st);
 }
 
+bool playlists_set_cover(struct playlist_store *st, int idx,
+			 const char *src_image)
+{
+	return playlists_set_cover_cropped(st, idx, src_image,
+					   0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool playlists_set_cover_none(struct playlist_store *st, int idx)
+{
+	struct playlist_item *pl;
+
+	if (!st || idx < 0 || idx >= (int)st->items->len)
+		return false;
+	pl = g_ptr_array_index(st->items, idx);
+	if (is_safe_basename(pl->cover_file) &&
+	    !pl_cover_used_elsewhere(st, pl->cover_file, idx)) {
+		char *dir = playlists_dir();
+		char *old = g_build_filename(dir, pl->cover_file, NULL);
+
+		g_unlink(old);
+		g_free(old);
+		g_free(dir);
+	}
+	g_free(pl->cover_file);
+	pl->cover_file = g_strdup(COVER_NONE_SENTINEL);
+	return playlists_save(st);
+}
+
+bool playlists_clear_cover(struct playlist_store *st, int idx)
+{
+	struct playlist_item *pl;
+
+	if (!st || idx < 0 || idx >= (int)st->items->len)
+		return false;
+	pl = g_ptr_array_index(st->items, idx);
+	if (!pl->cover_file || !*pl->cover_file)
+		return false;
+	if (is_safe_basename(pl->cover_file) &&
+	    !pl_cover_used_elsewhere(st, pl->cover_file, idx)) {
+		char *dir = playlists_dir();
+		char *old = g_build_filename(dir, pl->cover_file, NULL);
+
+		g_unlink(old);
+		g_free(old);
+		g_free(dir);
+	}
+	g_clear_pointer(&pl->cover_file, g_free);
+	return playlists_save(st);
+}
+
+bool playlists_cover_is_none(const struct playlist_item *pl)
+{
+	return pl && pl->cover_file &&
+	       strcmp(pl->cover_file, COVER_NONE_SENTINEL) == 0;
+}
+
 char *playlists_cover_path(const struct playlist_item *pl)
 {
 	char *dir;
 	char *full;
 
-	if (!pl || !is_safe_basename(pl->cover_file))
+	if (!pl || playlists_cover_is_none(pl) ||
+	    !is_safe_basename(pl->cover_file))
 		return NULL;
 	dir = playlists_dir();
 	full = g_build_filename(dir, pl->cover_file, NULL);
@@ -573,7 +659,9 @@ static void load_home_map(char *names[HOME_CARD_COUNT])
 					if (strcmp(cols[0], home_keys[i]) == 0) {
 						char *val = g_strstrip(cols[1]);
 
-						if (is_safe_basename(val)) {
+						if (strcmp(val,
+							   COVER_NONE_SENTINEL) == 0 ||
+						    is_safe_basename(val)) {
 							g_free(names[i]);
 							names[i] = g_strdup(val);
 						}
@@ -606,6 +694,22 @@ static bool save_home_map(char *const names[HOME_CARD_COUNT])
 	return ok;
 }
 
+bool home_cover_is_none(enum home_card_kind card)
+{
+	char *names[HOME_CARD_COUNT];
+	bool is_none = false;
+	int i;
+
+	if (card < 0 || card >= HOME_CARD_COUNT)
+		return false;
+	load_home_map(names);
+	if (names[card] && strcmp(names[card], COVER_NONE_SENTINEL) == 0)
+		is_none = true;
+	for (i = 0; i < HOME_CARD_COUNT; ++i)
+		g_free(names[i]);
+	return is_none;
+}
+
 char *home_cover_get(enum home_card_kind card)
 {
 	char *names[HOME_CARD_COUNT];
@@ -615,7 +719,8 @@ char *home_cover_get(enum home_card_kind card)
 	if (card < 0 || card >= HOME_CARD_COUNT)
 		return NULL;
 	load_home_map(names);
-	if (names[card] && *names[card]) {
+	if (names[card] && *names[card] &&
+	    strcmp(names[card], COVER_NONE_SENTINEL) != 0) {
 		char *dir = playlists_dir();
 		char *full = g_build_filename(dir, names[card], NULL);
 
@@ -630,7 +735,8 @@ char *home_cover_get(enum home_card_kind card)
 	return res;
 }
 
-bool home_cover_set(enum home_card_kind card, const char *src_image)
+bool home_cover_set_cropped(enum home_card_kind card, const char *src_image,
+			    float cx, float cy, float cw, float ch)
 {
 	char *names[HOME_CARD_COUNT];
 	char *dir;
@@ -645,7 +751,7 @@ bool home_cover_set(enum home_card_kind card, const char *src_image)
 	new_file = g_strdup_printf("home_%s_%08x.jpg",
 				   home_keys[card], g_random_int());
 	dst = g_build_filename(dir, new_file, NULL);
-	if (!covers_save_scaled_jpeg(src_image, dst, 960, false)) {
+	if (!covers_save_cropped_jpeg(src_image, dst, cx, cy, cw, ch, 960)) {
 		g_unlink(dst);
 		g_free(dst);
 		g_free(new_file);
@@ -669,10 +775,15 @@ bool home_cover_set(enum home_card_kind card, const char *src_image)
 	return ok;
 }
 
-bool home_cover_clear(enum home_card_kind card)
+bool home_cover_set(enum home_card_kind card, const char *src_image)
+{
+	return home_cover_set_cropped(card, src_image, 0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool home_cover_set_none(enum home_card_kind card)
 {
 	char *names[HOME_CARD_COUNT];
-	bool changed = false;
+	bool ok;
 	int i;
 
 	if (card < 0 || card >= HOME_CARD_COUNT)
@@ -685,6 +796,33 @@ bool home_cover_clear(enum home_card_kind card)
 		g_unlink(old);
 		g_free(old);
 		g_free(dir);
+	}
+	g_free(names[card]);
+	names[card] = g_strdup(COVER_NONE_SENTINEL);
+	ok = save_home_map(names);
+	for (i = 0; i < HOME_CARD_COUNT; ++i)
+		g_free(names[i]);
+	return ok;
+}
+
+bool home_cover_clear(enum home_card_kind card)
+{
+	char *names[HOME_CARD_COUNT];
+	bool changed = false;
+	int i;
+
+	if (card < 0 || card >= HOME_CARD_COUNT)
+		return false;
+	load_home_map(names);
+	if (names[card] && *names[card]) {
+		if (is_safe_basename(names[card])) {
+			char *dir = playlists_dir();
+			char *old = g_build_filename(dir, names[card], NULL);
+
+			g_unlink(old);
+			g_free(old);
+			g_free(dir);
+		}
 		g_clear_pointer(&names[card], g_free);
 		save_home_map(names);
 		changed = true;

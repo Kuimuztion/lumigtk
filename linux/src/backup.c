@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * Linux 端跨端 .lumibak 迁移备份（与 Windows / Android 100% 字节级互通）
- * 与官方服务器（https://lumigtk.mikutrive.us.ci/api/overview）更新检测模块。
+ * 与官方服务器（https://lumigtk.mikutrive.us.ci）更新检测及完整更新说明解析模块。
  */
+#include <ctype.h>
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <stdint.h>
@@ -14,12 +15,17 @@
 #include "backup.h"
 #include "common.h"
 
-#define BAK_MAGIC	"LUMIBAK1"
-#define BAK_EOF		"LUMIEOF1"
-#define BAK_MAX_FILE	(256ULL * 1024ULL * 1024ULL)
-#define BAK_MAX_ENTRIES	20000U
-#define UPDATE_API_URL	"https://lumigtk.mikutrive.us.ci/api/overview"
-#define UPDATE_SITE_URL	"https://lumigtk.mikutrive.us.ci/#download"
+#define BAK_MAGIC		"LUMIBAK1"
+#define BAK_EOF			"LUMIEOF1"
+#define BAK_MAX_FILE		(256ULL * 1024ULL * 1024ULL)
+#define BAK_MAX_TOTAL		(4ULL * 1024ULL * 1024ULL * 1024ULL)
+#define BAK_MAX_ENTRIES		20000U
+
+#define UPDATE_FAST_URL		"https://lumigtk.mikutrive.us.ci/api/update-check?platform=linux"
+#define UPDATE_API_URL		"https://lumigtk.mikutrive.us.ci/api/overview"
+#define UPDATE_RELEASES_URL	"https://lumigtk.mikutrive.us.ci/source/releases.json"
+#define UPDATE_RELEASES_FALL	"https://lumigtk.mikutrive.us.ci/api/releases"
+#define UPDATE_SITE_URL		"https://lumigtk.mikutrive.us.ci/#download"
 
 struct bak_entry {
 	char		*src_path;
@@ -33,7 +39,9 @@ struct update_job {
 	bool			ok;
 	bool			has_update;
 	char			latest_ver[32];
+	char			release_title[128];
 	char			summary[256];
+	char			*release_notes;
 };
 
 static void bak_entry_free(gpointer p)
@@ -47,24 +55,24 @@ static void bak_entry_free(gpointer p)
 	g_free(e);
 }
 
-static void write_be16(FILE *fp, uint16_t v)
+static bool write_be16(FILE *fp, uint16_t v)
 {
 	uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xFF) };
 
-	fwrite(b, 1, 2, fp);
+	return fwrite(b, 1, 2, fp) == 2;
 }
 
-static void write_be32(FILE *fp, uint32_t v)
+static bool write_be32(FILE *fp, uint32_t v)
 {
 	uint8_t b[4] = {
 		(uint8_t)(v >> 24), (uint8_t)((v >> 16) & 0xFF),
 		(uint8_t)((v >> 8) & 0xFF), (uint8_t)(v & 0xFF),
 	};
 
-	fwrite(b, 1, 4, fp);
+	return fwrite(b, 1, 4, fp) == 4;
 }
 
-static void write_be64(FILE *fp, uint64_t v)
+static bool write_be64(FILE *fp, uint64_t v)
 {
 	uint8_t b[8];
 	int i;
@@ -73,7 +81,7 @@ static void write_be64(FILE *fp, uint64_t v)
 		b[i] = (uint8_t)(v & 0xFF);
 		v >>= 8;
 	}
-	fwrite(b, 1, 8, fp);
+	return fwrite(b, 1, 8, fp) == 8;
 }
 
 static bool read_be16(FILE *fp, uint16_t *out)
@@ -109,6 +117,26 @@ static bool read_be64(FILE *fp, uint64_t *out)
 		v = (v << 8) | b[i];
 	*out = v;
 	return true;
+}
+
+static bool is_allowed_img_ext(const char *name)
+{
+	const char *dot = name ? strrchr(name, '.') : NULL;
+
+	if (!dot)
+		return false;
+	return g_ascii_strcasecmp(dot, ".jpg") == 0 ||
+	       g_ascii_strcasecmp(dot, ".jpeg") == 0 ||
+	       g_ascii_strcasecmp(dot, ".png") == 0 ||
+	       g_ascii_strcasecmp(dot, ".webp") == 0 ||
+	       g_ascii_strcasecmp(dot, ".bmp") == 0;
+}
+
+static bool is_allowed_lrc_ext(const char *name)
+{
+	const char *dot = name ? strrchr(name, '.') : NULL;
+
+	return dot && g_ascii_strcasecmp(dot, ".lrc") == 0;
 }
 
 static void bak_add_file(GPtrArray *list, const char *src, const char *rel)
@@ -157,8 +185,8 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 {
 	static const char *const meta_files[] = {
 		"settings.ini", "track_order.txt", "playlists.tsv",
-		"favorites.tsv", "sources.tsv", "tags.tsv",
-		"stats.tsv", "replaygain.tsv",
+		"home_covers.tsv", "favorites.tsv", "sources.tsv",
+		"tags.tsv", "stats.tsv", "replaygain.tsv",
 	};
 	GPtrArray *list;
 	char *cfg = config_dir();
@@ -187,6 +215,9 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 	dir = covers_dir();
 	bak_collect_dir(list, dir, "covers");
 	g_free(dir);
+	dir = playlists_dir();
+	bak_collect_dir(list, dir, "playlists");
+	g_free(dir);
 	dir = lyrics_dir();
 	bak_collect_dir(list, dir, "lyrics");
 	g_free(dir);
@@ -204,8 +235,9 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 			g_snprintf(err_msg, err_cap, "无法创建备份文件");
 		goto cleanup;
 	}
-	fwrite(BAK_MAGIC, 1, 8, fp);
-	write_be32(fp, (uint32_t)list->len);
+	if (fwrite(BAK_MAGIC, 1, 8, fp) != 8 ||
+	    !write_be32(fp, (uint32_t)list->len))
+		goto write_fail;
 
 	for (i = 0; i < list->len; ++i) {
 		const struct bak_entry *e = g_ptr_array_index(list, i);
@@ -213,31 +245,44 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 		uint16_t plen = (uint16_t)strlen(e->rel_path);
 		uint64_t rem = e->size;
 
-		write_be16(fp, plen);
-		fwrite(e->rel_path, 1, plen, fp);
+		if (!write_be16(fp, plen) ||
+		    fwrite(e->rel_path, 1, plen, fp) != plen) {
+			if (sf)
+				fclose(sf);
+			goto write_fail;
+		}
 		if (!sf) {
-			write_be64(fp, 0);
+			if (!write_be64(fp, 0))
+				goto write_fail;
 			continue;
 		}
-		write_be64(fp, rem);
+		if (!write_be64(fp, rem)) {
+			fclose(sf);
+			goto write_fail;
+		}
 		while (rem > 0) {
 			size_t want = rem > 65536 ? 65536 : (size_t)rem;
 			size_t nr = fread(io_buf, 1, want, sf);
 
 			if (nr == 0)
 				break;
-			fwrite(io_buf, 1, nr, fp);
+			if (fwrite(io_buf, 1, nr, fp) != nr) {
+				fclose(sf);
+				goto write_fail;
+			}
 			rem -= nr;
 		}
 		fclose(sf);
 		while (rem > 0) {
 			uint8_t zero = 0;
 
-			fwrite(&zero, 1, 1, fp);
+			if (fwrite(&zero, 1, 1, fp) != 1)
+				goto write_fail;
 			--rem;
 		}
 	}
-	fwrite(BAK_EOF, 1, 8, fp);
+	if (fwrite(BAK_EOF, 1, 8, fp) != 8)
+		goto write_fail;
 	if (!ferror(fp) && fflush(fp) == 0 && fclose(fp) == 0) {
 		fp = NULL;
 		ok = move_or_copy_replace(tmp, dst_path);
@@ -246,6 +291,11 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 		*out_files = (int)list->len;
 	else if (!ok && err_msg)
 		g_snprintf(err_msg, err_cap, "写入备份文件失败");
+	goto cleanup;
+
+write_fail:
+	if (err_msg)
+		g_snprintf(err_msg, err_cap, "磁盘空间不足或写入备份失败");
 
 cleanup:
 	if (fp) {
@@ -275,6 +325,7 @@ static char *resolve_restore_target(const char *rel)
 		return NULL;
 	if (strncmp(rel, "meta/", 5) == 0) {
 		if (strcmp(name, "playlists.tsv") == 0 ||
+		    strcmp(name, "home_covers.tsv") == 0 ||
 		    strcmp(name, "favorites.tsv") == 0 ||
 		    strcmp(name, "track_order.txt") == 0 ||
 		    strcmp(name, "sources.tsv") == 0 ||
@@ -284,9 +335,14 @@ static char *resolve_restore_target(const char *rel)
 		    strcmp(name, "settings.ini") == 0)
 			dir = config_dir();
 	} else if (strncmp(rel, "covers/", 7) == 0) {
-		dir = covers_dir();
+		if (is_allowed_img_ext(name))
+			dir = covers_dir();
+	} else if (strncmp(rel, "playlists/", 10) == 0) {
+		if (is_allowed_img_ext(name))
+			dir = playlists_dir();
 	} else if (strncmp(rel, "lyrics/", 7) == 0) {
-		dir = lyrics_dir();
+		if (is_allowed_lrc_ext(name))
+			dir = lyrics_dir();
 	} else if (strncmp(rel, "audio/", 6) == 0) {
 		if (is_supported_audio(name))
 			dir = audio_dir();
@@ -305,6 +361,7 @@ bool backup_import(const char *src_path, int *out_files,
 	uint8_t *io_buf = NULL;
 	char magic[8];
 	uint32_t count = 0;
+	uint64_t total_bytes = 0;
 	uint32_t i;
 	int restored = 0;
 	bool ok = false;
@@ -343,8 +400,14 @@ bool backup_import(const char *src_path, int *out_files,
 		if (fread(rel, 1, plen, fp) != plen)
 			goto cleanup;
 		rel[plen] = '\0';
-		if (!read_be64(fp, &dlen) || dlen > BAK_MAX_FILE)
+		if (!read_be64(fp, &dlen) || dlen > BAK_MAX_FILE ||
+		    total_bytes + dlen > BAK_MAX_TOTAL) {
+			if (err_msg)
+				g_snprintf(err_msg, err_cap,
+					   "备份文件总大小超出安全上限");
 			goto cleanup;
+		}
+		total_bytes += dlen;
 		dst = resolve_restore_target(rel);
 		if (dst) {
 			tmp = g_strdup_printf("%s.bak_tmp", dst);
@@ -364,8 +427,16 @@ bool backup_import(const char *src_path, int *out_files,
 				g_free(dst);
 				goto cleanup;
 			}
-			if (df)
-				fwrite(io_buf, 1, nr, df);
+			if (df && fwrite(io_buf, 1, nr, df) != nr) {
+				fclose(df);
+				g_unlink(tmp);
+				g_free(tmp);
+				g_free(dst);
+				if (err_msg)
+					g_snprintf(err_msg, err_cap,
+						   "磁盘空间不足，恢复中断");
+				goto cleanup;
+			}
 			rem -= nr;
 		}
 		if (df) {
@@ -393,7 +464,7 @@ cleanup:
 	return ok;
 }
 
-/* ---------- 官方服务器检查更新 ---------- */
+/* ---------- 官方服务器检查更新与完整更新说明解析 ---------- */
 
 static bool version_is_newer(const char *remote, const char *local)
 {
@@ -417,13 +488,158 @@ static bool version_is_newer(const char *remote, const char *local)
 	return false;
 }
 
+static char *parse_json_str_at(const char *q, size_t max_bytes)
+{
+	const char *p = q;
+	GString *out;
+
+	if (!p || *p != '"')
+		return NULL;
+	++p;
+	out = g_string_sized_new(256);
+	while (*p && *p != '"' && out->len < max_bytes) {
+		if (*p == '\\' && p[1]) {
+			++p;
+			switch (*p) {
+			case 'n':
+				g_string_append_c(out, '\n');
+				++p;
+				break;
+			case 'r':
+				++p;
+				break;
+			case 't':
+				g_string_append_c(out, '\t');
+				++p;
+				break;
+			case '"':
+			case '\\':
+			case '/':
+				g_string_append_c(out, *p++);
+				break;
+			case 'u':
+				if (isxdigit((unsigned char)p[1]) &&
+				    isxdigit((unsigned char)p[2]) &&
+				    isxdigit((unsigned char)p[3]) &&
+				    isxdigit((unsigned char)p[4])) {
+					char hx[5] = { p[1], p[2], p[3], p[4],
+						       '\0' };
+					gunichar cp = (gunichar)strtoul(
+						hx, NULL, 16);
+
+					g_string_append_unichar(out, cp);
+					p += 5;
+				} else {
+					++p;
+				}
+				break;
+			default:
+				g_string_append_c(out, *p++);
+				break;
+			}
+		} else {
+			g_string_append_c(out, *p++);
+		}
+	}
+	return g_string_free(out, FALSE);
+}
+
+static char *extract_json_str(const char *scope, const char *key,
+			      size_t max_dist, size_t max_len)
+{
+	char pat[80];
+	const char *k;
+	const char *colon;
+	const char *q;
+
+	if (!scope || !key)
+		return NULL;
+	g_snprintf(pat, sizeof(pat), "\"%s\"", key);
+	k = strstr(scope, pat);
+	if (!k || (max_dist > 0 && (size_t)(k - scope) > max_dist))
+		return NULL;
+	colon = strchr(k + strlen(pat), ':');
+	if (!colon)
+		return NULL;
+	q = colon + 1;
+	while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')
+		++q;
+	if (*q != '"')
+		return NULL;
+	return parse_json_str_at(q, max_len);
+}
+
+static char *format_md_notes(const char *md)
+{
+	GString *out;
+	const char *p;
+	bool at_start = true;
+
+	if (!md || !*md)
+		return g_strdup("暂无详细更新日志，可前往官方服务器查看完整发布记录。");
+	out = g_string_sized_new(strlen(md) + 64);
+	p = md;
+	while (*p) {
+		if (at_start) {
+			while (*p == ' ')
+				++p;
+			if (*p == '#') {
+				while (*p == '#')
+					++p;
+				while (*p == ' ')
+					++p;
+				if (out->len > 0 &&
+				    out->str[out->len - 1] != '\n')
+					g_string_append_c(out, '\n');
+				g_string_append(out, "▌ ");
+				at_start = false;
+				continue;
+			}
+			if ((*p == '-' || *p == '*') && p[1] == ' ') {
+				g_string_append(out, " • ");
+				p += 2;
+				at_start = false;
+				continue;
+			}
+			if (strncmp(p, "---", 3) == 0 &&
+			    (p[3] == '\n' || p[3] == '\0')) {
+				p += 3;
+				if (*p == '\n')
+					++p;
+				continue;
+			}
+		}
+		if (p[0] == '*' && p[1] == '*') {
+			p += 2;
+			continue;
+		}
+		if (*p == '`' || *p == '\r') {
+			++p;
+			continue;
+		}
+		at_start = (*p == '\n');
+		g_string_append_c(out, *p++);
+	}
+	return g_string_free(out, FALSE);
+}
+
+static bool fetch_https_json(const char *url, char **out)
+{
+	const char *argv[] = {
+		"curl", "-fsSL", "--proto", "=https", "--max-redirs", "0",
+		"--connect-timeout", "8", "--max-time", "12", url, NULL,
+	};
+	char *err = NULL;
+	bool ok = run_command(argv, out, &err) && out && *out && **out;
+
+	g_free(err);
+	return ok;
+}
+
 static bool extract_linux_ver(const char *json, char *out, size_t cap)
 {
 	const char *p;
-	const char *vk;
-	const char *q1;
-	const char *q2;
-	size_t len;
+	char *v;
 
 	if (!json)
 		return false;
@@ -432,20 +648,11 @@ static bool extract_linux_ver(const char *json, char *out, size_t cap)
 		p = strstr(json, "\"id\": \"linux\"");
 	if (!p)
 		return false;
-	vk = strstr(p, "\"version\"");
-	if (!vk || vk - p > 400)
+	v = extract_json_str(p, "version", 400, 32);
+	if (!v)
 		return false;
-	q1 = strchr(vk + 9, '"');
-	if (!q1)
-		return false;
-	q2 = strchr(q1 + 1, '"');
-	if (!q2 || q2 <= q1 + 1)
-		return false;
-	len = (size_t)(q2 - (q1 + 1));
-	if (len >= cap)
-		len = cap - 1;
-	memcpy(out, q1 + 1, len);
-	out[len] = '\0';
+	g_snprintf(out, cap, "%s", v);
+	g_free(v);
 	return out[0] != '\0';
 }
 
@@ -455,7 +662,9 @@ static gboolean update_done_idle(gpointer p)
 
 	if (job->cb)
 		job->cb(job->ok, job->has_update, job->latest_ver,
-			job->summary, UPDATE_SITE_URL, job->data);
+			job->release_title, job->summary, job->release_notes,
+			UPDATE_SITE_URL, job->data);
+	g_free(job->release_notes);
 	g_free(job);
 	return G_SOURCE_REMOVE;
 }
@@ -463,34 +672,119 @@ static gboolean update_done_idle(gpointer p)
 static gpointer update_worker(gpointer p)
 {
 	struct update_job *job = p;
-	const char *argv[] = {
-		"curl", "-fsSL", "--max-redirs", "0", "--connect-timeout", "8",
-		"--max-time", "12", UPDATE_API_URL, NULL,
-	};
-	char *out = NULL;
-	char *err = NULL;
+	char *fast_json = NULL;
+	char *ov_json = NULL;
+	char *rel_json = NULL;
 
-	if (run_command(argv, &out, &err) &&
-	    extract_linux_ver(out, job->latest_ver, sizeof(job->latest_ver))) {
+	if (fetch_https_json(UPDATE_FAST_URL, &fast_json)) {
+		char *v = extract_json_str(fast_json, "version", 240, 32);
+
+		if (v && *v) {
+			g_snprintf(job->latest_ver, sizeof(job->latest_ver),
+				   "%s", v);
+			job->ok = true;
+			job->has_update = version_is_newer(job->latest_ver,
+							   APP_VERSION);
+			if (job->has_update) {
+				const char *rel = strstr(fast_json,
+							 "\"release\"");
+
+				if (rel) {
+					char *title = extract_json_str(
+						rel, "name", 600, 128);
+					char *body = extract_json_str(
+						rel, "body", 2000, 16384);
+
+					if (title)
+						g_snprintf(
+							job->release_title,
+							sizeof(job->release_title),
+							"%s", title);
+					job->release_notes =
+						format_md_notes(body);
+					g_free(title);
+					g_free(body);
+				}
+			}
+		}
+		g_free(v);
+	}
+
+	if (!job->ok && fetch_https_json(UPDATE_API_URL, &ov_json) &&
+	    extract_linux_ver(ov_json, job->latest_ver,
+			      sizeof(job->latest_ver))) {
 		job->ok = true;
 		job->has_update = version_is_newer(job->latest_ver,
 						   APP_VERSION);
 		if (job->has_update) {
+			if (!fetch_https_json(UPDATE_RELEASES_URL, &rel_json)) {
+				g_free(rel_json);
+				rel_json = NULL;
+				fetch_https_json(UPDATE_RELEASES_FALL,
+						 &rel_json);
+			}
+			if (rel_json) {
+				const char *arr =
+					strstr(rel_json, "\"releases\"");
+				const char *entry = NULL;
+				char tag_pat[64];
+				char *title = NULL;
+				char *body = NULL;
+
+				if (!arr)
+					arr = rel_json;
+				g_snprintf(tag_pat, sizeof(tag_pat),
+					   "\"tag\":\"%s\"", job->latest_ver);
+				entry = strstr(arr, tag_pat);
+				if (!entry) {
+					g_snprintf(tag_pat, sizeof(tag_pat),
+						   "\"tag\": \"%s\"",
+						   job->latest_ver);
+					entry = strstr(arr, tag_pat);
+				}
+				if (!entry)
+					entry = strchr(arr, '{');
+				if (entry) {
+					title = extract_json_str(entry, "name",
+								 600, 128);
+					body = extract_json_str(entry, "body",
+								2000, 16384);
+					if (title)
+						g_snprintf(
+							job->release_title,
+							sizeof(job->release_title),
+							"%s", title);
+					job->release_notes =
+						format_md_notes(body);
+					g_free(title);
+					g_free(body);
+				}
+			}
+		}
+	}
+
+	if (job->ok) {
+		if (job->has_update) {
+			if (!job->release_notes)
+				job->release_notes = format_md_notes(NULL);
 			g_snprintf(job->summary, sizeof(job->summary),
-				   "发现新版本 %s（当前 v%s），可前往官方服务器下载更新。",
+				   "发现新版本 %s（当前 v%s），可前往官方服务器下载 DEB / RPM 或源码包更新。",
 				   job->latest_ver, APP_VERSION);
 		} else {
+			g_free(job->release_notes);
+			job->release_notes = g_strdup("");
 			g_snprintf(job->summary, sizeof(job->summary),
 				   "当前已是最新版本 v%s（官方线上 %s）。",
 				   APP_VERSION, job->latest_ver);
 		}
 	} else {
-		job->ok = false;
 		g_snprintf(job->summary, sizeof(job->summary),
 			   "连接官方服务器失败，请检查网络后重试。");
+		job->release_notes = g_strdup("");
 	}
-	g_free(out);
-	g_free(err);
+	g_free(fast_json);
+	g_free(ov_json);
+	g_free(rel_json);
 	g_idle_add(update_done_idle, job);
 	return NULL;
 }

@@ -28,6 +28,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.lumigtk.app.data.SafeFileOps
+import dev.lumigtk.app.model.CropTarget
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.TrackItem
@@ -49,10 +50,11 @@ class MainActivity : ComponentActivity() {
         private var pendingCoverHomeCardId: String? = null
         private var pendingLyricsTrackPath: String? = null
         private var pendingEnableOverlay: Boolean = false
+        private var pendingInstallApkPath: String? = null
 
         private val pickWallpaperLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
-        ) { uri -> uri?.let(vm::setWallpaperFromUri) }
+        ) { uri -> uri?.let { vm.stageCropFromUri(CropTarget.Wallpaper, it) } }
 
         private val pickCoverLauncher = registerForActivityResult(
                 ActivityResultContracts.PickVisualMedia(),
@@ -62,20 +64,18 @@ class MainActivity : ComponentActivity() {
                         val plId = pendingCoverPlaylistId
                         val cardId = pendingCoverHomeCardId
                         if (!trkPath.isNullOrEmpty()) {
-                                val trk = vm.uiState.value.tracks.firstOrNull {
-                                        it.path == trkPath
-                                } ?: TrackItem(
-                                        path = trkPath,
-                                        title = File(trkPath).nameWithoutExtension,
-                                        sizeBytes = File(trkPath).length(),
-                                )
-                                vm.setCustomTrackCover(trk, uri)
+                                vm.stageCropFromUri(CropTarget.TrackCover(trkPath), uri)
                         } else if (!plId.isNullOrEmpty()) {
-                                vm.setPlaylistCover(plId, uri)
+                                vm.stageCropFromUri(CropTarget.PlaylistCover(plId), uri)
                         } else if (!cardId.isNullOrEmpty()) {
                                 HomeCardKind.entries
                                         .firstOrNull { it.id == cardId }
-                                        ?.let { vm.setHomeCardCover(it, uri) }
+                                        ?.let {
+                                                vm.stageCropFromUri(
+                                                        CropTarget.HomeCardCover(it),
+                                                        uri,
+                                                )
+                                        }
                         }
                 }
                 pendingCoverTrackPath = null
@@ -169,6 +169,13 @@ class MainActivity : ComponentActivity() {
                                         nowPlayingOpen = state.nowPlayingOpen,
                                 )
                         }
+                        LaunchedEffect(state.updateDownload.verifiedApkPath) {
+                                val apkPath = state.updateDownload.verifiedApkPath
+                                if (apkPath.isNotEmpty()) {
+                                        vm.clearVerifiedApkSignal()
+                                        installVerifiedUpdateApk(apkPath)
+                                }
+                        }
                         LumiAppScreen(
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
@@ -177,12 +184,24 @@ class MainActivity : ComponentActivity() {
                                 onCancelImport = vm::cancelImport,
                                 onPickLocalAudio = ::launchAudioPicker,
                                 onPickWallpaper = ::launchWallpaperPicker,
+                                onCropWallpaper = {
+                                        vm.stageCropFromExistingFile(
+                                                CropTarget.Wallpaper,
+                                                state.settings.wallpaperPath,
+                                        )
+                                },
                                 onClearWallpaper = vm::clearWallpaper,
                                 onPickTrackCover = ::launchTrackCoverPicker,
                                 onClearTrackCover = vm::clearCustomTrackCover,
                                 onPickPlaylistCover = ::launchPlaylistCoverPicker,
+                                onCropExistingCover = vm::stageCropFromExistingFile,
+                                onSetPlaylistCoverNone = { vm.setPlaylistCoverNone(it.id) },
+                                onClearPlaylistCover = { vm.clearPlaylistCover(it.id) },
                                 onPickHomeCardCover = ::launchHomeCardCoverPicker,
+                                onSetHomeCardCoverNone = vm::setHomeCardCoverNone,
                                 onClearHomeCardCover = vm::clearHomeCardCover,
+                                onApplyCrop = vm::applyPendingCrop,
+                                onDismissCrop = vm::dismissPendingCrop,
                                 onPickLyricsFile = ::launchLyricsPicker,
                                 onFetchOnlineLyrics = vm::fetchOnlineLyricsForTrack,
                                 onClearLyrics = vm::clearLyricsForTrack,
@@ -256,6 +275,8 @@ class MainActivity : ComponentActivity() {
                                         importBackupLauncher.launch(arrayOf("*/*"))
                                 },
                                 onCheckUpdate = vm::checkOfficialUpdate,
+                                onStartAutoUpdate = vm::startAutoUpdateDownload,
+                                onCancelAutoUpdate = vm::cancelAutoUpdateDownload,
                                 onDismissUpdate = vm::dismissUpdateResult,
                                 onOpenExternalUrl = ::openOfficialUrl,
                         )
@@ -283,6 +304,66 @@ class MainActivity : ComponentActivity() {
                         }
                 } else if (vm.uiState.value.settings.floatingLyricBar && !granted) {
                         vm.setFloatingLyricBar(false)
+                }
+                val apkPending = pendingInstallApkPath
+                if (!apkPending.isNullOrEmpty()) {
+                        pendingInstallApkPath = null
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                                packageManager.canRequestPackageInstalls()
+                        ) {
+                                installVerifiedUpdateApk(apkPending)
+                        } else {
+                                vm.setStatus("未授予「安装未知应用」权限，无法自动安装更新")
+                        }
+                }
+        }
+
+        private fun installVerifiedUpdateApk(apkPath: String) {
+                val apkFile = File(apkPath)
+                val updDir = File(cacheDir, "updates")
+                if (!apkFile.isFile || !SafeFileOps.isWithinDir(updDir, apkFile)) {
+                        vm.setStatus("更新安装包路径校验失败")
+                        return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        !packageManager.canRequestPackageInstalls()
+                ) {
+                        pendingInstallApkPath = apkFile.absolutePath
+                        Toast.makeText(
+                                this,
+                                "请授予 LumiGTK「安装未知应用」权限以自动完成更新",
+                                Toast.LENGTH_LONG,
+                        ).show()
+                        val intent = Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName"),
+                        )
+                        if (runCatching { startActivity(intent) }.isFailure) {
+                                pendingInstallApkPath = null
+                                vm.setStatus("无法打开系统安装权限设置页")
+                        }
+                        return
+                }
+                val uri = runCatching {
+                        FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                apkFile,
+                        )
+                }.getOrNull()
+                if (uri == null) {
+                        vm.setStatus("无法生成安装器文件 URI")
+                        return
+                }
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_ACTIVITY_NEW_TASK,
+                        )
+                }
+                if (runCatching { startActivity(intent) }.isFailure) {
+                        vm.setStatus("调起系统安装器失败")
                 }
         }
 

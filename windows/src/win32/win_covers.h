@@ -56,6 +56,14 @@ bool win_covers_set_custom(const wchar_t *track_fname,
 			   const wchar_t *src_image);
 
 /*
+ * win_covers_set_custom_cropped - 将指定归一化裁剪区域保存为曲目自定义封面
+ * @cx, @cy, @cw, @ch: 源图归一化裁剪框 [0..1]
+ */
+bool win_covers_set_custom_cropped(const wchar_t *track_fname,
+				   const wchar_t *src_image,
+				   float cx, float cy, float cw, float ch);
+
+/*
  * win_covers_set_auto - 登记自动提取的视频/音频封面（不覆盖用户自定义封面）
  * @track_fname: 曲目文件名（不含目录）
  * @src_image:   临时封面图片路径
@@ -111,6 +119,14 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 			   uint32_t max_dim);
 
 /*
+ * win_covers_save_cropped_image - 按归一化区域 [cx,cy,cw,ch] 裁切图片并保存为 JPEG
+ */
+bool win_covers_save_cropped_image(const wchar_t *src_path,
+				   const wchar_t *dst_path,
+				   float cx, float cy, float cw, float ch,
+				   uint32_t max_dim);
+
+/*
  * win_covers_sha256_file_hex - 计算文件内容的 SHA-256 前 16 字节十六进制摘要（32 字符）
  * @path:    源文件路径
  * @out_hex: 输出至少 33 个 wchar_t 的缓冲区
@@ -119,6 +135,13 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
  * 返回值: true 计算成功；false 文件不可读或超限。
  */
 bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33]);
+
+/*
+ * win_covers_sha256_file_full_hex - 计算文件完整 256 位 SHA-256（64 字符大写十六进制）
+ * @path:    源文件路径（最大 256 MB，供自动更新安装包完整性校验）
+ * @out_hex: 输出至少 65 个 wchar_t 的缓冲区
+ */
+bool win_covers_sha256_file_full_hex(const wchar_t *path, wchar_t out_hex[65]);
 
 /*
  * win_decode_square_cover - 通过 WIC 居中裁切为正方形并缩放到 max_dim

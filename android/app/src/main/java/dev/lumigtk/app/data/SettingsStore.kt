@@ -221,6 +221,35 @@ class SettingsStore(private val context: Context) {
         }
 
         /**
+         * 将已裁剪的壁纸文件保存至应用私有目录并提取 Monet 种子色。
+         */
+        fun importWallpaperCropped(
+                srcFile: File,
+                cx: Float,
+                cy: Float,
+                cw: Float,
+                ch: Float,
+        ): Pair<String, RgbColor?>? {
+                val dir = File(context.filesDir, "wallpaper").apply { mkdirs() }
+                val stamp = System.currentTimeMillis()
+                val dst = File(dir, "wallpaper_$stamp.jpg")
+                if (!SafeFileOps.saveCroppedImageFile(
+                                srcFile, dst, cx, cy, cw, ch, maxDim = 2048,
+                        )
+                ) {
+                        dst.delete()
+                        return null
+                }
+                dir.listFiles()?.forEach { old ->
+                        if (old.absolutePath != dst.absolutePath) {
+                                old.delete()
+                        }
+                }
+                val seed = decodeAndExtractSeed(dst)
+                return Pair(dst.absolutePath, seed)
+        }
+
+        /**
          * 自适应降采样解码壁纸用于取色，防止超大 4K/8K 原图触发 OOM。
          */
         private fun decodeAndExtractSeed(file: File): RgbColor? {

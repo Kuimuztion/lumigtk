@@ -264,14 +264,16 @@ static void table_save_locked(const struct cover_table *t)
 	win_atomic_fclose_replace(fp, tmp, path);
 }
 
-/* 通过 WIC 将任意图片居中裁切为正方形并编码为高质量 JPEG 保存到目标路径 */
-/* 保留完整长宽比将源图保存为受控尺寸的 JPEG，背景可完整展示且圆形封面自动居中裁切 */
-bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
-			   uint32_t max_dim)
+/* 按归一化区域裁切（可选）并缩放到受控尺寸后编码为高质量 JPEG 保存到目标路径 */
+bool win_covers_save_cropped_image(const wchar_t *src_path,
+				   const wchar_t *dst_path,
+				   float cx, float cy, float cw, float ch,
+				   uint32_t max_dim)
 {
 	IWICImagingFactory *wic = NULL;
 	IWICBitmapDecoder *dec = NULL;
 	IWICBitmapFrameDecode *frame = NULL;
+	IWICBitmapClipper *clipper = NULL;
 	IWICBitmapScaler *scaler = NULL;
 	IWICFormatConverter *conv = NULL;
 	IWICStream *stream = NULL;
@@ -280,6 +282,8 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 	IWICBitmapSource *src = NULL;
 	UINT w = 0;
 	UINT h = 0;
+	UINT sw;
+	UINT sh;
 	UINT ow;
 	UINT oh;
 	HRESULT hr;
@@ -308,15 +312,67 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 		goto out_frame;
 
 	src = (IWICBitmapSource *)frame;
-	ow = w;
-	oh = h;
-	if (max_dim > 0 && (w > max_dim || h > max_dim)) {
-		if (w >= h) {
+	sw = w;
+	sh = h;
+	if (cw > 0.0f && ch > 0.0f &&
+	    (cx > 0.001f || cy > 0.001f || cw < 0.999f || ch < 0.999f)) {
+		WICRect clip;
+		INT rx, ry, rw, rh;
+
+		if (cx < 0.0f)
+			cx = 0.0f;
+		if (cy < 0.0f)
+			cy = 0.0f;
+		if (cx > 0.99f)
+			cx = 0.99f;
+		if (cy > 0.99f)
+			cy = 0.99f;
+		if (cw > 1.0f - cx)
+			cw = 1.0f - cx;
+		if (ch > 1.0f - cy)
+			ch = 1.0f - cy;
+		rx = (INT)(cx * (float)w + 0.5f);
+		ry = (INT)(cy * (float)h + 0.5f);
+		rw = (INT)(cw * (float)w + 0.5f);
+		rh = (INT)(ch * (float)h + 0.5f);
+		if (rx < 0)
+			rx = 0;
+		if (ry < 0)
+			ry = 0;
+		if (rw < 1)
+			rw = 1;
+		if (rh < 1)
+			rh = 1;
+		if ((UINT)(rx + rw) > w)
+			rw = (INT)w - rx;
+		if ((UINT)(ry + rh) > h)
+			rh = (INT)h - ry;
+		if (rw < 1 || rh < 1)
+			goto out_frame;
+		clip.X = rx;
+		clip.Y = ry;
+		clip.Width = rw;
+		clip.Height = rh;
+		hr = IWICImagingFactory_CreateBitmapClipper(wic, &clipper);
+		if (FAILED(hr) || !clipper)
+			goto out_frame;
+		hr = IWICBitmapClipper_Initialize(clipper, src, &clip);
+		if (FAILED(hr))
+			goto out_clipper;
+		src = (IWICBitmapSource *)clipper;
+		sw = (UINT)rw;
+		sh = (UINT)rh;
+	}
+
+	ow = sw;
+	oh = sh;
+	if (max_dim > 0 && (sw > max_dim || sh > max_dim)) {
+		if (sw >= sh) {
 			ow = max_dim;
-			oh = (UINT)((uint64_t)h * max_dim / w);
+			oh = (UINT)((uint64_t)sh * max_dim / sw);
 		} else {
 			oh = max_dim;
-			ow = (UINT)((uint64_t)w * max_dim / h);
+			ow = (UINT)((uint64_t)sw * max_dim / sh);
 		}
 		if (ow == 0)
 			ow = 1;
@@ -324,7 +380,7 @@ bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
 			oh = 1;
 		hr = IWICImagingFactory_CreateBitmapScaler(wic, &scaler);
 		if (FAILED(hr) || !scaler)
-			goto out_frame;
+			goto out_clipper;
 		hr = IWICBitmapScaler_Initialize(
 			scaler, src, ow, oh,
 			WICBitmapInterpolationModeFant);
@@ -399,6 +455,9 @@ out_conv:
 out_scaler:
 	if (scaler)
 		IWICBitmapScaler_Release(scaler);
+out_clipper:
+	if (clipper)
+		IWICBitmapClipper_Release(clipper);
 out_frame:
 	IWICBitmapFrameDecode_Release(frame);
 out_dec:
@@ -408,6 +467,13 @@ out_wic:
 	if (!ok)
 		DeleteFileW(dst_path);
 	return ok;
+}
+
+bool win_covers_save_image(const wchar_t *src_path, const wchar_t *dst_path,
+			   uint32_t max_dim)
+{
+	return win_covers_save_cropped_image(src_path, dst_path,
+					     0.0f, 0.0f, 1.0f, 1.0f, max_dim);
 }
 
 static uint32_t sha_rotr(uint32_t x, unsigned int n)
@@ -554,15 +620,15 @@ static void sha256_final(struct sha256_ctx *c, uint8_t out[32])
 	}
 }
 
-bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33])
+bool win_covers_sha256_file_full_hex(const wchar_t *path, wchar_t out_hex[65])
 {
-	static const wchar_t hex[] = L"0123456789abcdef";
+	static const wchar_t hex[] = L"0123456789ABCDEF";
 	FILE *fp;
 	uint8_t buf[8192];
 	uint8_t dig[32];
 	struct sha256_ctx ctx;
 	size_t n;
-	size_t total = 0;
+	uint64_t total = 0;
 	int i;
 
 	if (!path || !*path || !out_hex)
@@ -573,21 +639,43 @@ bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33])
 		return false;
 	sha256_init(&ctx);
 	while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
-		total += n;
-		if (total > 64U * 1024U * 1024U) {
+		total += (uint64_t)n;
+		if (total > 256ULL * 1024ULL * 1024ULL) {
 			fclose(fp);
 			return false;
 		}
 		sha256_update(&ctx, buf, n);
 	}
+	if (ferror(fp)) {
+		fclose(fp);
+		return false;
+	}
 	fclose(fp);
 	if (total == 0)
 		return false;
 	sha256_final(&ctx, dig);
-	for (i = 0; i < 16; ++i) {
+	for (i = 0; i < 32; ++i) {
 		out_hex[i * 2] = hex[dig[i] >> 4];
 		out_hex[i * 2 + 1] = hex[dig[i] & 0x0FU];
 	}
+	out_hex[64] = L'\0';
+	return true;
+}
+
+bool win_covers_sha256_file_hex(const wchar_t *path, wchar_t out_hex[33])
+{
+	wchar_t full[65];
+	int i;
+
+	if (!out_hex)
+		return false;
+	out_hex[0] = L'\0';
+	if (!win_covers_sha256_file_full_hex(path, full))
+		return false;
+	for (i = 0; i < 32; ++i)
+		out_hex[i] = (full[i] >= L'A' && full[i] <= L'F')
+			     ? (wchar_t)(full[i] + (L'a' - L'A'))
+			     : full[i];
 	out_hex[32] = L'\0';
 	return true;
 }
@@ -749,8 +837,9 @@ bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 	return found;
 }
 
-static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
-			bool is_custom)
+static bool store_cover_cropped(const wchar_t *track_fname,
+				const wchar_t *src_image, bool is_custom,
+				float cx, float cy, float cw, float ch)
 {
 	wchar_t cdir[WIN_PATH_CAP];
 	wchar_t tmp_path[WIN_PATH_CAP];
@@ -781,7 +870,8 @@ static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
 		   (long)InterlockedIncrement(&cov_seq));
 	tmp_path[WIN_PATH_CAP - 1] = L'\0';
 
-	if (!win_covers_save_image(src_image, tmp_path, COVER_SAVE_DIM))
+	if (!win_covers_save_cropped_image(src_image, tmp_path, cx, cy, cw, ch,
+					   COVER_SAVE_DIM))
 		return false;
 	if (!win_covers_sha256_file_hex(tmp_path, hex)) {
 		DeleteFileW(tmp_path);
@@ -827,12 +917,22 @@ static bool store_cover(const wchar_t *track_fname, const wchar_t *src_image,
 bool win_covers_set_custom(const wchar_t *track_fname,
 			   const wchar_t *src_image)
 {
-	return store_cover(track_fname, src_image, true);
+	return store_cover_cropped(track_fname, src_image, true,
+				   0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool win_covers_set_custom_cropped(const wchar_t *track_fname,
+				   const wchar_t *src_image,
+				   float cx, float cy, float cw, float ch)
+{
+	return store_cover_cropped(track_fname, src_image, true,
+				   cx, cy, cw, ch);
 }
 
 bool win_covers_set_auto(const wchar_t *track_fname, const wchar_t *src_image)
 {
-	return store_cover(track_fname, src_image, false);
+	return store_cover_cropped(track_fname, src_image, false,
+				   0.0f, 0.0f, 1.0f, 1.0f);
 }
 
 bool win_covers_clear_custom(const wchar_t *track_fname)

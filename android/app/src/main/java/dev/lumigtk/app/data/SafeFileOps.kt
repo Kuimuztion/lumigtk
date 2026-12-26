@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.data
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -120,15 +122,15 @@ internal object SafeFileOps {
         }
 
         /**
-         * 计算文件内容 SHA-256 前 16 字节十六进制摘要（32 字符），用于封面内容寻址去重。
+         * 计算文件内容完整 256 位 SHA-256（64 字符大写十六进制），供自动更新安装包严格核验。
          */
-        fun sha256ShortHex(file: File, maxBytes: Long = 64L * 1024L * 1024L): String? {
+        fun sha256FullHex(file: File, maxBytes: Long = 256L * 1024L * 1024L): String? {
                 if (!file.isFile || file.length() <= 0L || file.length() > maxBytes) {
                         return null
                 }
                 return runCatching {
                         val md = MessageDigest.getInstance("SHA-256")
-                        val buf = ByteArray(8192)
+                        val buf = ByteArray(16384)
                         file.inputStream().use { ins ->
                                 while (true) {
                                         val n = ins.read(buf)
@@ -142,12 +144,119 @@ internal object SafeFileOps {
                                 }
                         }
                         val dig = md.digest()
-                        val sb = StringBuilder(32)
-                        for (i in 0 until 16) {
-                                sb.append("%02x".format(dig[i]))
+                        val sb = StringBuilder(64)
+                        for (b in dig) {
+                                sb.append("%02X".format(b))
                         }
                         sb.toString()
                 }.getOrNull()
+        }
+
+        /**
+         * 计算文件内容 SHA-256 前 16 字节十六进制摘要（32 字符），用于封面内容寻址去重。
+         */
+        fun sha256ShortHex(file: File, maxBytes: Long = 64L * 1024L * 1024L): String? {
+                return sha256FullHex(file, maxBytes)?.take(32)?.lowercase()
+        }
+
+        fun isAllowedImageExt(name: String): Boolean {
+                val lower = name.lowercase()
+                return lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                        lower.endsWith(".png") || lower.endsWith(".webp") ||
+                        lower.endsWith(".bmp")
+        }
+
+        fun isAllowedLrcExt(name: String): Boolean {
+                return name.lowercase().endsWith(".lrc")
+        }
+
+        /**
+         * 按归一化裁剪区域 [cropX, cropY, cropW, cropH] 安全解码、裁切并保存为高质量 JPEG。
+         */
+        fun saveCroppedImageFile(
+                srcFile: File,
+                dstFile: File,
+                cropX: Float,
+                cropY: Float,
+                cropW: Float,
+                cropH: Float,
+                maxDim: Int,
+        ): Boolean {
+                if (!srcFile.isFile || srcFile.length() <= 0L || maxDim < 16) {
+                        return false
+                }
+                return runCatching {
+                        val bounds = BitmapFactory.Options().apply {
+                                inJustDecodeBounds = true
+                        }
+                        BitmapFactory.decodeFile(srcFile.absolutePath, bounds)
+                        val ow = bounds.outWidth
+                        val oh = bounds.outHeight
+                        if (ow <= 0 || oh <= 0 || ow > 16384 || oh > 16384) {
+                                return@runCatching false
+                        }
+                        var sample = 1
+                        val longest = maxOf(ow, oh)
+                        while (longest / (sample * 2) >= maxDim * 2) {
+                                sample *= 2
+                        }
+                        val raw = BitmapFactory.decodeFile(
+                                srcFile.absolutePath,
+                                BitmapFactory.Options().apply {
+                                        inSampleSize = sample
+                                },
+                        ) ?: return@runCatching false
+                        try {
+                                val w = raw.width
+                                val h = raw.height
+                                val nx = cropX.coerceIn(0f, 0.99f)
+                                val ny = cropY.coerceIn(0f, 0.99f)
+                                val nw = (if (cropW <= 0f) 1f else cropW)
+                                        .coerceIn(0.01f, 1f - nx)
+                                val nh = (if (cropH <= 0f) 1f else cropH)
+                                        .coerceIn(0.01f, 1f - ny)
+                                val rx = (nx * w).toInt().coerceIn(0, w - 1)
+                                val ry = (ny * h).toInt().coerceIn(0, h - 1)
+                                val rw = (nw * w).toInt().coerceIn(1, w - rx)
+                                val rh = (nh * h).toInt().coerceIn(1, h - ry)
+                                val cropped = Bitmap.createBitmap(raw, rx, ry, rw, rh)
+                                try {
+                                        val cLong = maxOf(cropped.width, cropped.height)
+                                        val finalBmp = if (cLong > maxDim) {
+                                                val sc = maxDim.toFloat() / cLong.toFloat()
+                                                Bitmap.createScaledBitmap(
+                                                        cropped,
+                                                        (cropped.width * sc).toInt().coerceAtLeast(1),
+                                                        (cropped.height * sc).toInt().coerceAtLeast(1),
+                                                        true,
+                                                )
+                                        } else {
+                                                cropped
+                                        }
+                                        try {
+                                                dstFile.parentFile?.mkdirs()
+                                                dstFile.outputStream().use { out ->
+                                                        finalBmp.compress(
+                                                                Bitmap.CompressFormat.JPEG,
+                                                                88,
+                                                                out,
+                                                        )
+                                                }
+                                                dstFile.isFile && dstFile.length() > 0L
+                                        } finally {
+                                                if (finalBmp !== cropped) {
+                                                        finalBmp.recycle()
+                                                }
+                                        }
+                                } finally {
+                                        if (cropped !== raw) {
+                                                cropped.recycle()
+                                        }
+                                }
+                        } finally {
+                                raw.recycle()
+                        }
+                }.getOrDefault(false)
         }
 
         /**

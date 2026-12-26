@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -137,6 +138,7 @@ fun SettingsSheet(
         onDarkModeChange: (Boolean) -> Unit,
         onSeedSelect: (RgbColor) -> Unit,
         onPickWallpaper: () -> Unit,
+        onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
@@ -221,6 +223,7 @@ fun SettingsSheet(
                                 onSeedSelect = onSeedSelect,
                                 onOpenColorPicker = { showColorPicker = true },
                                 onPickWallpaper = onPickWallpaper,
+                                onCropWallpaper = onCropWallpaper,
                                 onClearWallpaper = onClearWallpaper,
                                 onAlphaPreview = onAlphaPreview,
                                 onAlphaCommit = onAlphaCommit,
@@ -368,6 +371,7 @@ private fun SettingsContentColumn(
         onSeedSelect: (RgbColor) -> Unit,
         onOpenColorPicker: () -> Unit,
         onPickWallpaper: () -> Unit,
+        onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
@@ -421,6 +425,7 @@ private fun SettingsContentColumn(
                         onSeedSelect = onSeedSelect,
                         onOpenColorPicker = onOpenColorPicker,
                         onPickWallpaper = onPickWallpaper,
+                        onCropWallpaper = onCropWallpaper,
                         onClearWallpaper = onClearWallpaper,
                         onAlphaPreview = onAlphaPreview,
                         onAlphaCommit = onAlphaCommit,
@@ -522,6 +527,7 @@ private fun AppearanceCard(
         onSeedSelect: (RgbColor) -> Unit,
         onOpenColorPicker: () -> Unit,
         onPickWallpaper: () -> Unit,
+        onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
         onAlphaPreview: (Float) -> Unit,
         onAlphaCommit: (Float) -> Unit,
@@ -544,6 +550,7 @@ private fun AppearanceCard(
                         hasWallpaper = settings.wallpaperPath.isNotEmpty(),
                         pal = pal,
                         onPickWallpaper = onPickWallpaper,
+                        onCropWallpaper = onCropWallpaper,
                         onClearWallpaper = onClearWallpaper,
                 )
                 PanelAlphaSlider(
@@ -645,6 +652,7 @@ private fun WallpaperActionRow(
         hasWallpaper: Boolean,
         pal: MonetPalette,
         onPickWallpaper: () -> Unit,
+        onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
 ) {
         val primaryColors = ButtonDefaults.buttonColors(
@@ -654,23 +662,51 @@ private fun WallpaperActionRow(
         val outlinedColors = ButtonDefaults.outlinedButtonColors(
                 contentColor = pal.onSurface,
         )
+        val compactPad = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
         Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
         ) {
                 Button(
                         onClick = onPickWallpaper,
                         shape = CircleShape,
                         colors = primaryColors,
-                        modifier = Modifier.weight(1f),
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(1.35f)
+                                .height(42.dp),
                 ) {
                         Icon(
                                 Icons.Rounded.Image,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text("选择壁纸")
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                                text = "选择壁纸",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
+                }
+                OutlinedButton(
+                        onClick = onCropWallpaper,
+                        enabled = hasWallpaper,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, pal.outlineVariant),
+                        colors = outlinedColors,
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(0.75f)
+                                .height(42.dp),
+                ) {
+                        Text(
+                                text = "裁剪",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
                 }
                 OutlinedButton(
                         onClick = onClearWallpaper,
@@ -678,14 +714,23 @@ private fun WallpaperActionRow(
                         shape = CircleShape,
                         border = BorderStroke(1.dp, pal.outlineVariant),
                         colors = outlinedColors,
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(0.9f)
+                                .height(42.dp),
                 ) {
                         Icon(
                                 Icons.Rounded.DeleteOutline,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(16.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("清除")
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                                text = "清除",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
                 }
         }
 }
@@ -1432,27 +1477,32 @@ private fun StorageActionButtons(
                 Spacer(Modifier.width(6.dp))
                 Text("导入本地音频")
         }
+        val compactPad = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
         Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
                 OutlinedButton(
                         onClick = onOpenAudioDir,
                         shape = CircleShape,
                         border = border,
                         colors = outlinedColors,
-                        modifier = Modifier.weight(0.85f),
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(0.92f)
+                                .height(42.dp),
                 ) {
                         Icon(
                                 Icons.Rounded.FolderOpen,
                                 contentDescription = null,
-                                modifier = Modifier.size(17.dp),
+                                modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
                                 text = "打开目录",
+                                fontSize = 13.sp,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                softWrap = false,
                         )
                 }
                 OutlinedButton(
@@ -1460,18 +1510,22 @@ private fun StorageActionButtons(
                         shape = CircleShape,
                         border = border,
                         colors = outlinedColors,
-                        modifier = Modifier.weight(1.15f),
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(1.08f)
+                                .height(42.dp),
                 ) {
                         Icon(
                                 Icons.Rounded.CleaningServices,
                                 contentDescription = null,
-                                modifier = Modifier.size(17.dp),
+                                modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
                                 text = "清缓存 ($cacheSizeText)",
                                 fontSize = 13.sp,
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                         )
                 }
@@ -1535,23 +1589,32 @@ private fun CookiesActionRow(
         )
         val label = if (hasCookies) "更换 cookies.txt" else "导入 cookies.txt"
 
+        val compactPad = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
         Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
                 FilledTonalButton(
                         onClick = onImportCookies,
                         shape = CircleShape,
                         colors = tonalColors,
-                        modifier = Modifier.weight(1f),
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
                 ) {
                         Icon(
                                 Icons.Rounded.Cookie,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(17.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(label)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
                 }
                 if (hasCookies) {
                         OutlinedButton(
@@ -1559,8 +1622,15 @@ private fun CookiesActionRow(
                                 shape = CircleShape,
                                 border = BorderStroke(1.dp, pal.outlineVariant),
                                 colors = outlinedColors,
+                                contentPadding = compactPad,
+                                modifier = Modifier.height(42.dp),
                         ) {
-                                Text("清除")
+                                Text(
+                                        text = "清除",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                )
                         }
                 }
         }
@@ -1624,16 +1694,21 @@ private fun EcosystemMaintenanceCard(
         )
         val border = BorderStroke(1.dp, pal.outlineVariant)
 
+        val compactPad = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+
         SettingsCard(title = "跨端生态、统计与维护", pal = pal) {
                 Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                         FilledTonalButton(
                                 onClick = onOpenStats,
                                 shape = CircleShape,
                                 colors = tonalColors,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = compactPad,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
                         ) {
                                 Icon(
                                         Icons.Rounded.BarChart,
@@ -1641,13 +1716,21 @@ private fun EcosystemMaintenanceCard(
                                         modifier = Modifier.size(17.dp),
                                 )
                                 Spacer(Modifier.width(5.dp))
-                                Text("听歌足迹", fontSize = 13.sp, maxLines = 1)
+                                Text(
+                                        text = "听歌足迹",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                )
                         }
                         FilledTonalButton(
                                 onClick = onOpenLanSync,
                                 shape = CircleShape,
                                 colors = tonalColors,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = compactPad,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
                         ) {
                                 Icon(
                                         Icons.Rounded.Sync,
@@ -1659,6 +1742,7 @@ private fun EcosystemMaintenanceCard(
                                         text = if (lanSyncRunning) "同步运行中" else "局域网同步",
                                         fontSize = 13.sp,
                                         maxLines = 1,
+                                        softWrap = false,
                                 )
                         }
                 }
@@ -1672,7 +1756,10 @@ private fun EcosystemMaintenanceCard(
                                 shape = CircleShape,
                                 border = border,
                                 colors = outlinedColors,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = compactPad,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
                         ) {
                                 Icon(
                                         Icons.Rounded.Backup,
@@ -1680,7 +1767,12 @@ private fun EcosystemMaintenanceCard(
                                         modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("轻量备份", fontSize = 12.sp, maxLines = 1)
+                                Text(
+                                        text = "轻量备份",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                )
                         }
                         OutlinedButton(
                                 onClick = onExportBackupFull,
@@ -1688,26 +1780,48 @@ private fun EcosystemMaintenanceCard(
                                 shape = CircleShape,
                                 border = border,
                                 colors = outlinedColors,
-                                modifier = Modifier.weight(1f),
-                        ) {
-                                Text("完整备份", fontSize = 12.sp, maxLines = 1)
-                        }
-                        OutlinedButton(
-                                onClick = onImportBackup,
-                                enabled = !backupBusy,
-                                shape = CircleShape,
-                                border = border,
-                                colors = outlinedColors,
-                                modifier = Modifier.weight(1f),
+                                contentPadding = compactPad,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
                         ) {
                                 Icon(
-                                        Icons.Rounded.Restore,
+                                        Icons.Rounded.Backup,
                                         contentDescription = null,
                                         modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("恢复", fontSize = 12.sp, maxLines = 1)
+                                Text(
+                                        text = "完整备份",
+                                        fontSize = 13.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                )
                         }
+                }
+                OutlinedButton(
+                        onClick = onImportBackup,
+                        enabled = !backupBusy,
+                        shape = CircleShape,
+                        border = border,
+                        colors = outlinedColors,
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
+                ) {
+                        Icon(
+                                Icons.Rounded.Restore,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                                text = "从 .lumibak 恢复备份",
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                        )
                 }
                 OutlinedButton(
                         onClick = onCheckUpdate,

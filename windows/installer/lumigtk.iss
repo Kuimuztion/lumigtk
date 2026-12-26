@@ -2,7 +2,7 @@
 ; LUMIGTK Windows 10/11 标准安装程序脚本 (Inno Setup 6)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.3"
+  #define MyAppVersion "1.4.4"
 #endif
 #ifndef MyAppExe
   #define MyAppExe "..\lumigtk.exe"
@@ -65,8 +65,21 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\install_deps.ps1"""; Description: "通过 winget 自动安装在线导入与音频压缩依赖 (yt-dlp & ffmpeg)"; Flags: postinstall skipifsilent runasoriginaluser; Check: NeedsOnlineDeps
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName} (Launch {#MyAppName})"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WantsAutoLaunch
 
 [Code]
+function WantsAutoLaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:launch|0}') = '1';
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  if WantsAutoLaunch then
+    Sleep(700);
+  Result := True;
+end;
+
 function HasToolInPathOrWinget(const ExeName: string): Boolean;
 var
   WingetPath: string;

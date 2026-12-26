@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <glib/gstdio.h>
 #include "common.h"
+#include "covers.h"
 #include "monet.h"
 #include "settings.h"
 
@@ -272,6 +274,37 @@ void settings_set_wallpaper(struct app_settings *s, const char *path)
 	s->wallpaper = g_strdup(path);
 	if (monet_extract_palette_from_image(path, colors))
 		memcpy(s->colors, colors, sizeof(colors));
+}
+
+bool settings_set_wallpaper_cropped(struct app_settings *s, const char *src,
+				    float cx, float cy, float cw, float ch)
+{
+	char *dir;
+	char *dst;
+	char *tmp;
+
+	if (!s || !src || !*src)
+		return false;
+	dir = config_dir();
+	dst = g_build_filename(dir, "wallpaper_custom.jpg", NULL);
+	tmp = g_build_filename(dir, "wallpaper_custom.tmp", NULL);
+	g_free(dir);
+	if (!covers_save_cropped_jpeg(src, tmp, cx, cy, cw, ch, 2560)) {
+		g_unlink(tmp);
+		g_free(tmp);
+		g_free(dst);
+		return false;
+	}
+	if (!move_or_copy_replace(tmp, dst)) {
+		g_unlink(tmp);
+		g_free(tmp);
+		g_free(dst);
+		return false;
+	}
+	settings_set_wallpaper(s, dst);
+	g_free(tmp);
+	g_free(dst);
+	return true;
 }
 
 void settings_clear_wallpaper(struct app_settings *s)

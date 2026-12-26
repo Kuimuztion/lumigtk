@@ -75,11 +75,35 @@ bool win_playlists_rename(struct win_playlist_store *store, int idx,
  */
 bool win_playlists_delete(struct win_playlist_store *store, int idx);
 
+#define WIN_COVER_NONE		L":none"
+
 /*
  * win_playlists_set_cover - 将用户选中的图片转存为歌单封面并保存
  */
 bool win_playlists_set_cover(struct win_playlist_store *store, int idx,
 			     const wchar_t *src_image);
+
+/*
+ * win_playlists_set_cover_cropped - 按归一化裁剪框将图片保存为歌单封面
+ */
+bool win_playlists_set_cover_cropped(struct win_playlist_store *store, int idx,
+				     const wchar_t *src_image,
+				     float cx, float cy, float cw, float ch);
+
+/*
+ * win_playlists_set_cover_none - 切换歌单为初始无图封面（禁用自动跟随歌曲封面）
+ */
+bool win_playlists_set_cover_none(struct win_playlist_store *store, int idx);
+
+/*
+ * win_playlists_clear_cover - 恢复歌单自动跟随第一首有封面的歌曲
+ */
+bool win_playlists_clear_cover(struct win_playlist_store *store, int idx);
+
+/*
+ * win_playlists_cover_is_none - 判断歌单是否显式设为初始无图封面
+ */
+bool win_playlists_cover_is_none(const struct win_playlist *pl);
 
 /*
  * win_playlists_cover_path - 查询歌单封面的绝对路径
@@ -161,7 +185,12 @@ enum win_home_card {
 };
 
 bool win_home_cover_get(enum win_home_card card, wchar_t *out, size_t cap);
+bool win_home_cover_is_none(enum win_home_card card);
 bool win_home_cover_set(enum win_home_card card, const wchar_t *src_image);
+bool win_home_cover_set_cropped(enum win_home_card card,
+				const wchar_t *src_image,
+				float cx, float cy, float cw, float ch);
+bool win_home_cover_set_none(enum win_home_card card);
 bool win_home_cover_clear(enum win_home_card card);
 
 /*

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_covers.h"
 #include "win_settings.h"
 
 #define HUE_BINS	12	/* 每 30 度一个色相区间 */
@@ -101,6 +102,17 @@ static char *trim_inplace(char *s)
 	return s;
 }
 
+/* 禁止 UNC 网络路径（\\host\share 或 //host/share），防止 SMB NTLM 凭证泄露 */
+static bool is_safe_local_wp_path(const wchar_t *p)
+{
+	if (!p || !*p)
+		return false;
+	if ((p[0] == L'\\' && p[1] == L'\\') ||
+	    (p[0] == L'/' && p[1] == L'/'))
+		return false;
+	return true;
+}
+
 static void apply_ini_kv(struct win_settings *s, const char *sec,
 			 const char *k, const char *v)
 {
@@ -114,7 +126,8 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 
 			unescape_keyfile_value(v, unesc, sizeof(unesc));
 			wp = win_utf8_to_wide(unesc);
-			if (wp && win_is_regular_file(wp)) {
+			if (wp && is_safe_local_wp_path(wp) &&
+			    win_is_regular_file(wp)) {
 				_snwprintf(s->wallpaper, WIN_PATH_CAP,
 					   L"%ls", wp);
 				s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
@@ -834,12 +847,43 @@ void win_settings_set_wallpaper(struct win_settings *s, const wchar_t *path)
 {
 	int colors[3][3];
 
-	_snwprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path ? path : L"");
+	if (!path || !is_safe_local_wp_path(path)) {
+		s->wallpaper[0] = L'\0';
+		set_default_colors(s);
+		return;
+	}
+	_snwprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path);
 	s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
 	if (win_palette_from_image(s->wallpaper, colors))
 		memcpy(s->colors, colors, sizeof(colors));
 	else
 		set_default_colors(s);
+}
+
+bool win_settings_set_wallpaper_cropped(struct win_settings *s,
+					const wchar_t *src_path,
+					float cx, float cy, float cw, float ch)
+{
+	wchar_t dir[WIN_PATH_CAP];
+	wchar_t dst[WIN_PATH_CAP];
+	wchar_t tmp[WIN_PATH_CAP];
+
+	if (!s || !src_path || !is_safe_local_wp_path(src_path))
+		return false;
+	if (!win_config_dir(dir, WIN_PATH_CAP))
+		return false;
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\wallpaper_custom.jpg", dir);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls\\wallpaper_custom.tmp", dir);
+	if (!win_covers_save_cropped_image(src_path, tmp, cx, cy, cw, ch, 2560)) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+		DeleteFileW(tmp);
+		return false;
+	}
+	win_settings_set_wallpaper(s, dst);
+	return true;
 }
 
 void win_settings_clear_wallpaper(struct win_settings *s)

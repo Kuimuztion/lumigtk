@@ -10,7 +10,7 @@
 #include <stdio.h>
 
 #define WIN_APP_NAME		L"lumigtk"
-#define WIN_APP_VERSION		L"1.4.3"
+#define WIN_APP_VERSION		L"1.4.4"
 #define WIN_PATH_CAP		1024
 
 /*

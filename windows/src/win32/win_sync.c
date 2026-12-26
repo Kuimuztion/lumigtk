@@ -22,8 +22,12 @@
 #include "win_meta.h"
 #include "win_sync.h"
 
-#define SYNC_PORT_BASE	38500
-#define SYNC_PORT_SPAN	500
+#define SYNC_PORT_BASE		38500
+#define SYNC_PORT_SPAN		500
+#define SYNC_MAX_FILE_BYTES	(256ULL * 1024ULL * 1024ULL)
+#define SYNC_PIN_LOCK_FAILS	5
+#define SYNC_PIN_STOP_FAILS	10
+#define SYNC_PIN_LOCK_MS	30000ULL
 
 struct pull_job {
 	HWND	hwnd;
@@ -41,6 +45,8 @@ static HANDLE g_srv_thread;
 static uint16_t g_srv_port;
 static char g_srv_ip[64];
 static char g_srv_pin[16];
+static int g_pin_fail_streak;
+static ULONGLONG g_pin_lock_until;
 
 static BOOL CALLBACK init_sync_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -139,14 +145,36 @@ static void detect_local_lan_ip(char *out, size_t cap)
 	closesocket(s);
 }
 
+/* 使用 Windows CNG BCryptGenRandom 生成密码学安全 6 位 PIN，杜绝可预测 LCG */
 static void generate_pin6(char out[16])
 {
-	uint32_t seed = (uint32_t)GetTickCount() ^
-			(uint32_t)GetCurrentProcessId() ^
-			(uint32_t)(uintptr_t)out;
+	typedef LONG (WINAPI *bcrypt_gen_fn)(PVOID, PUCHAR, ULONG, ULONG);
+	HMODULE hmod = LoadLibraryW(L"bcrypt.dll");
+	uint32_t rnd = 0;
+	bool got = false;
 
-	seed = seed * 1664525U + 1013904223U;
-	snprintf(out, 16, "%06u", (unsigned int)(seed % 1000000U));
+	if (hmod) {
+		FARPROC fp = GetProcAddress(hmod, "BCryptGenRandom");
+		bcrypt_gen_fn fn = NULL;
+
+		if (fp) {
+			memcpy(&fn, &fp, sizeof(fn));
+			if (fn(NULL, (PUCHAR)&rnd, sizeof(rnd),
+			       0x00000002U) == 0)
+				got = true;
+		}
+		FreeLibrary(hmod);
+	}
+	if (!got) {
+		LARGE_INTEGER pc = { { 0 } };
+
+		QueryPerformanceCounter(&pc);
+		rnd = (uint32_t)pc.LowPart ^ (uint32_t)GetTickCount64() ^
+		      (uint32_t)GetCurrentProcessId() ^
+		      (uint32_t)(uintptr_t)out;
+		rnd = rnd * 1664525U + 1013904223U;
+	}
+	snprintf(out, 16, "%06u", (unsigned int)(rnd % 1000000U));
 }
 
 static void send_all(SOCKET s, const void *buf, size_t len)
@@ -182,7 +210,7 @@ static void send_http_text(SOCKET s, int code, const char *status,
 		send_all(s, body, blen);
 }
 
-static void url_decode(const char *src, char *dst, size_t cap)
+static bool url_decode(const char *src, char *dst, size_t cap)
 {
 	size_t o = 0;
 
@@ -190,8 +218,14 @@ static void url_decode(const char *src, char *dst, size_t cap)
 		if (*src == '%' && isxdigit((unsigned char)src[1]) &&
 		    isxdigit((unsigned char)src[2])) {
 			char hx[3] = { src[1], src[2], '\0' };
+			long val = strtol(hx, NULL, 16);
 
-			dst[o++] = (char)strtol(hx, NULL, 16);
+			/* 拒绝空字节注入 %00 */
+			if (val == 0) {
+				dst[0] = '\0';
+				return false;
+			}
+			dst[o++] = (char)val;
 			src += 3;
 		} else if (*src == '+') {
 			dst[o++] = ' ';
@@ -201,6 +235,7 @@ static void url_decode(const char *src, char *dst, size_t cap)
 		}
 	}
 	dst[o] = '\0';
+	return true;
 }
 
 static void url_encode(const char *src, char *dst, size_t cap)
@@ -392,7 +427,11 @@ static void serve_file(SOCKET cli, const char *cat, const char *enc_name)
 	uint8_t *io;
 	int hlen;
 
-	url_decode(enc_name, dec, sizeof(dec));
+	if (!url_decode(enc_name, dec, sizeof(dec))) {
+		send_http_text(cli, 400, "Bad Request", "text/plain",
+			       "invalid encoding");
+		return;
+	}
 	wname = win_utf8_to_wide(dec);
 	if (!wname || !resolve_cat_file(cat, wname, path, WIN_PATH_CAP)) {
 		free(wname);
@@ -431,23 +470,66 @@ static void serve_file(SOCKET cli, const char *cat, const char *enc_name)
 	fclose(fp);
 }
 
+static void extract_pin_header(const char *req, char out[32])
+{
+	const char *p = req;
+
+	out[0] = '\0';
+	while (*p) {
+		const char *eol = strstr(p, "\r\n");
+		size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+		if (len == 0)
+			break;
+		if (len > 11 && _strnicmp(p, "X-Lumi-Pin:", 11) == 0) {
+			const char *v = p + 11;
+			size_t o = 0;
+
+			while (v < p + len && (*v == ' ' || *v == '\t'))
+				++v;
+			while (v < p + len && o + 1 < 32)
+				out[o++] = *v++;
+			while (o > 0 && (out[o - 1] == ' ' ||
+					 out[o - 1] == '\t'))
+				--o;
+			out[o] = '\0';
+			return;
+		}
+		if (!eol)
+			break;
+		p = eol + 2;
+	}
+}
+
 static void handle_client(SOCKET cli)
 {
 	char req[4096];
-	int nr;
+	int total = 0;
 	char method[16];
 	char uri[1024];
-	const char *pin_hdr;
 	char got_pin[32] = { 0 };
+	char pin_copy[16] = { 0 };
+	ULONGLONG now;
+	bool locked = false;
+	bool auto_stop = false;
 	DWORD tv = 5000;
 
 	setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
 	setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 
-	nr = recv(cli, req, sizeof(req) - 1, 0);
-	if (nr <= 0)
+	while (total < (int)sizeof(req) - 1) {
+		int nr = recv(cli, req + total,
+			      (int)sizeof(req) - 1 - total, 0);
+
+		if (nr <= 0)
+			break;
+		total += nr;
+		req[total] = '\0';
+		if (strstr(req, "\r\n\r\n") != NULL)
+			break;
+	}
+	if (total <= 0)
 		return;
-	req[nr] = '\0';
 	if (sscanf(req, "%15s %1023s", method, uri) != 2 ||
 	    strcmp(method, "GET") != 0) {
 		send_http_text(cli, 405, "Method Not Allowed", "text/plain",
@@ -455,25 +537,42 @@ static void handle_client(SOCKET cli)
 		return;
 	}
 
-	pin_hdr = strstr(req, "X-Lumi-Pin:");
-	if (!pin_hdr)
-		pin_hdr = strstr(req, "x-lumi-pin:");
-	if (pin_hdr) {
-		size_t o = 0;
+	now = GetTickCount64();
+	lock_sync();
+	if (g_pin_lock_until > now)
+		locked = true;
+	snprintf(pin_copy, sizeof(pin_copy), "%s", g_srv_pin);
+	unlock_sync();
 
-		pin_hdr += 11;
-		while (*pin_hdr == ' ' || *pin_hdr == '\t')
-			++pin_hdr;
-		while (*pin_hdr && *pin_hdr != '\r' && *pin_hdr != '\n' &&
-		       o + 1 < sizeof(got_pin))
-			got_pin[o++] = *pin_hdr++;
-		got_pin[o] = '\0';
-	}
-	if (!ct_eq_pin(got_pin, g_srv_pin)) {
-		send_http_text(cli, 403, "Forbidden", "text/plain",
-			       "invalid pin");
+	if (locked) {
+		send_http_text(cli, 429, "Too Many Requests", "text/plain",
+			       "pin locked");
 		return;
 	}
+
+	extract_pin_header(req, got_pin);
+	if (!ct_eq_pin(got_pin, pin_copy)) {
+		lock_sync();
+		++g_pin_fail_streak;
+		if (g_pin_fail_streak >= SYNC_PIN_STOP_FAILS) {
+			/* 连续爆破达上限：自动停止同步服务并失效 PIN */
+			InterlockedExchange(&g_srv_run, 0);
+			g_srv_pin[0] = '\0';
+			auto_stop = true;
+		} else if (g_pin_fail_streak >= SYNC_PIN_LOCK_FAILS) {
+			g_pin_lock_until = GetTickCount64() + SYNC_PIN_LOCK_MS;
+		}
+		unlock_sync();
+		send_http_text(cli, 403, "Forbidden", "text/plain",
+			       auto_stop ? "service stopped" : "invalid pin");
+		if (auto_stop && g_srv_sock != INVALID_SOCKET)
+			shutdown(g_srv_sock, SD_BOTH);
+		return;
+	}
+	lock_sync();
+	g_pin_fail_streak = 0;
+	g_pin_lock_until = 0;
+	unlock_sync();
 
 	if (strcmp(uri, "/api/ping") == 0) {
 		send_http_text(cli, 200, "OK", "application/json",
@@ -577,6 +676,8 @@ bool win_sync_server_start(struct win_sync_server_info *out_info)
 	}
 	detect_local_lan_ip(g_srv_ip, sizeof(g_srv_ip));
 	generate_pin6(g_srv_pin);
+	g_pin_fail_streak = 0;
+	g_pin_lock_until = 0;
 	g_srv_port = port;
 	g_srv_sock = s;
 	InterlockedExchange(&g_srv_run, 1);
@@ -744,11 +845,16 @@ static bool http_get_to_file_or_mem(const char *host, uint16_t port,
 	}
 	{
 		size_t first_len = (size_t)((hdr_buf + hused) - body_start);
-		char chunk[16384];
+		uint64_t written = 0;
+		char chunk[8192];
 
 		if (first_len > 0) {
 			if (fp) {
-				fwrite(body_start, 1, first_len, fp);
+				if (first_len > SYNC_MAX_FILE_BYTES ||
+				    fwrite(body_start, 1, first_len, fp) !=
+				    first_len)
+					goto cleanup;
+				written += first_len;
 			} else {
 				mcap = first_len + 1024;
 				mem = malloc(mcap);
@@ -765,7 +871,12 @@ static bool http_get_to_file_or_mem(const char *host, uint16_t port,
 			if (nr <= 0)
 				break;
 			if (fp) {
-				fwrite(chunk, 1, (size_t)nr, fp);
+				if (written + (uint64_t)nr >
+				    SYNC_MAX_FILE_BYTES ||
+				    fwrite(chunk, 1, (size_t)nr, fp) !=
+				    (size_t)nr)
+					goto cleanup;
+				written += (uint64_t)nr;
 			} else if (mlen + (size_t)nr < 4 * 1024 * 1024) {
 				if (mlen + (size_t)nr + 1 >= mcap) {
 					size_t nc = mcap ? mcap * 2 : 4096;

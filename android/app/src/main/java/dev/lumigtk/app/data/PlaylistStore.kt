@@ -56,16 +56,20 @@ class PlaylistStore(private val context: Context) {
                                                 continue
                                         }
                                         val cf = obj.optString("cover", "")
-                                        val safeCover = SafeFileOps.safeChildFile(
-                                                dir,
-                                                cf,
-                                        )
-                                        val cp = if (safeCover != null &&
-                                                safeCover.isFile
-                                        ) {
-                                                safeCover.absolutePath
+                                        val cp = if (cf == COVER_NONE) {
+                                                COVER_NONE
                                         } else {
-                                                ""
+                                                val safeCover = SafeFileOps.safeChildFile(
+                                                        dir,
+                                                        cf,
+                                                )
+                                                if (safeCover != null &&
+                                                        safeCover.isFile
+                                                ) {
+                                                        safeCover.absolutePath
+                                                } else {
+                                                        ""
+                                                }
                                         }
                                         val tArr = obj.optJSONArray("tracks")
                                         val tracks = ArrayList<String>()
@@ -91,10 +95,10 @@ class PlaylistStore(private val context: Context) {
                                 val obj = JSONObject()
                                 obj.put("id", pl.id)
                                 obj.put("name", pl.name)
-                                val cf = if (pl.coverPath.isNotEmpty()) {
-                                        File(pl.coverPath).name
-                                } else {
-                                        ""
+                                val cf = when {
+                                        pl.coverPath == COVER_NONE -> COVER_NONE
+                                        pl.coverPath.isNotEmpty() -> File(pl.coverPath).name
+                                        else -> ""
                                 }
                                 obj.put("cover", cf)
                                 val tArr = JSONArray()
@@ -170,6 +174,25 @@ class PlaylistStore(private val context: Context) {
         ): List<PlaylistItem>? {
                 val dst = saveUriImageDedup(uri, "pl", maxDim = 640)
                         ?: return null
+                return commitPlaylistCoverFile(id, dst)
+        }
+
+        fun setPlaylistCoverCropped(
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
+                id: String,
+                srcFile: File,
+                cx: Float,
+                cy: Float,
+                cw: Float,
+                ch: Float,
+        ): List<PlaylistItem>? {
+                val dst = saveCroppedFileDedup(
+                        srcFile, "pl", cx, cy, cw, ch, maxDim = 640,
+                ) ?: return null
+                return commitPlaylistCoverFile(id, dst)
+        }
+
+        private fun commitPlaylistCoverFile(id: String, dst: File): List<PlaylistItem>? {
                 synchronized(lock) {
                         val latest = loadPlaylists()
                         val target = latest.firstOrNull { it.id == id }
@@ -189,10 +212,54 @@ class PlaylistStore(private val context: Context) {
                                 }
                         }
                         savePlaylists(updated)
-                        if (oldPath.isNotEmpty() && oldPath != dst.absolutePath) {
+                        if (oldPath.isNotEmpty() && oldPath != COVER_NONE &&
+                                oldPath != dst.absolutePath
+                        ) {
                                 deleteOwnedImageIfUnused(oldPath, updated)
                         }
                         return updated
+                }
+        }
+
+        fun setPlaylistCoverNone(
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
+                id: String,
+        ): List<PlaylistItem> {
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val target = latest.firstOrNull { it.id == id } ?: return latest
+                        val oldPath = target.coverPath
+                        val updated = latest.map {
+                                if (it.id == id) it.copy(coverPath = COVER_NONE) else it
+                        }
+                        savePlaylists(updated)
+                        if (oldPath.isNotEmpty() && oldPath != COVER_NONE) {
+                                deleteOwnedImageIfUnused(oldPath, updated)
+                        }
+                        return updated
+                }
+        }
+
+        fun clearPlaylistCover(
+                @Suppress("UNUSED_PARAMETER") current: List<PlaylistItem>,
+                id: String,
+        ): Pair<List<PlaylistItem>, Boolean> {
+                synchronized(lock) {
+                        val latest = loadPlaylists()
+                        val target = latest.firstOrNull { it.id == id }
+                                ?: return Pair(latest, false)
+                        if (target.coverPath.isEmpty()) {
+                                return Pair(latest, false)
+                        }
+                        val oldPath = target.coverPath
+                        val updated = latest.map {
+                                if (it.id == id) it.copy(coverPath = "") else it
+                        }
+                        savePlaylists(updated)
+                        if (oldPath.isNotEmpty() && oldPath != COVER_NONE) {
+                                deleteOwnedImageIfUnused(oldPath, updated)
+                        }
+                        return Pair(updated, true)
                 }
         }
 
@@ -332,12 +399,16 @@ class PlaylistStore(private val context: Context) {
                                 val out = LinkedHashMap<HomeCardKind, String>()
                                 for (k in HomeCardKind.entries) {
                                         val name = obj.optString(k.id, "")
-                                        val img = SafeFileOps.safeChildFile(
-                                                dir,
-                                                name,
-                                        )
-                                        if (img != null && img.isFile) {
-                                                out[k] = img.absolutePath
+                                        if (name == COVER_NONE) {
+                                                out[k] = COVER_NONE
+                                        } else {
+                                                val img = SafeFileOps.safeChildFile(
+                                                        dir,
+                                                        name,
+                                                )
+                                                if (img != null && img.isFile) {
+                                                        out[k] = img.absolutePath
+                                                }
                                         }
                                 }
                                 out
@@ -352,13 +423,54 @@ class PlaylistStore(private val context: Context) {
         ): Map<HomeCardKind, String>? {
                 val dst = saveUriImageDedup(uri, "home", maxDim = 960)
                         ?: return null
+                return commitHomeCoverFile(kind, dst)
+        }
+
+        fun setHomeCoverCropped(
+                @Suppress("UNUSED_PARAMETER") current: Map<HomeCardKind, String>,
+                kind: HomeCardKind,
+                srcFile: File,
+                cx: Float,
+                cy: Float,
+                cw: Float,
+                ch: Float,
+        ): Map<HomeCardKind, String>? {
+                val dst = saveCroppedFileDedup(
+                        srcFile, "home", cx, cy, cw, ch, maxDim = 960,
+                ) ?: return null
+                return commitHomeCoverFile(kind, dst)
+        }
+
+        private fun commitHomeCoverFile(
+                kind: HomeCardKind,
+                dst: File,
+        ): Map<HomeCardKind, String> {
                 synchronized(lock) {
                         val latest = loadHomeCovers()
                         val old = latest[kind].orEmpty()
                         val next = latest.toMutableMap()
                         next[kind] = dst.absolutePath
                         saveHomeCovers(next)
-                        if (old.isNotEmpty() && old != dst.absolutePath) {
+                        if (old.isNotEmpty() && old != COVER_NONE &&
+                                old != dst.absolutePath
+                        ) {
+                                deleteOwnedImageIfUnused(old)
+                        }
+                        return next
+                }
+        }
+
+        fun setHomeCoverNone(
+                @Suppress("UNUSED_PARAMETER") current: Map<HomeCardKind, String>,
+                kind: HomeCardKind,
+        ): Map<HomeCardKind, String> {
+                synchronized(lock) {
+                        val latest = loadHomeCovers()
+                        val old = latest[kind].orEmpty()
+                        val next = latest.toMutableMap()
+                        next[kind] = COVER_NONE
+                        saveHomeCovers(next)
+                        if (old.isNotEmpty() && old != COVER_NONE) {
                                 deleteOwnedImageIfUnused(old)
                         }
                         return next
@@ -375,7 +487,9 @@ class PlaylistStore(private val context: Context) {
                         val next = latest.toMutableMap()
                         next.remove(kind)
                         saveHomeCovers(next)
-                        deleteOwnedImageIfUnused(old)
+                        if (old != COVER_NONE) {
+                                deleteOwnedImageIfUnused(old)
+                        }
                         return Pair(next, true)
                 }
         }
@@ -391,12 +505,12 @@ class PlaylistStore(private val context: Context) {
                 val live = HashSet<String>()
                 val pls = playlistsOverride ?: loadPlaylists()
                 for (pl in pls) {
-                        if (pl.coverPath.isNotEmpty()) {
+                        if (pl.coverPath.isNotEmpty() && pl.coverPath != COVER_NONE) {
                                 live.add(File(pl.coverPath).name)
                         }
                 }
                 for (hp in loadHomeCovers().values) {
-                        if (hp.isNotEmpty()) {
+                        if (hp.isNotEmpty() && hp != COVER_NONE) {
                                 live.add(File(hp).name)
                         }
                 }
@@ -409,7 +523,9 @@ class PlaylistStore(private val context: Context) {
                 synchronized(lock) {
                         val obj = JSONObject()
                         for ((k, path) in map) {
-                                if (path.isNotEmpty()) {
+                                if (path == COVER_NONE) {
+                                        obj.put(k.id, COVER_NONE)
+                                } else if (path.isNotEmpty()) {
                                         obj.put(k.id, File(path).name)
                                 }
                         }
@@ -531,16 +647,57 @@ class PlaylistStore(private val context: Context) {
         private fun referencedFileNames(): Set<String> {
                 val set = HashSet<String>()
                 for (pl in loadPlaylists()) {
-                        if (pl.coverPath.isNotEmpty()) {
+                        if (pl.coverPath.isNotEmpty() && pl.coverPath != COVER_NONE) {
                                 set.add(File(pl.coverPath).name)
                         }
                 }
                 for (path in loadHomeCovers().values) {
-                        if (path.isNotEmpty()) {
+                        if (path.isNotEmpty() && path != COVER_NONE) {
                                 set.add(File(path).name)
                         }
                 }
                 return set
+        }
+
+        private fun saveCroppedFileDedup(
+                srcFile: File,
+                prefix: String,
+                cx: Float,
+                cy: Float,
+                cw: Float,
+                ch: Float,
+                maxDim: Int,
+        ): File? {
+                val id = UUID.randomUUID().toString().replace("-", "").take(8)
+                val tmpOut = File(playlistsDir(), ".${prefix}_$id.tmp")
+                return try {
+                        if (!SafeFileOps.saveCroppedImageFile(
+                                        srcFile, tmpOut, cx, cy, cw, ch, maxDim,
+                                )
+                        ) {
+                                tmpOut.delete()
+                                return null
+                        }
+                        val hex = SafeFileOps.sha256ShortHex(tmpOut)
+                        if (hex == null) {
+                                tmpOut.delete()
+                                return null
+                        }
+                        val dst = File(playlistsDir(), "${prefix}_$hex.jpg")
+                        if (dst.isFile && dst.length() > 0L) {
+                                tmpOut.delete()
+                                dst
+                        } else if (tmpOut.renameTo(dst)) {
+                                dst
+                        } else {
+                                tmpOut.copyTo(dst, overwrite = true)
+                                tmpOut.delete()
+                                if (dst.isFile && dst.length() > 0L) dst else null
+                        }
+                } catch (_: Throwable) {
+                        tmpOut.delete()
+                        null
+                }
         }
 
         private fun saveUriImageDedup(
@@ -645,5 +802,9 @@ class PlaylistStore(private val context: Context) {
                 if (!ok) {
                         tmp.delete()
                 }
+        }
+
+        companion object {
+                const val COVER_NONE = ":none"
         }
 }

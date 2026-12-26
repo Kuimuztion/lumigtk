@@ -19,6 +19,12 @@ char *covers_get_path(const char *track_fname, bool *out_is_custom);
 bool covers_set_custom(const char *track_fname, const char *src_image);
 
 /*
+ * covers_set_custom_cropped - 按归一化裁剪框保存曲目自定义封面
+ */
+bool covers_set_custom_cropped(const char *track_fname, const char *src_image,
+			       float cx, float cy, float cw, float ch);
+
+/*
  * covers_set_auto - 登记自动提取的视频/音频封面（不覆盖用户自定义封面）
  */
 bool covers_set_auto(const char *track_fname, const char *src_image);
@@ -44,6 +50,13 @@ uint64_t covers_gc_orphans(void);
  */
 bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 			     int max_dim, bool square_crop);
+
+/*
+ * covers_save_cropped_jpeg - 按归一化区域 [cx,cy,cw,ch] 裁切并保存 JPEG
+ */
+bool covers_save_cropped_jpeg(const char *src_path, const char *dst_path,
+			      float cx, float cy, float cw, float ch,
+			      int max_dim);
 
 /*
  * covers_sha256_file_hex - 计算文件内容的 SHA-256 前 16 字节十六进制摘要（32 字符）

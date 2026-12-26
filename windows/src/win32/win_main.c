@@ -86,10 +86,10 @@
 #define TRACK_MENU_ITEM_H	28.0f
 #define TRACK_MENU_PAD		8.0f
 #define PL_SUBMENU_W		196.0f
-#define PL_CTX_MENU_W		152.0f
-#define PL_CTX_ITEMS		3
-#define HOME_CTX_MENU_W		152.0f
-#define HOME_CTX_ITEMS		2
+#define PL_CTX_MENU_W		184.0f
+#define PL_CTX_ITEMS		6
+#define HOME_CTX_MENU_W		184.0f
+#define HOME_CTX_ITEMS		4
 #define PL_ROW_H		68.0f
 #define PL_ROW_GAP		8.0f
 #define PICKER_ROW_H		44.0f
@@ -316,6 +316,7 @@ struct app_state {
 	bool			tray_added;
 	bool			hotkeys_registered;
 	bool			force_quit;
+	wchar_t			pending_installer[WIN_PATH_CAP];
 	int			sleep_remaining_sec;
 	int			sleep_selected_min;
 	bool			updating_ytdl;
@@ -420,6 +421,7 @@ struct app_state {
 	/* 首页三大封面与歌单目录内存缓存（避免 WM_PAINT 高频磁盘 syscall） */
 	wchar_t			playlists_dir_cache[WIN_PATH_CAP];
 	wchar_t			home_cover_paths[HOME_CARD_COUNT][WIN_PATH_CAP];
+	bool			home_cover_none[HOME_CARD_COUNT];
 
 	/* 首页三大封面卡片矩形 */
 	D2D1_RECT_F		rc_home_cards[HOME_CARD_COUNT];
@@ -506,13 +508,18 @@ static const wchar_t *const track_menu_labels[TRACK_MENU_ITEMS] = {
 
 static const wchar_t *const pl_ctx_labels[PL_CTX_ITEMS] = {
 	L"重命名歌单",
-	L"更换封面",
+	L"更换封面并裁剪",
+	L"调整当前封面位置",
+	L"切换初始封面（无图）",
+	L"恢复自动跟随封面",
 	L"删除歌单",
 };
 
 static const wchar_t *const home_ctx_labels[HOME_CTX_ITEMS] = {
-	L"更换入口封面",
-	L"恢复默认封面",
+	L"更换封面并裁剪",
+	L"调整当前封面位置",
+	L"切换初始封面（无图）",
+	L"恢复自动跟随封面",
 };
 
 /* ---------- 基础辅助 ---------- */
@@ -1225,7 +1232,10 @@ static void refresh_cached_home_and_pl_paths(void)
 
 	win_playlists_dir(g_app.playlists_dir_cache, WIN_PATH_CAP);
 	for (c = 0; c < HOME_CARD_COUNT; ++c) {
-		if (!win_home_cover_get((enum win_home_card)c,
+		g_app.home_cover_none[c] =
+			win_home_cover_is_none((enum win_home_card)c);
+		if (g_app.home_cover_none[c] ||
+		    !win_home_cover_get((enum win_home_card)c,
 					g_app.home_cover_paths[c],
 					WIN_PATH_CAP))
 			g_app.home_cover_paths[c][0] = L'\0';
@@ -1360,66 +1370,107 @@ static struct thumb_slot *get_thumb_for_track_idx(int real_idx)
 				      THUMB_DIM);
 }
 
+static bool resolve_playlist_display_cover(const struct win_playlist *pl,
+					   wchar_t *out, size_t cap)
+{
+	int i;
+
+	if (!pl || !out || cap == 0)
+		return false;
+	out[0] = L'\0';
+	if (win_playlists_cover_is_none(pl))
+		return false;
+	if (win_is_safe_basename(pl->cover_file) &&
+	    g_app.playlists_dir_cache[0]) {
+		_snwprintf(out, cap, L"%ls\\%ls",
+			   g_app.playlists_dir_cache, pl->cover_file);
+		out[cap - 1] = L'\0';
+		return true;
+	}
+	for (i = 0; i < pl->track_count; ++i) {
+		int ti = find_track_by_fname(pl->tracks[i]);
+
+		if (ti >= 0 && g_app.tracks[ti].cover_path[0]) {
+			_snwprintf(out, cap, L"%ls",
+				   g_app.tracks[ti].cover_path);
+			out[cap - 1] = L'\0';
+			return true;
+		}
+	}
+	return false;
+}
+
 static struct thumb_slot *get_thumb_for_playlist(const struct win_playlist *pl)
 {
 	wchar_t cpath[WIN_PATH_CAP];
 
-	if (!pl || !win_is_safe_basename(pl->cover_file) ||
-	    !g_app.playlists_dir_cache[0])
+	if (!resolve_playlist_display_cover(pl, cpath, WIN_PATH_CAP))
 		return NULL;
-	_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls",
-		   g_app.playlists_dir_cache, pl->cover_file);
-	cpath[WIN_PATH_CAP - 1] = L'\0';
 	return get_thumb_for_path_dim(cpath, THUMB_DIM);
 }
 
-static struct thumb_slot *get_thumb_for_home_card(enum win_home_card card)
+static bool resolve_home_card_display_cover(enum win_home_card card,
+					    wchar_t *out, size_t cap)
 {
-	wchar_t cpath[WIN_PATH_CAP];
 	int i;
 
-	if (card >= 0 && card < HOME_CARD_COUNT &&
-	    g_app.home_cover_paths[card][0])
-		return get_thumb_for_path_dim(g_app.home_cover_paths[card],
-					      HOME_THUMB_DIM);
+	if (card < 0 || card >= HOME_CARD_COUNT || !out || cap == 0)
+		return false;
+	out[0] = L'\0';
+	if (g_app.home_cover_none[card])
+		return false;
+	if (g_app.home_cover_paths[card][0]) {
+		_snwprintf(out, cap, L"%ls", g_app.home_cover_paths[card]);
+		out[cap - 1] = L'\0';
+		return true;
+	}
 
-	/* 未自定义时智能回退至对应分区首个有效封面（纯内存路径拼接，零磁盘 syscall） */
-	if (card == HOME_CARD_PLAYLISTS && g_app.playlists_dir_cache[0]) {
+	/* 未自定义且未切初始无图时，智能回退至对应分区首个有效封面 */
+	if (card == HOME_CARD_PLAYLISTS) {
 		for (i = 0; i < g_app.playlists.count; ++i) {
-			const wchar_t *cf =
-				g_app.playlists.items[i].cover_file;
-
-			if (win_is_safe_basename(cf)) {
-				_snwprintf(cpath, WIN_PATH_CAP, L"%ls\\%ls",
-					   g_app.playlists_dir_cache, cf);
-				cpath[WIN_PATH_CAP - 1] = L'\0';
-				return get_thumb_for_path_dim(cpath,
-							      HOME_THUMB_DIM);
-			}
+			if (resolve_playlist_display_cover(
+				    &g_app.playlists.items[i], out, cap))
+				return true;
 		}
 	} else if (card == HOME_CARD_FAVORITES) {
 		for (i = 0; i < g_app.favorites.count; ++i) {
 			int ti = find_track_by_fname(g_app.favorites.tracks[i]);
 
-			if (ti >= 0 && g_app.tracks[ti].cover_path[0])
-				return get_thumb_for_path_dim(
-					g_app.tracks[ti].cover_path,
-					HOME_THUMB_DIM);
+			if (ti >= 0 && g_app.tracks[ti].cover_path[0]) {
+				_snwprintf(out, cap, L"%ls",
+					   g_app.tracks[ti].cover_path);
+				out[cap - 1] = L'\0';
+				return true;
+			}
 		}
 	} else if (card == HOME_CARD_LIBRARY) {
 		int cur = find_track(g_app.playing);
 
-		if (cur >= 0 && g_app.tracks[cur].cover_path[0])
-			return get_thumb_for_path_dim(
-				g_app.tracks[cur].cover_path, HOME_THUMB_DIM);
+		if (cur >= 0 && g_app.tracks[cur].cover_path[0]) {
+			_snwprintf(out, cap, L"%ls",
+				   g_app.tracks[cur].cover_path);
+			out[cap - 1] = L'\0';
+			return true;
+		}
 		for (i = 0; i < g_app.track_count; ++i) {
-			if (g_app.tracks[i].cover_path[0])
-				return get_thumb_for_path_dim(
-					g_app.tracks[i].cover_path,
-					HOME_THUMB_DIM);
+			if (g_app.tracks[i].cover_path[0]) {
+				_snwprintf(out, cap, L"%ls",
+					   g_app.tracks[i].cover_path);
+				out[cap - 1] = L'\0';
+				return true;
+			}
 		}
 	}
-	return NULL;
+	return false;
+}
+
+static struct thumb_slot *get_thumb_for_home_card(enum win_home_card card)
+{
+	wchar_t cpath[WIN_PATH_CAP];
+
+	if (!resolve_home_card_display_cover(card, cpath, WIN_PATH_CAP))
+		return NULL;
+	return get_thumb_for_path_dim(cpath, HOME_THUMB_DIM);
 }
 
 static void handle_thumb_ready(uintptr_t gen, struct thumb_load_res *res)
@@ -1819,12 +1870,18 @@ static void do_change_cover(int idx)
 	win_swprintf(path, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].path);
 	win_swprintf(title, WIN_PATH_CAP, L"%ls", g_app.tracks[idx].title);
 
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+
 	if (!win_pick_cover_image(g_app.hwnd, img_path, WIN_PATH_CAP))
+		return;
+	if (!win_open_crop_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"调整歌曲封面位置与裁剪", img_path, 1.0f,
+				  true, &cx, &cy, &cw, &ch))
 		return;
 	/* 模态文件选择期间曲库数组可能变更，用先前深拷贝的 title 解绑 SMTC 缩略图 */
 	if (g_app.playing[0] && _wcsicmp(g_app.playing, path) == 0)
 		win_smtc_update_metadata(title, NULL);
-	if (!win_covers_set_custom(fname, img_path)) {
+	if (!win_covers_set_custom_cropped(fname, img_path, cx, cy, cw, ch)) {
 		set_status(L"保存自定义封面失败（请确认图片格式有效）");
 		return;
 	}
@@ -1890,25 +1947,61 @@ static void do_toggle_favorite(int track_idx)
 static void do_change_home_cover(enum win_home_card card)
 {
 	wchar_t img_path[WIN_PATH_CAP] = { 0 };
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
 
 	if (!win_pick_cover_image(g_app.hwnd, img_path, WIN_PATH_CAP))
 		return;
-	if (!win_home_cover_set(card, img_path)) {
+	if (!win_open_crop_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"调整入口封面位置与裁剪", img_path, 1.0f,
+				  false, &cx, &cy, &cw, &ch))
+		return;
+	if (!win_home_cover_set_cropped(card, img_path, cx, cy, cw, ch)) {
 		set_status(L"保存入口封面失败");
 		return;
 	}
 	clear_thumb_cache();
-	set_status(L"已更新首页入口封面");
+	set_status(L"已裁剪并更新首页入口封面");
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void do_crop_current_home_cover(enum win_home_card card)
+{
+	wchar_t cur_path[WIN_PATH_CAP] = { 0 };
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+
+	if (!resolve_home_card_display_cover(card, cur_path, WIN_PATH_CAP)) {
+		set_status(L"当前卡片为无图初始封面，请先“更换封面并裁剪”");
+		return;
+	}
+	if (!win_open_crop_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"调整当前入口封面位置", cur_path, 1.0f,
+				  false, &cx, &cy, &cw, &ch))
+		return;
+	if (!win_home_cover_set_cropped(card, cur_path, cx, cy, cw, ch)) {
+		set_status(L"保存裁剪封面失败");
+		return;
+	}
+	clear_thumb_cache();
+	set_status(L"已更新入口封面裁剪位置");
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void do_set_home_cover_none(enum win_home_card card)
+{
+	if (win_home_cover_set_none(card)) {
+		clear_thumb_cache();
+		set_status(L"已切换为初始无图封面");
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	}
 }
 
 static void do_reset_home_cover(enum win_home_card card)
 {
 	if (win_home_cover_clear(card)) {
 		clear_thumb_cache();
-		set_status(L"已恢复入口默认封面");
+		set_status(L"已恢复自动跟随封面");
 	} else {
-		set_status(L"当前未使用自定义入口封面");
+		set_status(L"当前已处于自动跟随封面模式");
 	}
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
@@ -1955,12 +2048,18 @@ static void do_rename_playlist(int pl_idx)
 static void do_change_playlist_cover(int pl_idx)
 {
 	wchar_t img_path[WIN_PATH_CAP] = { 0 };
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
 
 	if (pl_idx < 0 || pl_idx >= g_app.playlists.count)
 		return;
 	if (!win_pick_cover_image(g_app.hwnd, img_path, WIN_PATH_CAP))
 		return;
-	if (!win_playlists_set_cover(&g_app.playlists, pl_idx, img_path)) {
+	if (!win_open_crop_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"调整歌单封面位置与裁剪", img_path, 1.0f,
+				  true, &cx, &cy, &cw, &ch))
+		return;
+	if (!win_playlists_set_cover_cropped(&g_app.playlists, pl_idx, img_path,
+					     cx, cy, cw, ch)) {
 		set_status(L"保存歌单封面失败（请确认图片格式有效）");
 		return;
 	}
@@ -1968,7 +2067,64 @@ static void do_change_playlist_cover(int pl_idx)
 	win_playlists_gc_orphans();
 	clear_thumb_cache();
 	refresh_settings_snapshot();
-	set_status(L"已更新歌单封面头像");
+	set_status(L"已裁剪并更新歌单封面");
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void do_crop_current_playlist_cover(int pl_idx)
+{
+	wchar_t cur_path[WIN_PATH_CAP] = { 0 };
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+
+	if (pl_idx < 0 || pl_idx >= g_app.playlists.count)
+		return;
+	if (!resolve_playlist_display_cover(&g_app.playlists.items[pl_idx],
+					    cur_path, WIN_PATH_CAP)) {
+		set_status(L"该歌单当前无图片封面，请先选择“更换封面并裁剪”");
+		return;
+	}
+	if (!win_open_crop_dialog(g_app.hwnd, &g_app.gfx, &g_app.cfg,
+				  L"调整当前歌单封面位置", cur_path, 1.0f, true,
+				  &cx, &cy, &cw, &ch))
+		return;
+	if (!win_playlists_set_cover_cropped(&g_app.playlists, pl_idx, cur_path,
+					     cx, cy, cw, ch)) {
+		set_status(L"保存裁剪封面失败");
+		return;
+	}
+	g_app.cover_gc_pending = true;
+	win_playlists_gc_orphans();
+	clear_thumb_cache();
+	refresh_settings_snapshot();
+	set_status(L"已调整歌单封面位置");
+	InvalidateRect(g_app.hwnd, NULL, FALSE);
+}
+
+static void do_set_playlist_cover_none(int pl_idx)
+{
+	if (pl_idx < 0 || pl_idx >= g_app.playlists.count)
+		return;
+	if (win_playlists_set_cover_none(&g_app.playlists, pl_idx)) {
+		win_playlists_gc_orphans();
+		clear_thumb_cache();
+		refresh_settings_snapshot();
+		set_status(L"已切换为初始无图歌单封面");
+		InvalidateRect(g_app.hwnd, NULL, FALSE);
+	}
+}
+
+static void do_clear_playlist_cover(int pl_idx)
+{
+	if (pl_idx < 0 || pl_idx >= g_app.playlists.count)
+		return;
+	if (win_playlists_clear_cover(&g_app.playlists, pl_idx)) {
+		win_playlists_gc_orphans();
+		clear_thumb_cache();
+		refresh_settings_snapshot();
+		set_status(L"已恢复自动跟随歌单内曲目封面");
+	} else {
+		set_status(L"当前已处于自动跟随封面模式");
+	}
 	InvalidateRect(g_app.hwnd, NULL, FALSE);
 }
 
@@ -5686,8 +5842,8 @@ static void paint_pl_ctx_menu(void)
 		D2D1_RECT_F tx = irc;
 		bool hov = g_app.hover_kind == HIT_PL_CTX_ITEM &&
 			   g_app.hover_idx == i;
-		D2D1_COLOR_F fg = i == 2 ? g_app.pal.error
-					 : g_app.pal.on_surface;
+		D2D1_COLOR_F fg = i == PL_CTX_ITEMS - 1 ? g_app.pal.error
+							: g_app.pal.on_surface;
 
 		if (hov)
 			win_draw_round_fill(g_app.rt, g_app.br, irc, 10.0f,
@@ -5695,8 +5851,8 @@ static void paint_pl_ctx_menu(void)
 		tx.left += 12.0f;
 		tx.right -= 12.0f;
 		win_draw_text(g_app.rt, g_app.br,
-			      i == 2 ? g_app.gfx.fmt_label
-				     : g_app.gfx.fmt_regular,
+			      i == PL_CTX_ITEMS - 1 ? g_app.gfx.fmt_label
+						    : g_app.gfx.fmt_regular,
 			      pl_ctx_labels[i], tx, fg,
 			      DWRITE_TEXT_ALIGNMENT_LEADING);
 	}
@@ -6785,6 +6941,12 @@ static void handle_lbutton_down(float x, float y)
 			if (idx == 0)
 				do_change_home_cover((enum win_home_card)card);
 			else if (idx == 1)
+				do_crop_current_home_cover(
+					(enum win_home_card)card);
+			else if (idx == 2)
+				do_set_home_cover_none(
+					(enum win_home_card)card);
+			else if (idx == 3)
 				do_reset_home_cover((enum win_home_card)card);
 			return;
 		}
@@ -6806,6 +6968,12 @@ static void handle_lbutton_down(float x, float y)
 			else if (idx == 1)
 				do_change_playlist_cover(pl_i);
 			else if (idx == 2)
+				do_crop_current_playlist_cover(pl_i);
+			else if (idx == 3)
+				do_set_playlist_cover_none(pl_i);
+			else if (idx == 4)
+				do_clear_playlist_cover(pl_i);
+			else if (idx == 5)
 				do_delete_playlist(pl_i);
 			return;
 		}
@@ -8015,22 +8183,19 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			(struct win_update_check_res *)lp;
 
 		if (ev) {
+			wchar_t inst_path[WIN_PATH_CAP] = { 0 };
+
 			set_status(ev->summary);
-			if (ev->ok && ev->has_update) {
-				if (MessageBoxW(hwnd, ev->summary,
-						L"发现 LumiGTK 新版本",
-						MB_YESNO |
-						MB_ICONINFORMATION) == IDYES)
-					ShellExecuteW(hwnd, L"open",
-						      ev->download_url,
-						      NULL, NULL,
-						      SW_SHOWNORMAL);
-			} else {
-				MessageBoxW(hwnd, ev->summary,
-					    L"检查更新",
-					    MB_OK | MB_ICONINFORMATION);
-			}
+			win_open_update_dialog(hwnd, &g_app.gfx, &g_app.cfg,
+					       ev, inst_path, WIN_PATH_CAP);
 			free(ev);
+			if (inst_path[0]) {
+				win_swprintf(g_app.pending_installer,
+					     WIN_PATH_CAP, L"%ls", inst_path);
+				win_settings_close();
+				g_app.force_quit = true;
+				DestroyWindow(hwnd);
+			}
 		}
 		return 0;
 	}
@@ -8279,7 +8444,8 @@ static void init_child_job(void)
 	if (!job)
 		return;
 	jeli.BasicLimitInformation.LimitFlags =
-		JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+		JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 	if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
 				     &jeli, sizeof(jeli)) ||
 	    !AssignProcessToJobObject(job, GetCurrentProcess())) {
@@ -8527,7 +8693,22 @@ exit_loop:
 	free(g_app.tracks);
 	win_gfx_shutdown(&g_app.gfx);
 	CoUninitialize();
-	if (single_mtx)
+	if (single_mtx) {
 		CloseHandle(single_mtx);
+		single_mtx = NULL;
+	}
+	/* 释放单实例互斥锁并解除 KILL_ON_JOB_CLOSE 后再脱离 Job Object 启动自动升级安装程序 */
+	if (g_app.pending_installer[0]) {
+		if (g_child_job) {
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = { 0 };
+
+			jeli.BasicLimitInformation.LimitFlags =
+				JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+			SetInformationJobObject(
+				g_child_job, JobObjectExtendedLimitInformation,
+				&jeli, sizeof(jeli));
+		}
+		win_update_launch_installer(g_app.pending_installer);
+	}
 	return (int)msg.wParam;
 }

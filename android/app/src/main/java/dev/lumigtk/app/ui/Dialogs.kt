@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package dev.lumigtk.app.ui
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -18,11 +22,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
@@ -32,10 +36,14 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.HideImage
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MusicNote
@@ -44,6 +52,7 @@ import androidx.compose.material.icons.rounded.RemoveCircleOutline
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -54,23 +63,42 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import dev.lumigtk.app.data.LanSyncServerState
 import dev.lumigtk.app.data.ListeningStatsSummary
 import dev.lumigtk.app.data.UpdateCheckResult
+import dev.lumigtk.app.model.PendingCropRequest
+import dev.lumigtk.app.model.UpdateDownloadState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlin.math.roundToInt
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -578,6 +606,9 @@ fun PlaylistActionSheet(
         pal: MonetPalette,
         onRename: () -> Unit,
         onChangeCover: () -> Unit,
+        onCropCurrentCover: () -> Unit,
+        onUseBlankCover: () -> Unit,
+        onRestoreAutoCover: () -> Unit,
         onDelete: () -> Unit,
         onDismiss: () -> Unit,
 ) {
@@ -618,11 +649,38 @@ fun PlaylistActionSheet(
                         )
                         ActionSheetRow(
                                 icon = Icons.Rounded.Image,
-                                label = "更换封面",
+                                label = "更换封面并裁剪",
                                 tint = pal.onSurface,
                                 onClick = {
                                         onDismiss()
                                         onChangeCover()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.Crop,
+                                label = "调整当前封面位置",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onCropCurrentCover()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.HideImage,
+                                label = "切换初始封面（无图）",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onUseBlankCover()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.Restore,
+                                label = "恢复自动跟随封面",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onRestoreAutoCover()
                                 },
                         )
                         ActionSheetRow(
@@ -639,7 +697,7 @@ fun PlaylistActionSheet(
 }
 
 /**
- * 首页三大封面入口卡片菜单（更换入口封面 / 恢复默认封面）。
+ * 首页三大封面入口卡片菜单（更换并裁剪 / 调整位置 / 切换初始无图 / 恢复自动跟随）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -647,6 +705,8 @@ fun HomeCardActionSheet(
         kind: HomeCardKind,
         pal: MonetPalette,
         onChangeCover: () -> Unit,
+        onCropCurrentCover: () -> Unit,
+        onUseBlankCover: () -> Unit,
         onRestoreCover: () -> Unit,
         onDismiss: () -> Unit,
 ) {
@@ -676,7 +736,7 @@ fun HomeCardActionSheet(
                         )
                         ActionSheetRow(
                                 icon = Icons.Rounded.Image,
-                                label = "更换入口封面",
+                                label = "更换封面并裁剪",
                                 tint = pal.onSurface,
                                 onClick = {
                                         onDismiss()
@@ -684,8 +744,26 @@ fun HomeCardActionSheet(
                                 },
                         )
                         ActionSheetRow(
+                                icon = Icons.Rounded.Crop,
+                                label = "调整当前封面位置",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onCropCurrentCover()
+                                },
+                        )
+                        ActionSheetRow(
+                                icon = Icons.Rounded.HideImage,
+                                label = "切换初始封面（无图）",
+                                tint = pal.onSurface,
+                                onClick = {
+                                        onDismiss()
+                                        onUseBlankCover()
+                                },
+                        )
+                        ActionSheetRow(
                                 icon = Icons.Rounded.Restore,
-                                label = "恢复默认封面",
+                                label = "恢复自动跟随封面",
                                 tint = pal.onSurface,
                                 onClick = {
                                         onDismiss()
@@ -1480,33 +1558,213 @@ fun LanSyncDialog(
 }
 
 /**
- * 官方服务器版本检测结果弹窗。
+ * 官方服务器版本检测结果弹窗：支持展开完整更新说明，并在 Android 端一键自动下载校验安装。
  */
 @Composable
 fun UpdateCheckDialog(
         result: UpdateCheckResult,
+        downloadState: UpdateDownloadState,
         pal: MonetPalette,
+        onStartAutoUpdate: () -> Unit,
+        onCancelAutoUpdate: () -> Unit,
         onOpenSite: (String) -> Unit,
         onDismiss: () -> Unit,
 ) {
+        var expanded by remember(result.latestVersion) { mutableStateOf(true) }
+        val sizeMb = if (result.assetSizeBytes > 0L) {
+                "%.2f MB".format(result.assetSizeBytes / (1024.0 * 1024.0))
+        } else {
+                ""
+        }
+
         AlertDialog(
-                onDismissRequest = onDismiss,
+                onDismissRequest = {
+                        if (!downloadState.downloading) onDismiss()
+                },
                 containerColor = pal.surfaceHigh,
                 titleContentColor = pal.onSurface,
                 textContentColor = pal.onSurfaceVariant,
                 shape = RoundedCornerShape(24.dp),
                 title = {
-                        Text(
-                                text = if (result.hasUpdate) "发现新版本" else "版本检测",
-                                fontWeight = FontWeight.SemiBold,
-                        )
+                        Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                                Icon(
+                                        Icons.Rounded.SystemUpdate,
+                                        contentDescription = null,
+                                        tint = pal.primary,
+                                        modifier = Modifier.size(22.dp),
+                                )
+                                Text(
+                                        text = if (result.hasUpdate) {
+                                                result.releaseTitle.ifEmpty {
+                                                        "发现新版本 ${result.latestVersion}"
+                                                }
+                                        } else {
+                                                "版本检测 · ${result.currentVersion}"
+                                        },
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 17.sp,
+                                )
+                        }
                 },
-                text = { Text(result.summary, fontSize = 14.sp) },
-                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                        text = result.summary,
+                                        fontSize = 13.sp,
+                                        color = pal.onSurface,
+                                )
+                                if (result.ok && result.hasUpdate && sizeMb.isNotEmpty()) {
+                                        Text(
+                                                text = "当前 ${result.currentVersion} → 线上 ${result.latestVersion} · APK $sizeMb · SHA-256 自动核验",
+                                                fontSize = 11.sp,
+                                                color = pal.onSurfaceVariant,
+                                        )
+                                }
+
+                                if (result.hasUpdate) {
+                                        Surface(
+                                                onClick = { expanded = !expanded },
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = pal.surfaceContainer,
+                                                modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                                Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(
+                                                                        horizontal = 12.dp,
+                                                                        vertical = 8.dp,
+                                                                ),
+                                                ) {
+                                                        Text(
+                                                                text = "本次更新内容说明",
+                                                                fontSize = 13.sp,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = pal.onSurface,
+                                                        )
+                                                        Icon(
+                                                                imageVector = if (expanded) {
+                                                                        Icons.Rounded.ExpandLess
+                                                                } else {
+                                                                        Icons.Rounded.ExpandMore
+                                                                },
+                                                                contentDescription = null,
+                                                                tint = pal.onSurfaceVariant,
+                                                        )
+                                                }
+                                        }
+
+                                        if (expanded) {
+                                                Surface(
+                                                        shape = RoundedCornerShape(14.dp),
+                                                        color = pal.surfaceLowest,
+                                                        border = BorderStroke(
+                                                                1.dp,
+                                                                pal.outlineVariant.copy(alpha = 0.6f),
+                                                        ),
+                                                        modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .heightIn(min = 100.dp, max = 230.dp),
+                                                ) {
+                                                        Text(
+                                                                text = result.releaseNotes.ifBlank {
+                                                                        "暂无详细更新日志，可前往官方服务器查看完整发布记录。"
+                                                                },
+                                                                fontSize = 12.sp,
+                                                                lineHeight = 18.sp,
+                                                                color = pal.onSurface,
+                                                                modifier = Modifier
+                                                                        .verticalScroll(rememberScrollState())
+                                                                        .padding(12.dp),
+                                                        )
+                                                }
+                                        }
+                                }
+
+                                if (downloadState.downloading || downloadState.statusText.isNotEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(
+                                                        text = downloadState.statusText,
+                                                        fontSize = 12.sp,
+                                                        color = pal.primary,
+                                                )
+                                                if (downloadState.downloading || downloadState.fraction > 0f) {
+                                                        LinearProgressIndicator(
+                                                                progress = {
+                                                                        downloadState.fraction.coerceIn(0f, 1f)
+                                                                },
+                                                                color = pal.primary,
+                                                                trackColor = pal.surfaceHighest,
+                                                                modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .height(6.dp)
+                                                                        .clip(CircleShape),
+                                                        )
+                                                }
+                                        }
+                                }
+
+                                if (downloadState.errorText.isNotEmpty()) {
+                                        Text(
+                                                text = downloadState.errorText,
+                                                fontSize = 12.sp,
+                                                color = pal.error,
+                                        )
+                                }
+                        }
+                },
+                dismissButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!downloadState.downloading) {
+                                        TextButton(
+                                                onClick = { onOpenSite(result.downloadUrl) },
+                                                shape = CircleShape,
+                                        ) {
+                                                Text("官方下载页", color = pal.onSurfaceVariant)
+                                        }
+                                }
+                                DialogCancelButton(
+                                        pal = pal,
+                                        onClick = {
+                                                if (downloadState.downloading) {
+                                                        onCancelAutoUpdate()
+                                                } else {
+                                                        onDismiss()
+                                                }
+                                        },
+                                )
+                        }
+                },
                 confirmButton = {
-                        if (result.hasUpdate) {
+                        if (result.canAutoUpdate) {
                                 DialogPrimaryButton(
-                                        label = "前往服务器下载",
+                                        label = if (downloadState.downloading) {
+                                                "取消下载"
+                                        } else {
+                                                "立即自动更新"
+                                        },
+                                        bg = if (downloadState.downloading) {
+                                                pal.error
+                                        } else {
+                                                pal.primary
+                                        },
+                                        fg = pal.onPrimary,
+                                        onClick = {
+                                                if (downloadState.downloading) {
+                                                        onCancelAutoUpdate()
+                                                } else {
+                                                        onStartAutoUpdate()
+                                                }
+                                        },
+                                )
+                        } else if (result.hasUpdate) {
+                                DialogPrimaryButton(
+                                        label = "前往下载",
                                         bg = pal.primary,
                                         fg = pal.onPrimary,
                                         onClick = {
@@ -1524,4 +1782,271 @@ fun UpdateCheckDialog(
                         }
                 },
         )
+}
+
+/**
+ * 交互式图片位置调整与裁剪弹窗（单指拖动平移 + 双指/滑块缩放 + 九宫格与圆形辅助线）。
+ */
+@Composable
+fun ImageCropDialog(
+        request: PendingCropRequest,
+        pal: MonetPalette,
+        onConfirm: (cx: Float, cy: Float, cw: Float, ch: Float) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        val rawBmp = remember(request.imagePath) {
+                runCatching {
+                        val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(request.imagePath, b)
+                        var sample = 1
+                        val longest = maxOf(b.outWidth, b.outHeight)
+                        while (longest / (sample * 2) >= 1024) sample *= 2
+                        BitmapFactory.decodeFile(
+                                request.imagePath,
+                                BitmapFactory.Options().apply { inSampleSize = sample },
+                        )
+                }.getOrNull()
+        }
+        DisposableEffect(rawBmp) {
+                onDispose { rawBmp?.recycle() }
+        }
+        val imageBmp = remember(rawBmp) { rawBmp?.asImageBitmap() }
+
+        var zoom by remember(request.imagePath) { mutableFloatStateOf(1f) }
+        var panX by remember(request.imagePath) { mutableFloatStateOf(0f) }
+        var panY by remember(request.imagePath) { mutableFloatStateOf(0f) }
+        var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
+
+        fun boxRect(cw: Float, ch: Float): FloatArray {
+                val maxW = (cw - 32f).coerceAtLeast(40f)
+                val maxH = (ch - 24f).coerceAtLeast(40f)
+                val ar = request.aspectRatio.coerceAtLeast(0.2f)
+                val bw: Float
+                val bh: Float
+                if (maxW / maxH >= ar) {
+                        bh = maxH
+                        bw = bh * ar
+                } else {
+                        bw = maxW
+                        bh = bw / ar
+                }
+                val bx = (cw - bw) * 0.5f
+                val by = (ch - bh) * 0.5f
+                return floatArrayOf(bx, by, bw, bh)
+        }
+
+        fun clampPan(nx: Float, ny: Float, nz: Float): Pair<Float, Float> {
+                val bmp = imageBmp ?: return Pair(0f, 0f)
+                val cw = canvasSize.width.toFloat().coerceAtLeast(1f)
+                val ch = canvasSize.height.toFloat().coerceAtLeast(1f)
+                val (_, _, bw, bh) = boxRect(cw, ch)
+                val iw = bmp.width.toFloat().coerceAtLeast(1f)
+                val ih = bmp.height.toFloat().coerceAtLeast(1f)
+                val baseSc = maxOf(bw / iw, bh / ih)
+                val dw = iw * baseSc * nz
+                val dh = ih * baseSc * nz
+                val maxX = ((dw - bw) * 0.5f).coerceAtLeast(0f)
+                val maxY = ((dh - bh) * 0.5f).coerceAtLeast(0f)
+                return Pair(nx.coerceIn(-maxX, maxX), ny.coerceIn(-maxY, maxY))
+        }
+
+        Dialog(
+                onDismissRequest = onDismiss,
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+                Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = pal.surfaceHigh,
+                        modifier = Modifier
+                                .fillMaxWidth(0.94f)
+                                .padding(vertical = 16.dp),
+                ) {
+                        Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                                Text(
+                                        text = request.title,
+                                        color = pal.onSurface,
+                                        fontSize = 17.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                        text = "单指拖动调整取景位置，双指或滑动下方控制条缩放",
+                                        color = pal.onSurfaceVariant,
+                                        fontSize = 12.sp,
+                                )
+                                Box(
+                                        modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(310.dp)
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(Color(0xFF15161A))
+                                                .onSizeChanged { canvasSize = it }
+                                                .pointerInput(imageBmp) {
+                                                        detectTransformGestures { _, pan, zChange, _ ->
+                                                                val nz = (zoom * zChange).coerceIn(1f, 4f)
+                                                                val (cx, cy) = clampPan(
+                                                                        panX + pan.x,
+                                                                        panY + pan.y,
+                                                                        nz,
+                                                                )
+                                                                zoom = nz
+                                                                panX = cx
+                                                                panY = cy
+                                                        }
+                                                },
+                                ) {
+                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                                val (bx, by, bw, bh) = boxRect(size.width, size.height)
+                                                val bmp = imageBmp
+                                                if (bmp != null) {
+                                                        val iw = bmp.width.toFloat().coerceAtLeast(1f)
+                                                        val ih = bmp.height.toFloat().coerceAtLeast(1f)
+                                                        val baseSc = maxOf(bw / iw, bh / ih)
+                                                        val sc = baseSc * zoom
+                                                        val dw = iw * sc
+                                                        val dh = ih * sc
+                                                        val ix = bx + (bw - dw) * 0.5f + panX
+                                                        val iy = by + (bh - dh) * 0.5f + panY
+                                                        clipRect {
+                                                                drawImage(
+                                                                        image = bmp,
+                                                                        dstOffset = IntOffset(
+                                                                                ix.roundToInt(),
+                                                                                iy.roundToInt(),
+                                                                        ),
+                                                                        dstSize = IntSize(
+                                                                                dw.roundToInt().coerceAtLeast(1),
+                                                                                dh.roundToInt().coerceAtLeast(1),
+                                                                        ),
+                                                                )
+                                                        }
+                                                }
+                                                val scrim = Color(0x8F000000)
+                                                drawRect(scrim, Offset.Zero, Size(size.width, by))
+                                                drawRect(
+                                                        scrim,
+                                                        Offset(0f, by + bh),
+                                                        Size(size.width, (size.height - by - bh).coerceAtLeast(0f)),
+                                                )
+                                                drawRect(scrim, Offset(0f, by), Size(bx, bh))
+                                                drawRect(
+                                                        scrim,
+                                                        Offset(bx + bw, by),
+                                                        Size((size.width - bx - bw).coerceAtLeast(0f), bh),
+                                                )
+                                                val grid = Color(0x40FFFFFF)
+                                                for (k in 1..2) {
+                                                        drawLine(
+                                                                grid,
+                                                                Offset(bx + bw * k / 3f, by),
+                                                                Offset(bx + bw * k / 3f, by + bh),
+                                                                1f,
+                                                        )
+                                                        drawLine(
+                                                                grid,
+                                                                Offset(bx, by + bh * k / 3f),
+                                                                Offset(bx + bw, by + bh * k / 3f),
+                                                                1f,
+                                                        )
+                                                }
+                                                drawRect(
+                                                        color = Color(0xEBFFFFFF),
+                                                        topLeft = Offset(bx, by),
+                                                        size = Size(bw, bh),
+                                                        style = Stroke(width = 2.5f),
+                                                )
+                                                if (request.circleGuide) {
+                                                        drawCircle(
+                                                                color = Color(0x99FFFFFF),
+                                                                radius = minOf(bw, bh) * 0.5f,
+                                                                center = Offset(bx + bw * 0.5f, by + bh * 0.5f),
+                                                                style = Stroke(width = 2f),
+                                                        )
+                                                }
+                                        }
+                                }
+
+                                Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                        Text(
+                                                text = "缩放",
+                                                fontSize = 12.sp,
+                                                color = pal.onSurfaceVariant,
+                                        )
+                                        Slider(
+                                                value = zoom,
+                                                onValueChange = { nz ->
+                                                        val (cx, cy) = clampPan(panX, panY, nz)
+                                                        zoom = nz
+                                                        panX = cx
+                                                        panY = cy
+                                                },
+                                                valueRange = 1f..4f,
+                                                colors = SliderDefaults.colors(
+                                                        thumbColor = pal.primary,
+                                                        activeTrackColor = pal.primary,
+                                                ),
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                                text = "%.2fx".format(zoom),
+                                                fontSize = 12.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = pal.onSurfaceVariant,
+                                        )
+                                }
+
+                                Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                        TextButton(
+                                                onClick = {
+                                                        zoom = 1f
+                                                        panX = 0f
+                                                        panY = 0f
+                                                },
+                                                shape = CircleShape,
+                                        ) {
+                                                Text("重置居中", color = pal.onSurfaceVariant)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                DialogCancelButton(pal, onDismiss)
+                                                DialogPrimaryButton(
+                                                        label = "应用裁剪",
+                                                        bg = pal.primary,
+                                                        fg = pal.onPrimary,
+                                                        onClick = {
+                                                                val bmp = imageBmp
+                                                                if (bmp == null) {
+                                                                        onConfirm(0f, 0f, 1f, 1f)
+                                                                        return@DialogPrimaryButton
+                                                                }
+                                                                val cw = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                                                val ch = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                                                val (bx, by, bw, bh) = boxRect(cw, ch)
+                                                                val iw = bmp.width.toFloat().coerceAtLeast(1f)
+                                                                val ih = bmp.height.toFloat().coerceAtLeast(1f)
+                                                                val baseSc = maxOf(bw / iw, bh / ih)
+                                                                val dw = iw * baseSc * zoom
+                                                                val dh = ih * baseSc * zoom
+                                                                val ix = bx + (bw - dw) * 0.5f + panX
+                                                                val iy = by + (bh - dh) * 0.5f + panY
+                                                                val nx = ((bx - ix) / dw).coerceIn(0f, 0.99f)
+                                                                val ny = ((by - iy) / dh).coerceIn(0f, 0.99f)
+                                                                val nw = (bw / dw).coerceIn(0.01f, 1f - nx)
+                                                                val nh = (bh / dh).coerceIn(0.01f, 1f - ny)
+                                                                onConfirm(nx, ny, nw, nh)
+                                                        },
+                                                )
+                                        }
+                                }
+                        }
+                }
+        }
 }

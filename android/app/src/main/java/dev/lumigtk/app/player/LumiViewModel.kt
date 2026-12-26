@@ -24,21 +24,25 @@ import dev.lumigtk.app.data.LanSyncServerState
 import dev.lumigtk.app.data.ListeningStatsSummary
 import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.PlaylistStore
+import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.data.SettingsStore
 import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.data.TrackMetaStore
 import dev.lumigtk.app.data.UpdateCheckResult
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.AppPage
+import dev.lumigtk.app.model.CropTarget
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.ImportUiState
 import dev.lumigtk.app.model.LumiSettings
 import dev.lumigtk.app.model.LyricLine
 import dev.lumigtk.app.model.OptimizationUiState
+import dev.lumigtk.app.model.PendingCropRequest
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.RgbColor
 import dev.lumigtk.app.model.TrackItem
+import dev.lumigtk.app.model.UpdateDownloadState
 import dev.lumigtk.app.theme.MonetEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,7 +87,9 @@ data class LumiUiState(
         val lanSyncBusy: Boolean = false,
         val statsSummary: ListeningStatsSummary? = null,
         val updateCheckResult: UpdateCheckResult? = null,
+        val updateDownload: UpdateDownloadState = UpdateDownloadState(),
         val checkingUpdate: Boolean = false,
+        val pendingCrop: PendingCropRequest? = null,
         val backupBusy: Boolean = false,
         val statusText: String = "就绪",
         val importState: ImportUiState = ImportUiState(),
@@ -133,6 +139,9 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private val nav = PlaybackRuntime.navigator
 
         private val _uiState = MutableStateFlow(LumiUiState())
+        @Volatile
+        private var updateDownloadCancelled = false
+        private var updateDownloadJob: Job? = null
         val uiState: StateFlow<LumiUiState> = _uiState.asStateFlow()
 
         private var controllerFuture: ListenableFuture<MediaController>? = null
@@ -1318,7 +1327,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 @Suppress("DEPRECATION")
                                 app.packageManager.getPackageInfo(app.packageName, 0)
                                         .versionName
-                        }.getOrNull().orEmpty().ifEmpty { "1.4.3" }
+                        }.getOrNull().orEmpty().ifEmpty { "1.4.4" }
                         val res = withContext(Dispatchers.IO) {
                                 backupManager.checkOfficialUpdate(curVer)
                         }
@@ -1333,7 +1342,291 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         fun dismissUpdateResult() {
-                _uiState.update { it.copy(updateCheckResult = null) }
+                cancelAutoUpdateDownload()
+                _uiState.update {
+                        it.copy(
+                                updateCheckResult = null,
+                                updateDownload = UpdateDownloadState(),
+                        )
+                }
+        }
+
+        fun startAutoUpdateDownload() {
+                val info = _uiState.value.updateCheckResult ?: return
+                if (!info.canAutoUpdate || _uiState.value.updateDownload.downloading) {
+                        return
+                }
+                updateDownloadCancelled = false
+                _uiState.update {
+                        it.copy(
+                                updateDownload = UpdateDownloadState(
+                                        downloading = true,
+                                        fraction = 0.02f,
+                                        statusText = "正在连接官方服务器下载 APK…",
+                                ),
+                        )
+                }
+                updateDownloadJob = viewModelScope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                                backupManager.downloadAndVerifyApk(
+                                        info = info,
+                                        onProgress = { dl, tot, st ->
+                                                val f = if (tot > 0L) {
+                                                        (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f)
+                                                } else {
+                                                        0.15f
+                                                }
+                                                _uiState.update { cur ->
+                                                        cur.copy(
+                                                                updateDownload = cur.updateDownload.copy(
+                                                                        downloading = true,
+                                                                        fraction = f,
+                                                                        statusText = st,
+                                                                        errorText = "",
+                                                                ),
+                                                        )
+                                                }
+                                        },
+                                        isCancelled = { updateDownloadCancelled },
+                                )
+                        }
+                        if (updateDownloadCancelled) {
+                                _uiState.update {
+                                        it.copy(
+                                                updateDownload = UpdateDownloadState(
+                                                        statusText = "已取消更新下载",
+                                                ),
+                                                statusText = "已取消更新下载",
+                                        )
+                                }
+                                return@launch
+                        }
+                        res.onSuccess { apkFile ->
+                                _uiState.update {
+                                        it.copy(
+                                                updateDownload = UpdateDownloadState(
+                                                        downloading = false,
+                                                        fraction = 1f,
+                                                        statusText = "SHA-256 与包签名校验通过，正在调起系统安装器…",
+                                                        verifiedApkPath = apkFile.absolutePath,
+                                                ),
+                                                statusText = "安装包校验通过，正在准备更新…",
+                                        )
+                                }
+                        }.onFailure { err ->
+                                val msg = err.message ?: "安装包下载或校验失败"
+                                _uiState.update {
+                                        it.copy(
+                                                updateDownload = UpdateDownloadState(
+                                                        downloading = false,
+                                                        fraction = 0f,
+                                                        errorText = msg,
+                                                ),
+                                                statusText = msg,
+                                        )
+                                }
+                        }
+                }
+        }
+
+        fun cancelAutoUpdateDownload() {
+                updateDownloadCancelled = true
+                updateDownloadJob?.cancel()
+                updateDownloadJob = null
+                _uiState.update {
+                        if (it.updateDownload.downloading) {
+                                it.copy(
+                                        updateDownload = UpdateDownloadState(
+                                                statusText = "已取消更新下载",
+                                        ),
+                                )
+                        } else {
+                                it
+                        }
+                }
+        }
+
+        fun clearVerifiedApkSignal() {
+                _uiState.update {
+                        it.copy(
+                                updateDownload = it.updateDownload.copy(
+                                        verifiedApkPath = "",
+                                ),
+                        )
+                }
+        }
+
+        /* ---------- 统一可视化图片位置裁剪工作流 ---------- */
+
+        fun stageCropFromUri(target: CropTarget, uri: Uri) {
+                viewModelScope.launch {
+                        val app = getApplication<Application>()
+                        val tmp = withContext(Dispatchers.IO) {
+                                val f = File(
+                                        app.cacheDir,
+                                        "crop_stage_${System.currentTimeMillis()}.tmp",
+                                )
+                                val ok = runCatching {
+                                        app.contentResolver.openInputStream(uri)?.use { ins ->
+                                                SafeFileOps.copyStreamBounded(
+                                                        ins, f, SafeFileOps.MAX_IMAGE_BYTES,
+                                                )
+                                        } ?: false
+                                }.getOrDefault(false)
+                                if (ok && f.isFile && f.length() > 0L) f else {
+                                        f.delete()
+                                        null
+                                }
+                        }
+                        if (tmp == null) {
+                                setStatus("读取所选图片失败")
+                                return@launch
+                        }
+                        openCropRequest(target, tmp.absolutePath, ownsTemp = true)
+                }
+        }
+
+        fun stageCropFromExistingFile(target: CropTarget, filePath: String) {
+                if (filePath.isEmpty() || filePath == PlaylistStore.COVER_NONE ||
+                        !File(filePath).isFile
+                ) {
+                        setStatus("当前无图片封面，请先选择“更换封面并裁剪”")
+                        return
+                }
+                openCropRequest(target, filePath, ownsTemp = false)
+        }
+
+        private fun openCropRequest(
+                target: CropTarget,
+                path: String,
+                ownsTemp: Boolean,
+        ) {
+                val (title, aspect, circle) = when (target) {
+                        is CropTarget.TrackCover -> Triple("调整歌曲封面位置与裁剪", 1f, true)
+                        is CropTarget.PlaylistCover -> Triple("调整歌单封面位置与裁剪", 1f, true)
+                        is CropTarget.HomeCardCover -> Triple("调整入口封面位置与裁剪", 2.2f, false)
+                        is CropTarget.Wallpaper -> Triple("调整壁纸位置与裁剪", 9f / 16f, false)
+                }
+                val old = _uiState.value.pendingCrop
+                if (old != null && old.ownsTempFile) {
+                        File(old.imagePath).delete()
+                }
+                _uiState.update {
+                        it.copy(
+                                pendingCrop = PendingCropRequest(
+                                        target = target,
+                                        imagePath = path,
+                                        ownsTempFile = ownsTemp,
+                                        title = title,
+                                        aspectRatio = aspect,
+                                        circleGuide = circle,
+                                ),
+                        )
+                }
+        }
+
+        fun dismissPendingCrop() {
+                val old = _uiState.value.pendingCrop
+                if (old != null && old.ownsTempFile) {
+                        File(old.imagePath).delete()
+                }
+                _uiState.update { it.copy(pendingCrop = null) }
+        }
+
+        fun applyPendingCrop(cx: Float, cy: Float, cw: Float, ch: Float) {
+                val req = _uiState.value.pendingCrop ?: return
+                _uiState.update { it.copy(pendingCrop = null) }
+                viewModelScope.launch {
+                        val srcFile = File(req.imagePath)
+                        try {
+                                when (val tgt = req.target) {
+                                        is CropTarget.TrackCover -> {
+                                                val fname = File(tgt.trackPath).name
+                                                val saved = withContext(Dispatchers.IO) {
+                                                        coverStore.setCustomCoverCropped(
+                                                                fname, srcFile, cx, cy, cw, ch,
+                                                        )
+                                                }
+                                                if (saved == null) {
+                                                        setStatus("保存歌曲封面失败")
+                                                } else {
+                                                        val snap = coverStore.snapshotMap()
+                                                        _uiState.update {
+                                                                it.copy(
+                                                                        trackCovers = snap,
+                                                                        statusText = "已裁剪并持久化保存歌曲封面",
+                                                                )
+                                                        }
+                                                        if (_uiState.value.currentTrackPath == tgt.trackPath) {
+                                                                refreshCurrentTrackVisualsAndLyrics(tgt.trackPath)
+                                                        }
+                                                }
+                                        }
+                                        is CropTarget.PlaylistCover -> {
+                                                val updated = withContext(Dispatchers.IO) {
+                                                        playlistStore.setPlaylistCoverCropped(
+                                                                _uiState.value.playlists,
+                                                                tgt.playlistId,
+                                                                srcFile, cx, cy, cw, ch,
+                                                        )
+                                                }
+                                                if (updated == null) {
+                                                        setStatus("保存歌单封面失败")
+                                                } else {
+                                                        _uiState.update {
+                                                                it.copy(
+                                                                        playlists = updated,
+                                                                        statusText = "已裁剪并更新歌单封面",
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                        is CropTarget.HomeCardCover -> {
+                                                val updated = withContext(Dispatchers.IO) {
+                                                        playlistStore.setHomeCoverCropped(
+                                                                _uiState.value.homeCovers,
+                                                                tgt.kind,
+                                                                srcFile, cx, cy, cw, ch,
+                                                        )
+                                                }
+                                                if (updated == null) {
+                                                        setStatus("保存入口封面失败")
+                                                } else {
+                                                        _uiState.update {
+                                                                it.copy(
+                                                                        homeCovers = updated,
+                                                                        statusText = "已裁剪并更新“${tgt.kind.label}”入口封面",
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                        is CropTarget.Wallpaper -> {
+                                                val res = withContext(Dispatchers.IO) {
+                                                        store.importWallpaperCropped(
+                                                                srcFile, cx, cy, cw, ch,
+                                                        )
+                                                }
+                                                if (res == null) {
+                                                        setStatus("设置壁纸失败")
+                                                } else {
+                                                        val (path, seed) = res
+                                                        updateSettings { s ->
+                                                                s.copy(
+                                                                        wallpaperPath = path,
+                                                                        seedColor = seed ?: s.seedColor,
+                                                                )
+                                                        }
+                                                        setStatus("已裁剪壁纸并提取 Monet 配色")
+                                                }
+                                        }
+                                }
+                                refreshTempCacheSize()
+                        } finally {
+                                if (req.ownsTempFile) {
+                                        srcFile.delete()
+                                }
+                        }
+                }
         }
 
         fun seekTo(ms: Long) {
@@ -1493,15 +1786,57 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
         }
 
+        fun setPlaylistCoverNone(playlistId: String) {
+                val updated = playlistStore.setPlaylistCoverNone(
+                        _uiState.value.playlists,
+                        playlistId,
+                )
+                _uiState.update {
+                        it.copy(
+                                playlists = updated,
+                                statusText = "已切换为初始无图歌单封面",
+                        )
+                }
+                refreshTempCacheSize()
+        }
+
+        fun clearPlaylistCover(playlistId: String) {
+                val (updated, changed) = playlistStore.clearPlaylistCover(
+                        _uiState.value.playlists,
+                        playlistId,
+                )
+                val msg = if (changed) {
+                        "已恢复自动跟随歌单曲目封面"
+                } else {
+                        "当前已处于自动跟随封面模式"
+                }
+                _uiState.update { it.copy(playlists = updated, statusText = msg) }
+                refreshTempCacheSize()
+        }
+
+        fun setHomeCardCoverNone(kind: HomeCardKind) {
+                val updated = playlistStore.setHomeCoverNone(
+                        _uiState.value.homeCovers,
+                        kind,
+                )
+                _uiState.update {
+                        it.copy(
+                                homeCovers = updated,
+                                statusText = "已将“${kind.label}”切换为初始无图封面",
+                        )
+                }
+                refreshTempCacheSize()
+        }
+
         fun clearHomeCardCover(kind: HomeCardKind) {
                 val (updated, changed) = playlistStore.clearHomeCover(
                         _uiState.value.homeCovers,
                         kind,
                 )
                 val msg = if (changed) {
-                        "已恢复“${kind.label}”默认封面"
+                        "已恢复“${kind.label}”自动跟随封面"
                 } else {
-                        "当前未使用自定义入口封面"
+                        "当前已处于自动跟随封面模式"
                 }
                 _uiState.update { it.copy(homeCovers = updated, statusText = msg) }
                 refreshTempCacheSize()

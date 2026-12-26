@@ -562,6 +562,7 @@ struct settings_win_state {
 	GtkWidget *btn_dark;
 	GtkWidget *swatch_da[MONET_PRESET_COUNT + 1];
 	GtkWidget *wp_lbl;
+	GtkWidget *btn_crop_wp;
 	GtkWidget *btn_clear_wp;
 	GtkWidget *alpha_lbl;
 	GtkWidget *alpha_scale;
@@ -822,9 +823,11 @@ void lumi_settings_window_refresh(const struct app_settings *cfg,
 
 		gtk_label_set_text(GTK_LABEL(g_swin->wp_lbl), base);
 		g_free(base);
+		gtk_widget_set_sensitive(g_swin->btn_crop_wp, TRUE);
 		gtk_widget_set_sensitive(g_swin->btn_clear_wp, TRUE);
 	} else {
 		gtk_label_set_text(GTK_LABEL(g_swin->wp_lbl), "未设置壁纸");
+		gtk_widget_set_sensitive(g_swin->btn_crop_wp, FALSE);
 		gtk_widget_set_sensitive(g_swin->btn_clear_wp, FALSE);
 	}
 	g_snprintf(buf, sizeof(buf), "面板不透明度 (%d%%)",
@@ -1093,6 +1096,13 @@ static void on_pick_wp_btn(GtkWidget *b, gpointer u)
 					      g_swin->user_data);
 }
 
+static void on_crop_wp_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_crop_wallpaper)
+		g_swin->cbs.on_crop_wallpaper(GTK_WINDOW(g_swin->win),
+					      g_swin->user_data);
+}
+
 static void on_clear_wp_btn(GtkWidget *b, gpointer u)
 {
 	if (g_swin && g_swin->cbs.on_clear_wallpaper)
@@ -1245,14 +1255,19 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 	gtk_widget_set_hexpand(g_swin->wp_lbl, TRUE);
 	gtk_widget_add_css_class(g_swin->wp_lbl, "muted");
 	pick_wp = gtk_button_new_with_label("选择壁纸");
+	g_swin->btn_crop_wp = gtk_button_new_with_label("裁剪");
 	g_swin->btn_clear_wp = gtk_button_new_with_label("清除");
 	gtk_widget_add_css_class(pick_wp, "m3-pill-primary");
+	gtk_widget_add_css_class(g_swin->btn_crop_wp, "m3-pill-outlined");
 	gtk_widget_add_css_class(g_swin->btn_clear_wp, "m3-pill-outlined");
 	g_signal_connect(pick_wp, "clicked", G_CALLBACK(on_pick_wp_btn), NULL);
+	g_signal_connect(g_swin->btn_crop_wp, "clicked",
+			 G_CALLBACK(on_crop_wp_btn), NULL);
 	g_signal_connect(g_swin->btn_clear_wp, "clicked",
 			 G_CALLBACK(on_clear_wp_btn), NULL);
 	gtk_box_append(GTK_BOX(row), g_swin->wp_lbl);
 	gtk_box_append(GTK_BOX(row), pick_wp);
+	gtk_box_append(GTK_BOX(row), g_swin->btn_crop_wp);
 	gtk_box_append(GTK_BOX(row), g_swin->btn_clear_wp);
 	gtk_box_append(GTK_BOX(card), row);
 
@@ -1536,4 +1551,531 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 	lumi_settings_window_refresh(cfg, pal);
 	g_swin->timer_id = g_timeout_add_seconds(1, swin_timer_cb, NULL);
 	gtk_window_present(GTK_WINDOW(g_swin->win));
+}
+
+
+/* ---------- 可视化图片位置调整与裁剪弹窗（GTK4 + Cairo） ---------- */
+
+struct crop_dlg_ctx {
+	GtkWidget	*win;
+	GtkWidget	*da;
+	GtkWidget	*zoom_scale;
+	GtkWidget	*zoom_lbl;
+	cairo_surface_t	*surf;
+	int		iw;
+	int		ih;
+	double		aspect;
+	bool		circle_guide;
+	double		zoom;
+	double		pan_x;
+	double		pan_y;
+	double		drag_orig_x;
+	double		drag_orig_y;
+	crop_dialog_cb	cb;
+	void		*user_data;
+	GDestroyNotify	destroy_data;
+};
+
+static void crop_ctx_box(const struct crop_dlg_ctx *c, int w, int h,
+			 double *bx, double *by, double *bw, double *bh)
+{
+	double max_w = (double)w - 36.0;
+	double max_h = (double)h - 28.0;
+
+	if (max_w < 32.0)
+		max_w = 32.0;
+	if (max_h < 32.0)
+		max_h = 32.0;
+	if (max_w / max_h >= c->aspect) {
+		*bh = max_h;
+		*bw = *bh * c->aspect;
+	} else {
+		*bw = max_w;
+		*bh = *bw / c->aspect;
+	}
+	*bx = ((double)w - *bw) * 0.5;
+	*by = ((double)h - *bh) * 0.5;
+}
+
+static void crop_ctx_clamp(struct crop_dlg_ctx *c, int w, int h)
+{
+	double bx, by, bw, bh, base_sc, dw, dh, max_x, max_y;
+
+	crop_ctx_box(c, w, h, &bx, &by, &bw, &bh);
+	base_sc = (bw / c->iw > bh / c->ih) ? (bw / c->iw) : (bh / c->ih);
+	dw = c->iw * base_sc * c->zoom;
+	dh = c->ih * base_sc * c->zoom;
+	max_x = (dw - bw) * 0.5;
+	max_y = (dh - bh) * 0.5;
+	if (max_x < 0.0)
+		max_x = 0.0;
+	if (max_y < 0.0)
+		max_y = 0.0;
+	if (c->pan_x < -max_x)
+		c->pan_x = -max_x;
+	if (c->pan_x > max_x)
+		c->pan_x = max_x;
+	if (c->pan_y < -max_y)
+		c->pan_y = -max_y;
+	if (c->pan_y > max_y)
+		c->pan_y = max_y;
+}
+
+static void crop_draw_cb(GtkDrawingArea *da, cairo_t *cr, int w, int h,
+			 gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+	double bx, by, bw, bh, base_sc, sc, dw, dh, ix, iy;
+	int k;
+
+	(void)da;
+	crop_ctx_clamp(c, w, h);
+	crop_ctx_box(c, w, h, &bx, &by, &bw, &bh);
+	base_sc = (bw / c->iw > bh / c->ih) ? (bw / c->iw) : (bh / c->ih);
+	sc = base_sc * c->zoom;
+	dw = c->iw * sc;
+	dh = c->ih * sc;
+	ix = bx + (bw - dw) * 0.5 + c->pan_x;
+	iy = by + (bh - dh) * 0.5 + c->pan_y;
+
+	cairo_set_source_rgb(cr, 0.09, 0.09, 0.11);
+	cairo_paint(cr);
+
+	if (c->surf) {
+		cairo_save(cr);
+		cairo_translate(cr, ix, iy);
+		cairo_scale(cr, sc, sc);
+		cairo_set_source_surface(cr, c->surf, 0.0, 0.0);
+		cairo_pattern_set_filter(cairo_get_source(cr),
+					 CAIRO_FILTER_BILINEAR);
+		cairo_paint(cr);
+		cairo_restore(cr);
+	}
+
+	/* 取景框四周半透明暗色遮罩 */
+	cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.56);
+	cairo_rectangle(cr, 0, 0, w, by);
+	cairo_rectangle(cr, 0, by + bh, w, h - (by + bh));
+	cairo_rectangle(cr, 0, by, bx, bh);
+	cairo_rectangle(cr, bx + bw, by, w - (bx + bw), bh);
+	cairo_fill(cr);
+
+	/* 九宫格辅助线 */
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25);
+	cairo_set_line_width(cr, 1.0);
+	for (k = 1; k <= 2; ++k) {
+		cairo_move_to(cr, bx + bw * k / 3.0, by);
+		cairo_line_to(cr, bx + bw * k / 3.0, by + bh);
+		cairo_move_to(cr, bx, by + bh * k / 3.0);
+		cairo_line_to(cr, bx + bw, by + bh * k / 3.0);
+	}
+	cairo_stroke(cr);
+
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.92);
+	cairo_set_line_width(cr, 2.0);
+	cairo_rectangle(cr, bx, by, bw, bh);
+	cairo_stroke(cr);
+
+	if (c->circle_guide) {
+		double r = (bw < bh ? bw : bh) * 0.5;
+
+		cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.58);
+		cairo_set_line_width(cr, 1.6);
+		cairo_arc(cr, bx + bw * 0.5, by + bh * 0.5, r,
+			  0.0, 6.28318530718);
+		cairo_stroke(cr);
+	}
+}
+
+static void on_crop_drag_begin(GtkGestureDrag *g, double sx, double sy,
+			       gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+
+	(void)g;
+	(void)sx;
+	(void)sy;
+	c->drag_orig_x = c->pan_x;
+	c->drag_orig_y = c->pan_y;
+}
+
+static void on_crop_drag_update(GtkGestureDrag *g, double ox, double oy,
+				gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+
+	(void)g;
+	c->pan_x = c->drag_orig_x + ox;
+	c->pan_y = c->drag_orig_y + oy;
+	gtk_widget_queue_draw(c->da);
+}
+
+static gboolean on_crop_scroll(GtkEventControllerScroll *ctrl, double dx,
+			       double dy, gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+	double nz = c->zoom - dy * 0.15;
+
+	(void)ctrl;
+	(void)dx;
+	if (nz < 1.0)
+		nz = 1.0;
+	if (nz > 4.0)
+		nz = 4.0;
+	c->zoom = nz;
+	gtk_range_set_value(GTK_RANGE(c->zoom_scale), nz);
+	gtk_widget_queue_draw(c->da);
+	return TRUE;
+}
+
+static void on_crop_zoom_changed(GtkRange *r, gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+	char buf[24];
+
+	c->zoom = gtk_range_get_value(r);
+	g_snprintf(buf, sizeof(buf), "%.2fx", c->zoom);
+	gtk_label_set_text(GTK_LABEL(c->zoom_lbl), buf);
+	gtk_widget_queue_draw(c->da);
+}
+
+static void on_crop_reset(GtkWidget *b, gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+
+	(void)b;
+	c->zoom = 1.0;
+	c->pan_x = 0.0;
+	c->pan_y = 0.0;
+	gtk_range_set_value(GTK_RANGE(c->zoom_scale), 1.0);
+	gtk_widget_queue_draw(c->da);
+}
+
+static void on_crop_apply(GtkWidget *b, gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+	int w = gtk_widget_get_width(c->da);
+	int h = gtk_widget_get_height(c->da);
+	double bx, by, bw, bh, base_sc, dw, dh, ix, iy;
+	float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+
+	(void)b;
+	if (w < 32)
+		w = 480;
+	if (h < 32)
+		h = 340;
+	crop_ctx_clamp(c, w, h);
+	crop_ctx_box(c, w, h, &bx, &by, &bw, &bh);
+	base_sc = (bw / c->iw > bh / c->ih) ? (bw / c->iw) : (bh / c->ih);
+	dw = c->iw * base_sc * c->zoom;
+	dh = c->ih * base_sc * c->zoom;
+	ix = bx + (bw - dw) * 0.5 + c->pan_x;
+	iy = by + (bh - dh) * 0.5 + c->pan_y;
+	if (dw > 1.0 && dh > 1.0) {
+		cx = (float)((bx - ix) / dw);
+		cy = (float)((by - iy) / dh);
+		cw = (float)(bw / dw);
+		ch = (float)(bh / dh);
+		if (cx < 0.0f)
+			cx = 0.0f;
+		if (cy < 0.0f)
+			cy = 0.0f;
+		if (cw > 1.0f - cx)
+			cw = 1.0f - cx;
+		if (ch > 1.0f - cy)
+			ch = 1.0f - cy;
+	}
+	if (c->cb)
+		c->cb(cx, cy, cw, ch, c->user_data);
+	gtk_window_destroy(GTK_WINDOW(c->win));
+}
+
+static void on_crop_destroy(GtkWidget *w, gpointer p)
+{
+	struct crop_dlg_ctx *c = p;
+
+	(void)w;
+	if (c->surf)
+		cairo_surface_destroy(c->surf);
+	if (c->destroy_data && c->user_data)
+		c->destroy_data(c->user_data);
+	g_free(c);
+}
+
+static cairo_surface_t *pixbuf_to_cairo_argb(GdkPixbuf *pb)
+{
+	int w = gdk_pixbuf_get_width(pb);
+	int h = gdk_pixbuf_get_height(pb);
+	int nch = gdk_pixbuf_get_n_channels(pb);
+	int rstr = gdk_pixbuf_get_rowstride(pb);
+	const guchar *src = gdk_pixbuf_get_pixels(pb);
+	cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+							w, h);
+	unsigned char *dst = cairo_image_surface_get_data(s);
+	int dstr = cairo_image_surface_get_stride(s);
+	int y, x;
+
+	for (y = 0; y < h; ++y) {
+		const guchar *sr = src + y * rstr;
+		uint32_t *dr = (uint32_t *)(void *)(dst + y * dstr);
+
+		for (x = 0; x < w; ++x) {
+			uint32_t r = sr[x * nch + 0];
+			uint32_t g = sr[x * nch + 1];
+			uint32_t b = sr[x * nch + 2];
+			uint32_t a = nch >= 4 ? sr[x * nch + 3] : 255U;
+
+			if (a < 255U) {
+				r = (r * a + 127U) / 255U;
+				g = (g * a + 127U) / 255U;
+				b = (b * a + 127U) / 255U;
+			}
+			dr[x] = (a << 24) | (r << 16) | (g << 8) | b;
+		}
+	}
+	cairo_surface_mark_dirty(s);
+	return s;
+}
+
+void lumi_open_crop_dialog(GtkWindow *parent, const char *title,
+			   const char *img_path, float target_aspect,
+			   bool circle_guide, crop_dialog_cb on_ok,
+			   void *data, GDestroyNotify destroy_data)
+{
+	GdkPixbuf *pb;
+	struct crop_dlg_ctx *c;
+	GtkWidget *root, *hint, *zrow, *zl, *brow, *b_rst, *b_can, *b_ok;
+	GtkGesture *drag;
+	GtkEventController *scr;
+
+	if (!img_path || !*img_path) {
+		if (destroy_data && data)
+			destroy_data(data);
+		return;
+	}
+	pb = gdk_pixbuf_new_from_file_at_scale(img_path, 1024, 1024, TRUE,
+					       NULL);
+	if (!pb) {
+		if (on_ok)
+			on_ok(0.0f, 0.0f, 1.0f, 1.0f, data);
+		if (destroy_data && data)
+			destroy_data(data);
+		return;
+	}
+
+	c = g_new0(struct crop_dlg_ctx, 1);
+	c->surf = pixbuf_to_cairo_argb(pb);
+	c->iw = gdk_pixbuf_get_width(pb);
+	c->ih = gdk_pixbuf_get_height(pb);
+	g_object_unref(pb);
+	c->aspect = target_aspect > 0.1f ? target_aspect : 1.0f;
+	c->circle_guide = circle_guide;
+	c->zoom = 1.0;
+	c->cb = on_ok;
+	c->user_data = data;
+	c->destroy_data = destroy_data;
+
+	c->win = gtk_window_new();
+	gtk_window_set_title(GTK_WINDOW(c->win),
+			     title ? title : "调整图片位置与裁剪");
+	gtk_window_set_transient_for(GTK_WINDOW(c->win), parent);
+	gtk_window_set_modal(GTK_WINDOW(c->win), TRUE);
+	gtk_window_set_default_size(GTK_WINDOW(c->win), 560, 520);
+	gtk_widget_add_css_class(c->win, "lumigtk-dlg");
+	g_signal_connect(c->win, "destroy", G_CALLBACK(on_crop_destroy), c);
+
+	root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	gtk_widget_set_margin_top(root, 16);
+	gtk_widget_set_margin_bottom(root, 16);
+	gtk_widget_set_margin_start(root, 18);
+	gtk_widget_set_margin_end(root, 18);
+
+	hint = gtk_label_new("拖动图片调整取景位置，滚动滚轮或滑动下方缩放条放大细节");
+	gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+	gtk_widget_add_css_class(hint, "muted");
+	gtk_box_append(GTK_BOX(root), hint);
+
+	c->da = gtk_drawing_area_new();
+	gtk_widget_set_vexpand(c->da, TRUE);
+	gtk_widget_set_hexpand(c->da, TRUE);
+	gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(c->da), 500);
+	gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(c->da), 340);
+	gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(c->da), crop_draw_cb,
+				       c, NULL);
+	gtk_widget_set_cursor_from_name(c->da, "grab");
+
+	drag = gtk_gesture_drag_new();
+	g_signal_connect(drag, "drag-begin", G_CALLBACK(on_crop_drag_begin), c);
+	g_signal_connect(drag, "drag-update", G_CALLBACK(on_crop_drag_update),
+			 c);
+	gtk_widget_add_controller(c->da, GTK_EVENT_CONTROLLER(drag));
+
+	scr = gtk_event_controller_scroll_new(
+		GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+	g_signal_connect(scr, "scroll", G_CALLBACK(on_crop_scroll), c);
+	gtk_widget_add_controller(c->da, scr);
+	gtk_box_append(GTK_BOX(root), c->da);
+
+	zrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+	zl = gtk_label_new("缩放");
+	gtk_widget_add_css_class(zl, "muted");
+	c->zoom_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
+						 1.0, 4.0, 0.02);
+	gtk_scale_set_draw_value(GTK_SCALE(c->zoom_scale), FALSE);
+	gtk_widget_set_hexpand(c->zoom_scale, TRUE);
+	c->zoom_lbl = gtk_label_new("1.00x");
+	gtk_widget_add_css_class(c->zoom_lbl, "mono");
+	g_signal_connect(c->zoom_scale, "value-changed",
+			 G_CALLBACK(on_crop_zoom_changed), c);
+	gtk_box_append(GTK_BOX(zrow), zl);
+	gtk_box_append(GTK_BOX(zrow), c->zoom_scale);
+	gtk_box_append(GTK_BOX(zrow), c->zoom_lbl);
+	gtk_box_append(GTK_BOX(root), zrow);
+
+	brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+	b_rst = gtk_button_new_with_label("重置居中");
+	b_can = gtk_button_new_with_label("取消");
+	b_ok = gtk_button_new_with_label("应用裁剪");
+	gtk_widget_add_css_class(b_rst, "m3-pill-outlined");
+	gtk_widget_add_css_class(b_can, "m3-pill-outlined");
+	gtk_widget_add_css_class(b_ok, "m3-pill-primary");
+	gtk_widget_set_hexpand(b_rst, FALSE);
+	{
+		GtkWidget *sp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+
+		gtk_widget_set_hexpand(sp, TRUE);
+		gtk_box_append(GTK_BOX(brow), b_rst);
+		gtk_box_append(GTK_BOX(brow), sp);
+		gtk_box_append(GTK_BOX(brow), b_can);
+		gtk_box_append(GTK_BOX(brow), b_ok);
+	}
+	g_signal_connect(b_rst, "clicked", G_CALLBACK(on_crop_reset), c);
+	g_signal_connect_swapped(b_can, "clicked",
+				 G_CALLBACK(gtk_window_destroy), c->win);
+	g_signal_connect(b_ok, "clicked", G_CALLBACK(on_crop_apply), c);
+	gtk_box_append(GTK_BOX(root), brow);
+
+	gtk_window_set_child(GTK_WINDOW(c->win), root);
+	gtk_window_present(GTK_WINDOW(c->win));
+}
+
+/* ---------- 更新检查详情与可展开 Release Notes 弹窗 ---------- */
+
+static void on_upd_open_site(GtkWidget *btn, gpointer p)
+{
+	const char *url = p;
+	GtkWidget *win = GTK_WIDGET(gtk_widget_get_root(btn));
+	GtkUriLauncher *launcher;
+
+	if (!url || !*url)
+		return;
+	launcher = gtk_uri_launcher_new(url);
+	gtk_uri_launcher_launch(launcher,
+				GTK_IS_WINDOW(win) ? GTK_WINDOW(win) : NULL,
+				NULL, NULL, NULL);
+	g_object_unref(launcher);
+}
+
+void lumi_open_update_dialog(GtkWindow *parent, bool has_update,
+			     const char *latest_ver, const char *release_title,
+			     const char *summary, const char *release_notes,
+			     const char *download_url)
+{
+	GtkWidget *win = gtk_window_new();
+	GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	GtkWidget *hdr;
+	GtkWidget *sub;
+	GtkWidget *exp;
+	GtkWidget *scr;
+	GtkWidget *tv;
+	GtkTextBuffer *buf;
+	GtkWidget *brow;
+	GtkWidget *b_close;
+	char tbuf[192];
+
+	gtk_window_set_title(GTK_WINDOW(win),
+			     has_update ? "发现 LumiGTK 新版本" : "检查更新");
+	gtk_window_set_transient_for(GTK_WINDOW(win), parent);
+	gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+	gtk_window_set_default_size(GTK_WINDOW(win),
+				    has_update ? 560 : 440,
+				    has_update ? 480 : 168);
+	gtk_widget_add_css_class(win, "lumigtk-dlg");
+
+	gtk_widget_set_margin_top(root, 18);
+	gtk_widget_set_margin_bottom(root, 18);
+	gtk_widget_set_margin_start(root, 20);
+	gtk_widget_set_margin_end(root, 20);
+
+	if (has_update)
+		g_snprintf(tbuf, sizeof(tbuf), "发现新版本 %s",
+			   (release_title && *release_title) ? release_title
+							     : latest_ver);
+	else
+		g_snprintf(tbuf, sizeof(tbuf), "当前已是最新版本 v%s",
+			   APP_VERSION);
+	hdr = gtk_label_new(tbuf);
+	gtk_label_set_xalign(GTK_LABEL(hdr), 0.0);
+	gtk_widget_add_css_class(hdr, "page-title");
+	gtk_box_append(GTK_BOX(root), hdr);
+
+	sub = gtk_label_new(summary ? summary : "");
+	gtk_label_set_xalign(GTK_LABEL(sub), 0.0);
+	gtk_label_set_wrap(GTK_LABEL(sub), TRUE);
+	gtk_widget_add_css_class(sub, "muted");
+	gtk_box_append(GTK_BOX(root), sub);
+
+	if (has_update) {
+		exp = gtk_expander_new("本次更新内容说明（点击可展开 / 收起）");
+		gtk_expander_set_expanded(GTK_EXPANDER(exp), TRUE);
+		gtk_widget_set_vexpand(exp, TRUE);
+
+		scr = gtk_scrolled_window_new();
+		gtk_widget_set_vexpand(scr, TRUE);
+		gtk_widget_set_size_request(scr, -1, 260);
+		tv = gtk_text_view_new();
+		gtk_text_view_set_editable(GTK_TEXT_VIEW(tv), FALSE);
+		gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(tv), FALSE);
+		gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv),
+					    GTK_WRAP_WORD_CHAR);
+		gtk_text_view_set_top_margin(GTK_TEXT_VIEW(tv), 10);
+		gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(tv), 10);
+		gtk_text_view_set_left_margin(GTK_TEXT_VIEW(tv), 12);
+		gtk_text_view_set_right_margin(GTK_TEXT_VIEW(tv), 12);
+		buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
+		gtk_text_buffer_set_text(
+			buf,
+			(release_notes && *release_notes)
+				? release_notes
+				: "暂无详细更新说明，可前往官方服务器查看完整发布记录。",
+			-1);
+		gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scr), tv);
+		gtk_expander_set_child(GTK_EXPANDER(exp), scr);
+		gtk_box_append(GTK_BOX(root), exp);
+	}
+
+	brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+	gtk_widget_set_halign(brow, GTK_ALIGN_END);
+	if (download_url && *download_url) {
+		GtkWidget *b_web = gtk_button_new_with_label(
+			has_update ? "前往官方服务器下载更新" : "访问官方下载页");
+		char *u_copy = g_strdup(download_url);
+
+		gtk_widget_add_css_class(
+			b_web, has_update ? "m3-pill-primary"
+					  : "m3-pill-outlined");
+		g_object_set_data_full(G_OBJECT(win), "upd-url", u_copy, g_free);
+		g_signal_connect(b_web, "clicked", G_CALLBACK(on_upd_open_site),
+				 u_copy);
+		gtk_box_append(GTK_BOX(brow), b_web);
+	}
+	b_close = gtk_button_new_with_label("关闭");
+	gtk_widget_add_css_class(b_close, "m3-pill-outlined");
+	g_signal_connect_swapped(b_close, "clicked",
+				 G_CALLBACK(gtk_window_destroy), win);
+	gtk_box_append(GTK_BOX(brow), b_close);
+	gtk_box_append(GTK_BOX(root), brow);
+
+	gtk_window_set_child(GTK_WINDOW(win), root);
+	gtk_window_present(GTK_WINDOW(win));
 }

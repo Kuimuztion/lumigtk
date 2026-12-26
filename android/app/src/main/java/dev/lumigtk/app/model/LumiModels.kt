@@ -124,3 +124,36 @@ data class OptimizationUiState(
         val bytesSaved: Long = 0L,
         val inFlightSavedBytes: Long = 0L,
 )
+
+/**
+ * 可视化位置调整与裁剪目标。
+ */
+sealed class CropTarget {
+        data class TrackCover(val trackPath: String) : CropTarget()
+        data class PlaylistCover(val playlistId: String) : CropTarget()
+        data class HomeCardCover(val kind: HomeCardKind) : CropTarget()
+        data object Wallpaper : CropTarget()
+}
+
+/**
+ * 待用户确认的交互式图片裁剪请求。
+ */
+data class PendingCropRequest(
+        val target: CropTarget,
+        val imagePath: String,
+        val ownsTempFile: Boolean,
+        val title: String,
+        val aspectRatio: Float,
+        val circleGuide: Boolean,
+)
+
+/**
+ * Android 端自动更新下载与安全校验实时状态。
+ */
+data class UpdateDownloadState(
+        val downloading: Boolean = false,
+        val fraction: Float = 0f,
+        val statusText: String = "",
+        val verifiedApkPath: String = "",
+        val errorText: String = "",
+)

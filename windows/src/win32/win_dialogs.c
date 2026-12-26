@@ -20,10 +20,12 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_backup.h"
 #include "win_colorpicker.h"
 #include "win_common.h"
 #include "win_covers.h"
 #include "win_dialogs.h"
+#include "win_messages.h"
 #include "win_playlists.h"
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -1353,6 +1355,7 @@ enum settings_hit {
 	SHIT_EXPORT_BAK,
 	SHIT_IMPORT_BAK,
 	SHIT_CHECK_UPDATE,
+	SHIT_CROP_WP,
 };
 
 #define CROSSFADE_CHIP_COUNT	4
@@ -1387,6 +1390,7 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_seeds[WIN_MONET_PRESET_COUNT];
 	D2D1_RECT_F	rc_custom_color;
 	D2D1_RECT_F	rc_pick_wp;
+	D2D1_RECT_F	rc_crop_wp;
 	D2D1_RECT_F	rc_clear_wp;
 	D2D1_RECT_F	rc_alpha;
 	D2D1_RECT_F	rc_cover_color;
@@ -1496,9 +1500,11 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 		s->rc_seeds[i] = win_d2d_rect(sx, y + 88.0f, 26.0f, 26.0f);
 	}
 	s->rc_custom_color = win_d2d_rect(rx - 28.0f, y + 88.0f, 26.0f, 26.0f);
-	s->rc_clear_wp = win_d2d_rect(rx - 68.0f, y + 134.0f, 68.0f, 34.0f);
-	s->rc_pick_wp = win_d2d_rect(s->rc_clear_wp.left - 8.0f - 96.0f,
-				     y + 134.0f, 96.0f, 34.0f);
+	s->rc_clear_wp = win_d2d_rect(rx - 56.0f, y + 134.0f, 56.0f, 34.0f);
+	s->rc_crop_wp = win_d2d_rect(s->rc_clear_wp.left - 6.0f - 66.0f,
+				     y + 134.0f, 66.0f, 34.0f);
+	s->rc_pick_wp = win_d2d_rect(s->rc_crop_wp.left - 6.0f - 86.0f,
+				     y + 134.0f, 86.0f, 34.0f);
 	s->rc_alpha = win_d2d_rect(rx - 196.0f, y + 186.0f, 196.0f, 28.0f);
 	s->rc_cover_color = win_d2d_rect(rx - 52.0f, y + 232.0f, 52.0f, 32.0f);
 	y += 282.0f + 12.0f;
@@ -1724,6 +1730,9 @@ static void swin_paint(struct settings_win_state *s)
 		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_pick_wp, -sy),
 			   L"选择壁纸", true, s->hover == SHIT_PICK_WP, true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_crop_wp, -sy),
+			   L"裁剪", false, s->hover == SHIT_CROP_WP,
+			   s->cfg->wallpaper[0] != L'\0');
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_clear_wp, -sy),
 			   L"清除", false, s->hover == SHIT_CLEAR_WP,
 			   s->cfg->wallpaper[0] != L'\0');
@@ -2130,6 +2139,8 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_CUSTOM_COLOR;
 	if (win_pt_in_rect(x, cy, s->rc_pick_wp))
 		return SHIT_PICK_WP;
+	if (win_pt_in_rect(x, cy, s->rc_crop_wp) && s->cfg->wallpaper[0])
+		return SHIT_CROP_WP;
 	if (win_pt_in_rect(x, cy, s->rc_clear_wp) && s->cfg->wallpaper[0])
 		return SHIT_CLEAR_WP;
 	if (win_pt_in_rect(x, cy, s->rc_alpha))
@@ -2278,15 +2289,53 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 	case SHIT_PICK_WP:
 		s->in_modal = true;
 		if (win_pick_wallpaper(self, path, WIN_PATH_CAP)) {
+			float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+
 			if (swin != s || !IsWindow(self))
 				return;
-			win_settings_set_wallpaper(s->cfg, path);
-			if (s->cbs.on_changed)
-				s->cbs.on_changed(true, true, s->cbs.ctx);
+			if (win_open_crop_dialog(self, s->gfx, s->cfg,
+						 L"调整壁纸位置与裁剪", path,
+						 16.0f / 9.0f, false,
+						 &cx, &cy, &cw, &ch)) {
+				if (swin != s || !IsWindow(self))
+					return;
+				if (!win_settings_set_wallpaper_cropped(
+					    s->cfg, path, cx, cy, cw, ch))
+					win_settings_set_wallpaper(s->cfg,
+								   path);
+				if (s->cbs.on_changed)
+					s->cbs.on_changed(true, true,
+							  s->cbs.ctx);
+			}
 		}
 		if (swin != s || !IsWindow(self))
 			return;
 		s->in_modal = false;
+		break;
+	case SHIT_CROP_WP:
+		if (s->cfg->wallpaper[0]) {
+			float cx = 0.0f, cy = 0.0f, cw = 1.0f, ch = 1.0f;
+			wchar_t cur_wp[WIN_PATH_CAP];
+
+			win_swprintf(cur_wp, WIN_PATH_CAP, L"%ls",
+				     s->cfg->wallpaper);
+			s->in_modal = true;
+			if (win_open_crop_dialog(self, s->gfx, s->cfg,
+						 L"调整当前壁纸裁剪", cur_wp,
+						 16.0f / 9.0f, false,
+						 &cx, &cy, &cw, &ch)) {
+				if (swin != s || !IsWindow(self))
+					return;
+				if (win_settings_set_wallpaper_cropped(
+					    s->cfg, cur_wp, cx, cy, cw, ch) &&
+				    s->cbs.on_changed)
+					s->cbs.on_changed(true, true,
+							  s->cbs.ctx);
+			}
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
 		break;
 	case SHIT_CLEAR_WP:
 		win_settings_clear_wallpaper(s->cfg);
@@ -2702,4 +2751,1103 @@ void win_settings_close(void)
 {
 	if (swin && swin->hwnd)
 		DestroyWindow(swin->hwnd);
+}
+
+
+/* ---------- Material Design 3 可视化图片位置调整与裁剪弹窗 ---------- */
+
+enum crop_hit {
+	CHIT_NONE = 0,
+	CHIT_CANVAS,
+	CHIT_ZOOM,
+	CHIT_RESET,
+	CHIT_CANCEL,
+	CHIT_APPLY,
+};
+
+struct crop_state {
+	HWND			hwnd;
+	struct win_gfx		*gfx;
+	struct win_palette	pal;
+	ID2D1HwndRenderTarget	*rt;
+	ID2D1SolidColorBrush	*br;
+	ID2D1Bitmap		*bmp;
+	struct win_image_buf	img;
+	wchar_t			heading[96];
+	float			aspect;
+	bool			circle_guide;
+	float			zoom;		/* 1.0 .. 4.0 */
+	float			pan_x;		/* DIP 偏移（相对于居中位置） */
+	float			pan_y;
+	bool			dragging_img;
+	bool			dragging_zoom;
+	float			drag_start_x;
+	float			drag_start_y;
+	float			drag_orig_px;
+	float			drag_orig_py;
+	enum crop_hit		hover;
+	D2D1_RECT_F		rc_canvas;
+	D2D1_RECT_F		rc_box;
+	D2D1_RECT_F		rc_zoom;
+	D2D1_RECT_F		rc_reset;
+	D2D1_RECT_F		rc_cancel;
+	D2D1_RECT_F		rc_apply;
+	bool			accepted;
+	bool			done;
+};
+
+static void crop_compute_layout(struct crop_state *st, float w, float h)
+{
+	float pad = 20.0f;
+	float cw = w - pad * 2.0f;
+	float ch = h - 156.0f;
+	float bw;
+	float bh;
+	float max_bw = cw - 36.0f;
+	float max_bh = ch - 28.0f;
+
+	st->rc_canvas = win_d2d_rect(pad, 52.0f, cw, ch);
+	if (max_bw / max_bh >= st->aspect) {
+		bh = max_bh;
+		bw = bh * st->aspect;
+	} else {
+		bw = max_bw;
+		bh = bw / st->aspect;
+	}
+	st->rc_box = win_d2d_rect(
+		st->rc_canvas.left + (cw - bw) * 0.5f,
+		st->rc_canvas.top + (ch - bh) * 0.5f, bw, bh);
+	st->rc_zoom = win_d2d_rect(pad + 64.0f, st->rc_canvas.bottom + 18.0f,
+				   cw - 128.0f, 24.0f);
+	st->rc_reset = win_d2d_rect(pad, h - 54.0f, 96.0f, 36.0f);
+	st->rc_apply = win_d2d_rect(w - pad - 108.0f, h - 54.0f, 108.0f, 36.0f);
+	st->rc_cancel = win_d2d_rect(st->rc_apply.left - 10.0f - 84.0f,
+				     h - 54.0f, 84.0f, 36.0f);
+}
+
+static void crop_image_draw_rect(const struct crop_state *st,
+				 D2D1_RECT_F *out_rc)
+{
+	float bw = st->rc_box.right - st->rc_box.left;
+	float bh = st->rc_box.bottom - st->rc_box.top;
+	float iw = (float)(st->img.width ? st->img.width : 1);
+	float ih = (float)(st->img.height ? st->img.height : 1);
+	float base_scale = (bw / iw > bh / ih) ? (bw / iw) : (bh / ih);
+	float sc = base_scale * st->zoom;
+	float dw = iw * sc;
+	float dh = ih * sc;
+	float cx = (st->rc_box.left + st->rc_box.right) * 0.5f + st->pan_x;
+	float cy = (st->rc_box.top + st->rc_box.bottom) * 0.5f + st->pan_y;
+
+	out_rc->left = cx - dw * 0.5f;
+	out_rc->top = cy - dh * 0.5f;
+	out_rc->right = cx + dw * 0.5f;
+	out_rc->bottom = cy + dh * 0.5f;
+}
+
+static void crop_clamp_pan(struct crop_state *st)
+{
+	float bw = st->rc_box.right - st->rc_box.left;
+	float bh = st->rc_box.bottom - st->rc_box.top;
+	float iw = (float)(st->img.width ? st->img.width : 1);
+	float ih = (float)(st->img.height ? st->img.height : 1);
+	float base_scale = (bw / iw > bh / ih) ? (bw / iw) : (bh / ih);
+	float dw = iw * base_scale * st->zoom;
+	float dh = ih * base_scale * st->zoom;
+	float max_x = (dw - bw) * 0.5f;
+	float max_y = (dh - bh) * 0.5f;
+
+	if (max_x < 0.0f)
+		max_x = 0.0f;
+	if (max_y < 0.0f)
+		max_y = 0.0f;
+	if (st->pan_x < -max_x)
+		st->pan_x = -max_x;
+	if (st->pan_x > max_x)
+		st->pan_x = max_x;
+	if (st->pan_y < -max_y)
+		st->pan_y = -max_y;
+	if (st->pan_y > max_y)
+		st->pan_y = max_y;
+}
+
+static void crop_extract_norm(const struct crop_state *st,
+			      float *cx, float *cy, float *cw, float *ch)
+{
+	D2D1_RECT_F irc;
+	float dw;
+	float dh;
+
+	crop_image_draw_rect(st, &irc);
+	dw = irc.right - irc.left;
+	dh = irc.bottom - irc.top;
+	if (dw <= 1.0f || dh <= 1.0f) {
+		*cx = 0.0f;
+		*cy = 0.0f;
+		*cw = 1.0f;
+		*ch = 1.0f;
+		return;
+	}
+	*cx = (st->rc_box.left - irc.left) / dw;
+	*cy = (st->rc_box.top - irc.top) / dh;
+	*cw = (st->rc_box.right - st->rc_box.left) / dw;
+	*ch = (st->rc_box.bottom - st->rc_box.top) / dh;
+	if (*cx < 0.0f)
+		*cx = 0.0f;
+	if (*cy < 0.0f)
+		*cy = 0.0f;
+	if (*cw > 1.0f - *cx)
+		*cw = 1.0f - *cx;
+	if (*ch > 1.0f - *cy)
+		*ch = 1.0f - *cy;
+}
+
+static void crop_ensure_bmp(struct crop_state *st)
+{
+	D2D1_BITMAP_PROPERTIES bp = { 0 };
+	D2D1_SIZE_U sz;
+
+	if (st->bmp || !st->rt || !st->img.pixels)
+		return;
+	bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+	bp.dpiX = 96.0f;
+	bp.dpiY = 96.0f;
+	sz.width = st->img.width;
+	sz.height = st->img.height;
+	ID2D1HwndRenderTarget_CreateBitmap(st->rt, sz, st->img.pixels,
+					   st->img.stride, &bp, &st->bmp);
+}
+
+static void crop_paint(struct crop_state *st)
+{
+	RECT cr;
+	float sc;
+	D2D1_SIZE_F sz;
+	D2D1_RECT_F irc;
+	D2D1_COLOR_F scrim = { 0.0f, 0.0f, 0.0f, 0.56f };
+	D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, 0.92f };
+	D2D1_COLOR_F guide = { 1.0f, 1.0f, 1.0f, 0.55f };
+	wchar_t zbuf[32];
+	float zt;
+
+	if (!ensure_d2d_pair(st->hwnd, st->gfx->d2d, &st->rt, &st->br))
+		return;
+	crop_ensure_bmp(st);
+	GetClientRect(st->hwnd, &cr);
+	sc = get_dpi_scale(st->hwnd);
+	sz.width = (float)cr.right / sc;
+	sz.height = (float)cr.bottom / sc;
+	crop_compute_layout(st, sz.width, sz.height);
+	crop_clamp_pan(st);
+	crop_image_draw_rect(st, &irc);
+
+	ID2D1HwndRenderTarget_BeginDraw(st->rt);
+	ID2D1HwndRenderTarget_Clear(st->rt, &st->pal.surface_high);
+
+	win_draw_text(st->rt, st->br, st->gfx->fmt_title, st->heading,
+		      win_d2d_rect(20.0f, 12.0f, sz.width - 200.0f, 28.0f),
+		      st->pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_small,
+		      L"拖动调整位置 · 滚轮缩放",
+		      win_d2d_rect(sz.width - 196.0f, 16.0f, 176.0f, 22.0f),
+		      st->pal.on_surface_variant,
+		      DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+	/* 裁剪画布与遮罩 */
+	win_draw_round_fill(st->rt, st->br, st->rc_canvas, 14.0f,
+			    st->pal.surface_lowest);
+	ID2D1HwndRenderTarget_PushAxisAlignedClip(
+		st->rt, &st->rc_canvas, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+	if (st->bmp) {
+		ID2D1HwndRenderTarget_DrawBitmap(
+			st->rt, st->bmp, &irc, 1.0f,
+			D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
+	}
+	/* 四周暗色遮罩衬托取景框 */
+	ID2D1SolidColorBrush_SetColor(st->br, &scrim);
+	{
+		D2D1_RECT_F top_m = { st->rc_canvas.left, st->rc_canvas.top,
+				      st->rc_canvas.right, st->rc_box.top };
+		D2D1_RECT_F bot_m = { st->rc_canvas.left, st->rc_box.bottom,
+				      st->rc_canvas.right,
+				      st->rc_canvas.bottom };
+		D2D1_RECT_F lft_m = { st->rc_canvas.left, st->rc_box.top,
+				      st->rc_box.left, st->rc_box.bottom };
+		D2D1_RECT_F rgt_m = { st->rc_box.right, st->rc_box.top,
+				      st->rc_canvas.right, st->rc_box.bottom };
+
+		ID2D1HwndRenderTarget_FillRectangle(st->rt, &top_m,
+						    (ID2D1Brush *)st->br);
+		ID2D1HwndRenderTarget_FillRectangle(st->rt, &bot_m,
+						    (ID2D1Brush *)st->br);
+		ID2D1HwndRenderTarget_FillRectangle(st->rt, &lft_m,
+						    (ID2D1Brush *)st->br);
+		ID2D1HwndRenderTarget_FillRectangle(st->rt, &rgt_m,
+						    (ID2D1Brush *)st->br);
+	}
+	/* 九宫格三分辅助线 */
+	{
+		float bw = st->rc_box.right - st->rc_box.left;
+		float bh = st->rc_box.bottom - st->rc_box.top;
+		D2D1_COLOR_F grid = { 1.0f, 1.0f, 1.0f, 0.24f };
+		int k;
+
+		ID2D1SolidColorBrush_SetColor(st->br, &grid);
+		for (k = 1; k <= 2; ++k) {
+			D2D1_POINT_2F p0 = { st->rc_box.left + bw * k / 3.0f,
+					     st->rc_box.top };
+			D2D1_POINT_2F p1 = { p0.x, st->rc_box.bottom };
+			D2D1_POINT_2F q0 = { st->rc_box.left,
+					     st->rc_box.top + bh * k / 3.0f };
+			D2D1_POINT_2F q1 = { st->rc_box.right, q0.y };
+
+			ID2D1HwndRenderTarget_DrawLine(st->rt, p0, p1,
+						       (ID2D1Brush *)st->br,
+						       1.0f, NULL);
+			ID2D1HwndRenderTarget_DrawLine(st->rt, q0, q1,
+						       (ID2D1Brush *)st->br,
+						       1.0f, NULL);
+		}
+	}
+	ID2D1SolidColorBrush_SetColor(st->br, &white);
+	ID2D1HwndRenderTarget_DrawRectangle(st->rt, &st->rc_box,
+					    (ID2D1Brush *)st->br, 2.0f, NULL);
+	if (st->circle_guide)
+		win_draw_circle_stroke(st->rt, st->br, st->rc_box, 1.6f, guide);
+	ID2D1HwndRenderTarget_PopAxisAlignedClip(st->rt);
+	win_draw_round_stroke(st->rt, st->br, st->rc_canvas, 14.0f, 1.0f,
+			      st->pal.outline_variant);
+
+	/* 缩放滑块 */
+	zt = (st->zoom - 1.0f) / 3.0f;
+	if (zt < 0.0f)
+		zt = 0.0f;
+	if (zt > 1.0f)
+		zt = 1.0f;
+	win_draw_text(st->rt, st->br, st->gfx->fmt_small, L"缩放",
+		      win_d2d_rect(20.0f, st->rc_zoom.top, 56.0f, 24.0f),
+		      st->pal.on_surface_variant,
+		      DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_wavy_scrubber(st->rt, st->gfx, st->br, st->rc_zoom, zt,
+			       0.0f, 0.0f,
+			       st->hover == CHIT_ZOOM || st->dragging_zoom,
+			       &st->pal);
+	win_swprintf(zbuf, 32, L"%.2fx", st->zoom);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_small, zbuf,
+		      win_d2d_rect(st->rc_zoom.right + 8.0f, st->rc_zoom.top,
+				   54.0f, 24.0f),
+		      st->pal.on_surface_variant,
+		      DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+	/* 底部操作按钮 */
+	win_draw_pill_fill(st->rt, st->br, st->rc_reset,
+			   st->hover == CHIT_RESET ? st->pal.state_hover
+						   : st->pal.surface_highest);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_label, L"重置居中",
+		      st->rc_reset, st->pal.on_surface,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+	win_draw_pill_fill(st->rt, st->br, st->rc_cancel,
+			   st->hover == CHIT_CANCEL ? st->pal.state_hover
+						    : st->pal.surface_highest);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_label, L"取消",
+		      st->rc_cancel, st->pal.on_surface,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+	win_draw_pill_fill(st->rt, st->br, st->rc_apply, st->pal.primary);
+	if (st->hover == CHIT_APPLY)
+		win_draw_pill_fill(st->rt, st->br, st->rc_apply,
+				   st->pal.state_primary_hover);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_label, L"应用裁剪",
+		      st->rc_apply, st->pal.on_primary,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+	if (ID2D1HwndRenderTarget_EndDraw(st->rt, NULL, NULL) ==
+	    D2DERR_RECREATE_TARGET) {
+		if (st->bmp) {
+			ID2D1Bitmap_Release(st->bmp);
+			st->bmp = NULL;
+		}
+		release_d2d_pair(&st->rt, &st->br);
+	}
+}
+
+static enum crop_hit crop_hit_test(const struct crop_state *st, float x,
+				   float y)
+{
+	if (win_pt_in_rect(x, y, st->rc_apply))
+		return CHIT_APPLY;
+	if (win_pt_in_rect(x, y, st->rc_cancel))
+		return CHIT_CANCEL;
+	if (win_pt_in_rect(x, y, st->rc_reset))
+		return CHIT_RESET;
+	if (win_pt_in_rect(x, y, st->rc_zoom))
+		return CHIT_ZOOM;
+	if (win_pt_in_rect(x, y, st->rc_canvas))
+		return CHIT_CANVAS;
+	return CHIT_NONE;
+}
+
+static void crop_set_zoom_from_x(struct crop_state *st, float x)
+{
+	float w = st->rc_zoom.right - st->rc_zoom.left;
+	float t = w > 1.0f ? (x - st->rc_zoom.left) / w : 0.0f;
+
+	if (t < 0.0f)
+		t = 0.0f;
+	if (t > 1.0f)
+		t = 1.0f;
+	st->zoom = 1.0f + t * 3.0f;
+	crop_clamp_pan(st);
+	InvalidateRect(st->hwnd, NULL, FALSE);
+}
+
+static LRESULT CALLBACK crop_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
+				      LPARAM lp)
+{
+	struct crop_state *st =
+		(struct crop_state *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+	float sc;
+
+	if (!st)
+		return DefWindowProcW(hwnd, msg, wp, lp);
+	sc = get_dpi_scale(hwnd);
+
+	switch (msg) {
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+
+		BeginPaint(hwnd, &ps);
+		crop_paint(st);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	case WM_ERASEBKGND:
+		return 1;
+	case WM_MOUSEMOVE: {
+		float x = (float)GET_X_LPARAM(lp) / sc;
+		float y = (float)GET_Y_LPARAM(lp) / sc;
+
+		if (st->dragging_img) {
+			st->pan_x = st->drag_orig_px + (x - st->drag_start_x);
+			st->pan_y = st->drag_orig_py + (y - st->drag_start_y);
+			crop_clamp_pan(st);
+			InvalidateRect(hwnd, NULL, FALSE);
+			return 0;
+		}
+		if (st->dragging_zoom) {
+			crop_set_zoom_from_x(st, x);
+			return 0;
+		}
+		{
+			enum crop_hit nh = crop_hit_test(st, x, y);
+
+			if (nh != st->hover) {
+				st->hover = nh;
+				InvalidateRect(hwnd, NULL, FALSE);
+			}
+			SetCursor(LoadCursorW(
+				NULL,
+				nh == CHIT_CANVAS ? IDC_SIZEALL
+						  : (nh != CHIT_NONE
+							     ? IDC_HAND
+							     : IDC_ARROW)));
+		}
+		return 0;
+	}
+	case WM_LBUTTONDOWN: {
+		float x = (float)GET_X_LPARAM(lp) / sc;
+		float y = (float)GET_Y_LPARAM(lp) / sc;
+		enum crop_hit h = crop_hit_test(st, x, y);
+
+		if (h == CHIT_CANVAS) {
+			st->dragging_img = true;
+			st->drag_start_x = x;
+			st->drag_start_y = y;
+			st->drag_orig_px = st->pan_x;
+			st->drag_orig_py = st->pan_y;
+			SetCapture(hwnd);
+		} else if (h == CHIT_ZOOM) {
+			st->dragging_zoom = true;
+			SetCapture(hwnd);
+			crop_set_zoom_from_x(st, x);
+		} else if (h == CHIT_RESET) {
+			st->zoom = 1.0f;
+			st->pan_x = 0.0f;
+			st->pan_y = 0.0f;
+			InvalidateRect(hwnd, NULL, FALSE);
+		} else if (h == CHIT_CANCEL) {
+			st->done = true;
+			DestroyWindow(hwnd);
+		} else if (h == CHIT_APPLY) {
+			st->accepted = true;
+			st->done = true;
+			DestroyWindow(hwnd);
+		}
+		return 0;
+	}
+	case WM_LBUTTONUP:
+		if (st->dragging_img || st->dragging_zoom) {
+			st->dragging_img = false;
+			st->dragging_zoom = false;
+			ReleaseCapture();
+		}
+		return 0;
+	case WM_CAPTURECHANGED:
+		st->dragging_img = false;
+		st->dragging_zoom = false;
+		return 0;
+	case WM_MOUSEWHEEL: {
+		int delta = GET_WHEEL_DELTA_WPARAM(wp);
+		float step = (float)delta / 120.0f * 0.15f;
+
+		st->zoom += step;
+		if (st->zoom < 1.0f)
+			st->zoom = 1.0f;
+		if (st->zoom > 4.0f)
+			st->zoom = 4.0f;
+		crop_clamp_pan(st);
+		InvalidateRect(hwnd, NULL, FALSE);
+		return 0;
+	}
+	case WM_KEYDOWN:
+		if (wp == VK_ESCAPE) {
+			st->done = true;
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		if (wp == VK_RETURN) {
+			st->accepted = true;
+			st->done = true;
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+	case WM_CLOSE:
+		st->done = true;
+		DestroyWindow(hwnd);
+		return 0;
+	case WM_DESTROY:
+		if (st->bmp) {
+			ID2D1Bitmap_Release(st->bmp);
+			st->bmp = NULL;
+		}
+		release_d2d_pair(&st->rt, &st->br);
+		return 0;
+	default:
+		break;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool win_open_crop_dialog(HWND owner, struct win_gfx *gfx,
+			  const struct win_settings *cfg,
+			  const wchar_t *dlg_title, const wchar_t *img_path,
+			  float target_aspect, bool circle_guide,
+			  float *out_cx, float *out_cy,
+			  float *out_cw, float *out_ch)
+{
+	static bool registered;
+	HINSTANCE inst = GetModuleHandleW(NULL);
+	struct crop_state st = { 0 };
+	bool dark = cfg->mode == WIN_THEME_DARK;
+	float sc = get_dpi_scale(owner);
+	DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+	RECT wr = { 0, 0, (LONG)(560 * sc), (LONG)(520 * sc) };
+	const wchar_t *title = (dlg_title && *dlg_title)
+			       ? dlg_title : L"调整图片位置与裁剪";
+	int px, py;
+	MSG msg;
+	BOOL gm;
+
+	if (!img_path || !*img_path || !out_cx || !out_cy || !out_cw || !out_ch)
+		return false;
+	if (!win_decode_wallpaper(img_path, 1024, &st.img))
+		return false;
+
+	if (!registered) {
+		WNDCLASSW wc = { 0 };
+
+		wc.lpfnWndProc = crop_wnd_proc;
+		wc.hInstance = inst;
+		wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+		wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+		wc.lpszClassName = L"LumigtkCropDlg";
+		RegisterClassW(&wc);
+		registered = true;
+	}
+
+	st.gfx = gfx;
+	st.aspect = target_aspect > 0.1f ? target_aspect : 1.0f;
+	st.circle_guide = circle_guide;
+	st.zoom = 1.0f;
+	win_swprintf(st.heading, 96, L"%ls", title);
+	win_palette_compute(cfg, &st.pal);
+
+	AdjustWindowRectExForDpi(&wr, style, FALSE, WS_EX_DLGMODALFRAME,
+				 GetDpiForWindow(owner));
+	calc_centered_pos(owner, wr.right - wr.left, wr.bottom - wr.top,
+			  &px, &py);
+	st.hwnd = CreateWindowExW(
+		WS_EX_DLGMODALFRAME, L"LumigtkCropDlg", title, style,
+		px, py, wr.right - wr.left, wr.bottom - wr.top,
+		owner, NULL, inst, NULL);
+	if (!st.hwnd) {
+		win_image_free(&st.img);
+		return false;
+	}
+	SetWindowLongPtrW(st.hwnd, GWLP_USERDATA, (LONG_PTR)&st);
+	apply_dwm_chrome(st.hwnd, dark);
+	crop_compute_layout(&st, 560.0f, 520.0f);
+
+	EnableWindow(owner, FALSE);
+	ShowWindow(st.hwnd, SW_SHOW);
+	UpdateWindow(st.hwnd);
+
+	while (!st.done && (gm = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	if (!st.done && gm == 0) {
+		if (IsWindow(st.hwnd))
+			DestroyWindow(st.hwnd);
+		PostQuitMessage((int)msg.wParam);
+	}
+	EnableWindow(owner, TRUE);
+	SetForegroundWindow(owner);
+
+	if (st.accepted)
+		crop_extract_norm(&st, out_cx, out_cy, out_cw, out_ch);
+	win_image_free(&st.img);
+	return st.accepted;
+}
+
+/* ---------- Material Design 3 更新详情与自动更新弹窗 ---------- */
+
+#define ID_UPD_NOTES_EDIT	301
+
+enum upd_hit {
+	UHIT_NONE = 0,
+	UHIT_TOGGLE_NOTES,
+	UHIT_WEB,
+	UHIT_AUTO_UPD,
+	UHIT_CLOSE,
+};
+
+struct upd_dlg_state {
+	HWND				hwnd;
+	HWND				notes_edit;
+	struct win_gfx			*gfx;
+	struct win_palette		pal;
+	const struct win_update_check_res *info;
+	ID2D1HwndRenderTarget		*rt;
+	ID2D1SolidColorBrush		*br;
+	HFONT				font;
+	HBRUSH				edit_brush;
+	COLORREF			edit_bg;
+	COLORREF			edit_fg;
+	bool				notes_expanded;
+	bool				downloading;
+	float				dl_frac;
+	wchar_t				dl_status[192];
+	wchar_t				ready_installer[WIN_PATH_CAP];
+	bool				done;
+	enum upd_hit			hover;
+	D2D1_RECT_F			rc_toggle;
+	D2D1_RECT_F			rc_notes_box;
+	D2D1_RECT_F			rc_prog_bar;
+	D2D1_RECT_F			rc_web;
+	D2D1_RECT_F			rc_auto;
+	D2D1_RECT_F			rc_close;
+};
+
+static wchar_t *notes_to_crlf(const wchar_t *src)
+{
+	size_t n = 0;
+	const wchar_t *p;
+	wchar_t *out;
+	wchar_t *w;
+
+	if (!src)
+		return _wcsdup(L"");
+	for (p = src; *p; ++p)
+		n += (*p == L'\n') ? 2 : 1;
+	out = malloc((n + 1) * sizeof(wchar_t));
+	if (!out)
+		return NULL;
+	w = out;
+	for (p = src; *p; ++p) {
+		if (*p == L'\n')
+			*w++ = L'\r';
+		*w++ = *p;
+	}
+	*w = L'\0';
+	return out;
+}
+
+static void upd_compute_layout(struct upd_dlg_state *st, float w, float h)
+{
+	float pad = 20.0f;
+	float cw = w - pad * 2.0f;
+
+	st->rc_toggle = win_d2d_rect(w - pad - 124.0f, 102.0f, 124.0f, 30.0f);
+	st->rc_notes_box = win_d2d_rect(pad, 138.0f, cw,
+					st->notes_expanded ? (h - 246.0f) : 0.0f);
+	st->rc_prog_bar = win_d2d_rect(pad, h - 84.0f, cw, 10.0f);
+	st->rc_close = win_d2d_rect(w - pad - 88.0f, h - 54.0f, 88.0f, 36.0f);
+	st->rc_auto = win_d2d_rect(st->rc_close.left - 10.0f - 144.0f,
+				   h - 54.0f, 144.0f, 36.0f);
+	st->rc_web = win_d2d_rect(pad, h - 54.0f, 112.0f, 36.0f);
+}
+
+static void upd_sync_notes_widget(struct upd_dlg_state *st)
+{
+	float sc;
+	RECT cr;
+	float w, h;
+
+	if (!st->notes_edit)
+		return;
+	sc = get_dpi_scale(st->hwnd);
+	GetClientRect(st->hwnd, &cr);
+	w = (float)cr.right / sc;
+	h = (float)cr.bottom / sc;
+	upd_compute_layout(st, w, h);
+	if (st->notes_expanded &&
+	    st->rc_notes_box.bottom > st->rc_notes_box.top + 20.0f) {
+		MoveWindow(
+			st->notes_edit,
+			(int)((st->rc_notes_box.left + 8.0f) * sc),
+			(int)((st->rc_notes_box.top + 8.0f) * sc),
+			(int)((st->rc_notes_box.right - st->rc_notes_box.left -
+			       16.0f) * sc),
+			(int)((st->rc_notes_box.bottom - st->rc_notes_box.top -
+			       16.0f) * sc),
+			TRUE);
+		ShowWindow(st->notes_edit, SW_SHOW);
+	} else {
+		ShowWindow(st->notes_edit, SW_HIDE);
+	}
+}
+
+static void upd_paint(struct upd_dlg_state *st)
+{
+	RECT cr;
+	float sc;
+	D2D1_SIZE_F sz;
+	wchar_t hdr[160];
+	wchar_t sub[256];
+	bool can_auto;
+
+	if (!ensure_d2d_pair(st->hwnd, st->gfx->d2d, &st->rt, &st->br))
+		return;
+	GetClientRect(st->hwnd, &cr);
+	sc = get_dpi_scale(st->hwnd);
+	sz.width = (float)cr.right / sc;
+	sz.height = (float)cr.bottom / sc;
+	upd_compute_layout(st, sz.width, sz.height);
+	can_auto = st->info->ok && st->info->has_update &&
+		   st->info->asset_url[0] != L'\0' &&
+		   st->info->asset_sha256[0] != L'\0';
+
+	ID2D1HwndRenderTarget_BeginDraw(st->rt);
+	ID2D1HwndRenderTarget_Clear(st->rt, &st->pal.surface_high);
+
+	if (st->info->has_update)
+		win_swprintf(hdr, 160, L"发现新版本 %ls",
+			     st->info->release_title[0]
+				     ? st->info->release_title
+				     : st->info->latest_ver);
+	else
+		win_swprintf(hdr, 160, L"版本检测 · %ls",
+			     st->info->current_ver);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_headline, hdr,
+		      win_d2d_rect(20.0f, 16.0f, sz.width - 40.0f, 30.0f),
+		      st->pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+	if (st->info->has_update) {
+		if (st->info->ok && st->info->asset_size > 0)
+			win_swprintf(
+				sub, 256,
+				L"当前 %ls  →  线上 %ls · 安装包 %.2f MB · SHA-256 自动核验",
+				st->info->current_ver, st->info->latest_ver,
+				(double)st->info->asset_size /
+					(1024.0 * 1024.0));
+		else
+			win_swprintf(sub, 256, L"%ls", st->info->summary);
+		win_draw_text(st->rt, st->br, st->gfx->fmt_small, sub,
+			      win_d2d_rect(20.0f, 52.0f, sz.width - 40.0f,
+					   22.0f),
+			      st->pal.on_surface_variant,
+			      DWRITE_TEXT_ALIGNMENT_LEADING);
+
+		win_draw_text(st->rt, st->br, st->gfx->fmt_small,
+			      st->info->summary,
+			      win_d2d_rect(20.0f, 76.0f, sz.width - 40.0f,
+					   20.0f),
+			      st->pal.primary, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+		win_draw_text(st->rt, st->br, st->gfx->fmt_label,
+			      L"本次更新内容说明",
+			      win_d2d_rect(20.0f, 106.0f, 200.0f, 24.0f),
+			      st->pal.on_surface,
+			      DWRITE_TEXT_ALIGNMENT_LEADING);
+
+		win_draw_pill_fill(st->rt, st->br, st->rc_toggle,
+				   st->hover == UHIT_TOGGLE_NOTES
+					   ? st->pal.state_hover
+					   : st->pal.surface_highest);
+		win_draw_text(st->rt, st->br, st->gfx->fmt_small,
+			      st->notes_expanded ? L"收起更新说明 ▲"
+						 : L"展开更新说明 ▼",
+			      st->rc_toggle, st->pal.on_surface,
+			      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+		if (st->notes_expanded) {
+			win_draw_round_fill(st->rt, st->br, st->rc_notes_box,
+					    12.0f, st->pal.surface_lowest);
+			win_draw_round_stroke(st->rt, st->br, st->rc_notes_box,
+					      12.0f, 1.0f,
+					      st->pal.outline_variant);
+		}
+	} else {
+		win_draw_text(st->rt, st->br, st->gfx->fmt_regular,
+			      st->info->summary,
+			      win_d2d_rect(20.0f, 56.0f, sz.width - 40.0f,
+					   44.0f),
+			      st->pal.on_surface_variant,
+			      DWRITE_TEXT_ALIGNMENT_LEADING);
+	}
+
+	/* 自动下载进度与状态提示 */
+	if (st->dl_status[0]) {
+		win_draw_text(
+			st->rt, st->br, st->gfx->fmt_small, st->dl_status,
+			win_d2d_rect(20.0f, st->rc_prog_bar.top - 22.0f,
+				     sz.width - 40.0f, 20.0f),
+			st->pal.on_surface_variant,
+			DWRITE_TEXT_ALIGNMENT_LEADING);
+	}
+	if (st->downloading || st->dl_frac > 0.0f) {
+		D2D1_RECT_F fill = st->rc_prog_bar;
+		float f = st->dl_frac;
+
+		if (f < 0.0f)
+			f = 0.0f;
+		if (f > 1.0f)
+			f = 1.0f;
+		fill.right = fill.left +
+			     (st->rc_prog_bar.right - st->rc_prog_bar.left) * f;
+		win_draw_pill_fill(st->rt, st->br, st->rc_prog_bar,
+				   st->pal.surface_highest);
+		if (fill.right > fill.left + 4.0f)
+			win_draw_pill_fill(st->rt, st->br, fill,
+					   st->pal.primary);
+	}
+
+	/* 底部按钮 */
+	win_draw_pill_fill(st->rt, st->br, st->rc_web,
+			   st->hover == UHIT_WEB ? st->pal.state_hover
+						 : st->pal.surface_highest);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_label, L"官方下载页",
+		      st->rc_web, st->pal.on_surface,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+	if (can_auto) {
+		win_draw_pill_fill(st->rt, st->br, st->rc_auto,
+				   st->downloading ? st->pal.error
+						   : st->pal.primary);
+		if (st->hover == UHIT_AUTO_UPD)
+			win_draw_pill_fill(st->rt, st->br, st->rc_auto,
+					   st->pal.state_primary_hover);
+		win_draw_text(st->rt, st->br, st->gfx->fmt_label,
+			      st->downloading ? L"取消下载" : L"立即自动更新",
+			      st->rc_auto, st->pal.on_primary,
+			      DWRITE_TEXT_ALIGNMENT_CENTER);
+	}
+
+	win_draw_pill_fill(st->rt, st->br, st->rc_close,
+			   st->hover == UHIT_CLOSE ? st->pal.state_hover
+						   : st->pal.surface_highest);
+	win_draw_text(st->rt, st->br, st->gfx->fmt_label, L"关闭",
+		      st->rc_close, st->pal.on_surface,
+		      DWRITE_TEXT_ALIGNMENT_CENTER);
+
+	if (ID2D1HwndRenderTarget_EndDraw(st->rt, NULL, NULL) ==
+	    D2DERR_RECREATE_TARGET)
+		release_d2d_pair(&st->rt, &st->br);
+}
+
+static enum upd_hit upd_hit_test(const struct upd_dlg_state *st, float x,
+				 float y)
+{
+	bool can_auto = st->info->ok && st->info->has_update &&
+			st->info->asset_url[0] != L'\0' &&
+			st->info->asset_sha256[0] != L'\0';
+
+	if (st->info->has_update && win_pt_in_rect(x, y, st->rc_toggle))
+		return UHIT_TOGGLE_NOTES;
+	if (win_pt_in_rect(x, y, st->rc_close))
+		return UHIT_CLOSE;
+	if (can_auto && win_pt_in_rect(x, y, st->rc_auto))
+		return UHIT_AUTO_UPD;
+	if (win_pt_in_rect(x, y, st->rc_web))
+		return UHIT_WEB;
+	return UHIT_NONE;
+}
+
+static LRESULT CALLBACK upd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
+				     LPARAM lp)
+{
+	struct upd_dlg_state *st =
+		(struct upd_dlg_state *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+	float sc;
+
+	if (!st)
+		return DefWindowProcW(hwnd, msg, wp, lp);
+	sc = get_dpi_scale(hwnd);
+
+	switch (msg) {
+	case WM_PAINT: {
+		PAINTSTRUCT ps;
+
+		BeginPaint(hwnd, &ps);
+		upd_paint(st);
+		EndPaint(hwnd, &ps);
+		return 0;
+	}
+	case WM_ERASEBKGND:
+		return 1;
+	case WM_CTLCOLORSTATIC:
+	case WM_CTLCOLOREDIT: {
+		HDC hdc = (HDC)wp;
+
+		SetTextColor(hdc, st->edit_fg);
+		SetBkColor(hdc, st->edit_bg);
+		return (LRESULT)st->edit_brush;
+	}
+	case WM_MOUSEMOVE: {
+		float x = (float)GET_X_LPARAM(lp) / sc;
+		float y = (float)GET_Y_LPARAM(lp) / sc;
+		enum upd_hit nh = upd_hit_test(st, x, y);
+
+		if (nh != st->hover) {
+			st->hover = nh;
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		SetCursor(LoadCursorW(NULL, nh != UHIT_NONE ? IDC_HAND
+							    : IDC_ARROW));
+		return 0;
+	}
+	case WM_LBUTTONDOWN: {
+		float x = (float)GET_X_LPARAM(lp) / sc;
+		float y = (float)GET_Y_LPARAM(lp) / sc;
+		enum upd_hit h = upd_hit_test(st, x, y);
+
+		if (h == UHIT_TOGGLE_NOTES) {
+			st->notes_expanded = !st->notes_expanded;
+			upd_sync_notes_widget(st);
+			InvalidateRect(hwnd, NULL, FALSE);
+		} else if (h == UHIT_WEB) {
+			ShellExecuteW(hwnd, L"open", st->info->download_url,
+				      NULL, NULL, SW_SHOWNORMAL);
+		} else if (h == UHIT_AUTO_UPD) {
+			if (st->downloading) {
+				win_update_cancel_download();
+				win_swprintf(st->dl_status, 192,
+					     L"正在取消下载…");
+			} else if (win_update_download_async(
+					   hwnd, st->info->asset_url,
+					   st->info->asset_name,
+					   st->info->asset_sha256,
+					   st->info->asset_size)) {
+				st->downloading = true;
+				st->dl_frac = 0.02f;
+				win_swprintf(st->dl_status, 192,
+					     L"正在连接官方服务器下载安装包…");
+			} else {
+				win_swprintf(st->dl_status, 192,
+					     L"无法启动自动更新下载任务");
+			}
+			InvalidateRect(hwnd, NULL, FALSE);
+		} else if (h == UHIT_CLOSE) {
+			if (st->downloading)
+				win_update_cancel_download();
+			st->done = true;
+			DestroyWindow(hwnd);
+		}
+		return 0;
+	}
+	case WM_APP_UPDATE_DL_PROGRESS: {
+		struct win_update_dl_prog *ev =
+			(struct win_update_dl_prog *)lp;
+
+		if (ev) {
+			if (ev->total > 0) {
+				st->dl_frac = (float)((double)ev->downloaded /
+						      (double)ev->total);
+				if (st->dl_frac > 1.0f)
+					st->dl_frac = 1.0f;
+			}
+			if (ev->status[0])
+				win_swprintf(st->dl_status, 192, L"%ls",
+					     ev->status);
+			free(ev);
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_APP_UPDATE_DL_DONE: {
+		struct win_update_dl_done *ev =
+			(struct win_update_dl_done *)lp;
+
+		st->downloading = false;
+		if (ev) {
+			win_swprintf(st->dl_status, 192, L"%ls", ev->message);
+			if (ev->ok) {
+				st->dl_frac = 1.0f;
+				win_swprintf(st->ready_installer, WIN_PATH_CAP,
+					     L"%ls", ev->installer_path);
+				st->done = true;
+				free(ev);
+				DestroyWindow(hwnd);
+				return 0;
+			} else if (ev->cancelled) {
+				st->dl_frac = 0.0f;
+			}
+			free(ev);
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_CLOSE:
+		if (st->downloading)
+			win_update_cancel_download();
+		st->done = true;
+		DestroyWindow(hwnd);
+		return 0;
+	case WM_DESTROY:
+		release_d2d_pair(&st->rt, &st->br);
+		return 0;
+	default:
+		break;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void win_open_update_dialog(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const struct win_update_check_res *info,
+			    wchar_t *out_installer_path, size_t path_cap)
+{
+	static bool registered;
+	HINSTANCE inst = GetModuleHandleW(NULL);
+	struct upd_dlg_state st = { 0 };
+	bool dark = cfg->mode == WIN_THEME_DARK;
+	HWND modal_owner = (swin && swin->hwnd && IsWindow(swin->hwnd))
+			   ? swin->hwnd : owner;
+	bool prev_swin_modal = (swin && modal_owner == swin->hwnd)
+			       ? swin->in_modal : false;
+	float sc = get_dpi_scale(modal_owner);
+	DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+	int dlg_w = (info && info->has_update) ? 560 : 460;
+	int dlg_h = (info && info->has_update) ? 500 : 186;
+	RECT wr = { 0, 0, (LONG)(dlg_w * sc), (LONG)(dlg_h * sc) };
+	wchar_t *crlf_notes = NULL;
+	int px, py;
+	MSG msg;
+	BOOL gm;
+
+	if (out_installer_path && path_cap > 0)
+		out_installer_path[0] = L'\0';
+	if (!info)
+		return;
+	if (!registered) {
+		WNDCLASSW wc = { 0 };
+
+		wc.lpfnWndProc = upd_wnd_proc;
+		wc.hInstance = inst;
+		wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+		wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+		wc.lpszClassName = L"LumigtkUpdateDlg";
+		RegisterClassW(&wc);
+		registered = true;
+	}
+
+	st.gfx = gfx;
+	st.info = info;
+	st.notes_expanded = info->has_update;
+	win_palette_compute(cfg, &st.pal);
+	st.edit_bg = d2d_to_colorref(st.pal.surface_lowest);
+	st.edit_fg = d2d_to_colorref(st.pal.on_surface);
+	st.edit_brush = CreateSolidBrush(st.edit_bg);
+	st.font = CreateFontW(-(int)(13 * sc), 0, 0, 0, FW_NORMAL, FALSE,
+			      FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+			      CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+			      DEFAULT_PITCH, L"Segoe UI Variable");
+
+	AdjustWindowRectExForDpi(&wr, style, FALSE, WS_EX_DLGMODALFRAME,
+				 GetDpiForWindow(modal_owner));
+	calc_centered_pos(modal_owner, wr.right - wr.left, wr.bottom - wr.top,
+			  &px, &py);
+	st.hwnd = CreateWindowExW(
+		WS_EX_DLGMODALFRAME, L"LumigtkUpdateDlg",
+		info->has_update ? L"发现 LumiGTK 新版本" : L"检查更新",
+		style, px, py, wr.right - wr.left, wr.bottom - wr.top,
+		modal_owner, NULL, inst, NULL);
+	if (!st.hwnd)
+		goto out_res;
+
+	SetWindowLongPtrW(st.hwnd, GWLP_USERDATA, (LONG_PTR)&st);
+	apply_dwm_chrome(st.hwnd, dark);
+
+	if (info->has_update) {
+		crlf_notes = notes_to_crlf(info->release_notes);
+		st.notes_edit = CreateWindowExW(
+			0, L"EDIT", crlf_notes ? crlf_notes : L"",
+			WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT |
+			ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+			(int)(28 * sc), (int)(146 * sc), (int)(504 * sc),
+			(int)(238 * sc), st.hwnd, (HMENU)ID_UPD_NOTES_EDIT,
+			inst, NULL);
+		SendMessageW(st.notes_edit, WM_SETFONT, (WPARAM)st.font, TRUE);
+		upd_sync_notes_widget(&st);
+	}
+
+	if (swin && modal_owner == swin->hwnd)
+		swin->in_modal = true;
+	EnableWindow(modal_owner, FALSE);
+	if (owner && owner != modal_owner)
+		EnableWindow(owner, FALSE);
+	ShowWindow(st.hwnd, SW_SHOW);
+	UpdateWindow(st.hwnd);
+
+	while (!st.done && (gm = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	if (!st.done && gm == 0) {
+		if (IsWindow(st.hwnd))
+			DestroyWindow(st.hwnd);
+		PostQuitMessage((int)msg.wParam);
+	}
+	if (owner && owner != modal_owner && IsWindow(owner))
+		EnableWindow(owner, TRUE);
+	if (IsWindow(modal_owner)) {
+		EnableWindow(modal_owner, TRUE);
+		SetForegroundWindow(modal_owner);
+	}
+	if (swin && modal_owner == swin->hwnd)
+		swin->in_modal = prev_swin_modal;
+	if (out_installer_path && path_cap > 0 && st.ready_installer[0])
+		win_swprintf(out_installer_path, path_cap, L"%ls",
+			     st.ready_installer);
+
+out_res:
+	free(crlf_notes);
+	if (st.font)
+		DeleteObject(st.font);
+	if (st.edit_brush)
+		DeleteObject(st.edit_brush);
 }

@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "win_backup.h"
 #include "win_draw.h"
 #include "win_settings.h"
 
@@ -137,6 +138,34 @@ bool win_open_import_dialog(HWND owner, struct win_gfx *gfx,
 			    wchar_t *out_text, size_t cap,
 			    bool *out_pick_local,
 			    double *out_start_sec, double *out_end_sec);
+
+/*
+ * win_open_crop_dialog - 弹出 M3 风格可视化图片位置调整与裁剪模态窗口
+ * @dlg_title:     窗口标题（如“调整歌单封面位置”）
+ * @img_path:      源图片绝对路径
+ * @target_aspect: 目标裁剪框宽高比（如 1.0 表示正方形，16.0/9.0 表示宽屏壁纸）
+ * @circle_guide:  true 叠加圆形内切参考辅助线（适用于歌单/歌曲圆形封面）
+ * @out_cx..ch:    输出源图归一化裁剪区域 [0..1]
+ *
+ * 返回值: true 用户点击“应用裁剪”；false 取消或图片解码失败。
+ */
+bool win_open_crop_dialog(HWND owner, struct win_gfx *gfx,
+			  const struct win_settings *cfg,
+			  const wchar_t *dlg_title, const wchar_t *img_path,
+			  float target_aspect, bool circle_guide,
+			  float *out_cx, float *out_cy,
+			  float *out_cw, float *out_ch);
+
+/*
+ * win_open_update_dialog - 弹出版本更新详情窗口（展开完整更新日志 + 自动下载升级）
+ * @info:               检查更新返回的完整结果载荷
+ * @out_installer_path: 若已校验通过并准备安装，写入安装包绝对路径（主进程释锁退出前拉起）
+ * @path_cap:           @out_installer_path 缓冲区宽字符容量
+ */
+void win_open_update_dialog(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const struct win_update_check_res *info,
+			    wchar_t *out_installer_path, size_t path_cap);
 
 /*
  * win_settings_open - 打开（或前置已有）可滚动 Direct2D 设置窗口

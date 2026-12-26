@@ -17,6 +17,18 @@ typedef void (*confirm_dialog_cb)(void *data);
 typedef void (*import_dialog_cb)(const char *url_text, double start_sec,
 				 double end_sec, void *data);
 typedef void (*add_tracks_cb)(GPtrArray *selected_fnames, void *data);
+typedef void (*crop_dialog_cb)(float cx, float cy, float cw, float ch,
+			       void *data);
+
+void lumi_open_crop_dialog(GtkWindow *parent, const char *title,
+			   const char *img_path, float target_aspect,
+			   bool circle_guide, crop_dialog_cb on_ok,
+			   void *data, GDestroyNotify destroy_data);
+
+void lumi_open_update_dialog(GtkWindow *parent, bool has_update,
+			     const char *latest_ver, const char *release_title,
+			     const char *summary, const char *release_notes,
+			     const char *download_url);
 
 void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 			   const char *initial, const char *placeholder,
@@ -56,6 +68,7 @@ struct settings_view_info {
 struct settings_callbacks {
 	void (*on_settings_changed)(void *data);
 	void (*on_pick_wallpaper)(GtkWindow *win, void *data);
+	void (*on_crop_wallpaper)(GtkWindow *win, void *data);
 	void (*on_clear_wallpaper)(void *data);
 	void (*on_sleep_timer)(int minutes, void *data);
 	void (*on_bitrate_changed)(int kbps, void *data);

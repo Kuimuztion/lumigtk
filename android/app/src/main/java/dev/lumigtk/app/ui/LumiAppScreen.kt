@@ -105,7 +105,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import dev.lumigtk.app.data.LyricsManager
+import dev.lumigtk.app.data.PlaylistStore
 import dev.lumigtk.app.model.AppPage
+import dev.lumigtk.app.model.CropTarget
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.PlaylistItem
@@ -132,12 +134,19 @@ fun LumiAppScreen(
         onCancelImport: () -> Unit,
         onPickLocalAudio: () -> Unit,
         onPickWallpaper: () -> Unit,
+        onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
         onPickTrackCover: (TrackItem) -> Unit,
         onClearTrackCover: (TrackItem) -> Unit,
         onPickPlaylistCover: (PlaylistItem) -> Unit,
+        onCropExistingCover: (CropTarget, String) -> Unit,
+        onSetPlaylistCoverNone: (PlaylistItem) -> Unit,
+        onClearPlaylistCover: (PlaylistItem) -> Unit,
         onPickHomeCardCover: (HomeCardKind) -> Unit,
+        onSetHomeCardCoverNone: (HomeCardKind) -> Unit,
         onClearHomeCardCover: (HomeCardKind) -> Unit,
+        onApplyCrop: (Float, Float, Float, Float) -> Unit,
+        onDismissCrop: () -> Unit,
         onPickLyricsFile: (TrackItem) -> Unit,
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
@@ -205,6 +214,8 @@ fun LumiAppScreen(
         onExportBackupFull: () -> Unit,
         onImportBackup: () -> Unit,
         onCheckUpdate: () -> Unit,
+        onStartAutoUpdate: () -> Unit,
+        onCancelAutoUpdate: () -> Unit,
         onDismissUpdate: () -> Unit,
         onOpenExternalUrl: (String) -> Unit,
 ) {
@@ -333,6 +344,7 @@ fun LumiAppScreen(
                                 onDarkModeChange = onDarkModeChange,
                                 onSeedSelect = onSeedSelect,
                                 onPickWallpaper = onPickWallpaper,
+                                onCropWallpaper = onCropWallpaper,
                                 onClearWallpaper = onClearWallpaper,
                                 onAlphaPreview = { previewAlpha.floatValue = it },
                                 onAlphaCommit = { v ->
@@ -485,11 +497,20 @@ fun LumiAppScreen(
                 }
 
                 actionPlaylist?.let { pl ->
+                        val curCov = resolvePlaylistDisplayCover(pl, state.trackCovers)
                         PlaylistActionSheet(
                                 playlist = pl,
                                 pal = basePal,
                                 onRename = { renamePlaylistTarget = pl },
                                 onChangeCover = { onPickPlaylistCover(pl) },
+                                onCropCurrentCover = {
+                                        onCropExistingCover(
+                                                CropTarget.PlaylistCover(pl.id),
+                                                curCov,
+                                        )
+                                },
+                                onUseBlankCover = { onSetPlaylistCoverNone(pl) },
+                                onRestoreAutoCover = { onClearPlaylistCover(pl) },
                                 onDelete = { deletePlaylistTarget = pl },
                                 onDismiss = { actionPlaylist = null },
                         )
@@ -524,10 +545,18 @@ fun LumiAppScreen(
                 }
 
                 actionHomeCard?.let { kind ->
+                        val curCov = resolveHomeCardDisplayCover(kind, state)
                         HomeCardActionSheet(
                                 kind = kind,
                                 pal = basePal,
                                 onChangeCover = { onPickHomeCardCover(kind) },
+                                onCropCurrentCover = {
+                                        onCropExistingCover(
+                                                CropTarget.HomeCardCover(kind),
+                                                curCov,
+                                        )
+                                },
+                                onUseBlankCover = { onSetHomeCardCoverNone(kind) },
                                 onRestoreCover = { onClearHomeCardCover(kind) },
                                 onDismiss = { actionHomeCard = null },
                         )
@@ -614,9 +643,21 @@ fun LumiAppScreen(
                 state.updateCheckResult?.let { res ->
                         UpdateCheckDialog(
                                 result = res,
+                                downloadState = state.updateDownload,
                                 pal = basePal,
+                                onStartAutoUpdate = onStartAutoUpdate,
+                                onCancelAutoUpdate = onCancelAutoUpdate,
                                 onOpenSite = onOpenExternalUrl,
                                 onDismiss = onDismissUpdate,
+                        )
+                }
+
+                state.pendingCrop?.let { req ->
+                        ImageCropDialog(
+                                request = req,
+                                pal = basePal,
+                                onConfirm = onApplyCrop,
+                                onDismiss = onDismissCrop,
                         )
                 }
         }
@@ -952,6 +993,35 @@ private fun ImportActionPill(
 
 /* ---------- 1. 三大封面入口首页（歌单 / 收藏 / 曲库） ---------- */
 
+private fun resolvePlaylistDisplayCover(
+        pl: PlaylistItem,
+        trackCovers: Map<String, String>,
+): String {
+        if (pl.coverPath == PlaylistStore.COVER_NONE) return ""
+        if (pl.coverPath.isNotEmpty()) return pl.coverPath
+        return pl.trackNames.firstNotNullOfOrNull { trackCovers[it] }.orEmpty()
+}
+
+private fun resolveHomeCardDisplayCover(
+        kind: HomeCardKind,
+        state: LumiUiState,
+): String {
+        val raw = state.homeCovers[kind].orEmpty()
+        if (raw == PlaylistStore.COVER_NONE) return ""
+        if (raw.isNotEmpty()) return raw
+        return when (kind) {
+                HomeCardKind.PLAYLISTS -> state.playlists.firstNotNullOfOrNull { pl ->
+                        resolvePlaylistDisplayCover(pl, state.trackCovers).ifEmpty { null }
+                }.orEmpty()
+                HomeCardKind.FAVORITES -> state.favorites.firstNotNullOfOrNull {
+                        state.trackCovers[it]
+                }.orEmpty()
+                HomeCardKind.LIBRARY -> state.tracks.firstNotNullOfOrNull {
+                        state.trackCovers[File(it.path).name]
+                }.orEmpty()
+        }
+}
+
 @Composable
 private fun HomeCardsPage(
         state: LumiUiState,
@@ -965,23 +1035,14 @@ private fun HomeCardsPage(
         val validFavCount = remember(state.favorites, trackNamesSet) {
                 state.favorites.count { it in trackNamesSet }
         }
-        val plFallback = remember(state.playlists, state.trackCovers) {
-                state.playlists.firstNotNullOfOrNull { pl ->
-                        pl.coverPath.ifEmpty {
-                                pl.trackNames.firstNotNullOfOrNull {
-                                        state.trackCovers[it]
-                                }
-                        }
-                }.orEmpty()
+        val plCover = remember(state.homeCovers, state.playlists, state.trackCovers) {
+                resolveHomeCardDisplayCover(HomeCardKind.PLAYLISTS, state)
         }
-        val favFallback = remember(state.favorites, state.trackCovers) {
-                state.favorites.firstNotNullOfOrNull { state.trackCovers[it] }
-                        .orEmpty()
+        val favCover = remember(state.homeCovers, state.favorites, state.trackCovers) {
+                resolveHomeCardDisplayCover(HomeCardKind.FAVORITES, state)
         }
-        val libFallback = remember(state.tracks, state.trackCovers) {
-                state.tracks.firstNotNullOfOrNull {
-                        state.trackCovers[File(it.path).name]
-                }.orEmpty()
+        val libCover = remember(state.homeCovers, state.tracks, state.trackCovers) {
+                resolveHomeCardDisplayCover(HomeCardKind.LIBRARY, state)
         }
 
         Column(
@@ -995,9 +1056,7 @@ private fun HomeCardsPage(
                         kind = HomeCardKind.PLAYLISTS,
                         title = "歌单",
                         subtitle = "${state.playlists.size} 个自定义歌单",
-                        coverPath = state.homeCovers[HomeCardKind.PLAYLISTS]
-                                .orEmpty()
-                                .ifEmpty { plFallback },
+                        coverPath = plCover,
                         icon = Icons.AutoMirrored.Rounded.QueueMusic,
                         tint = pal.primaryContainer,
                         onTint = pal.onPrimaryContainer,
@@ -1009,9 +1068,7 @@ private fun HomeCardsPage(
                         kind = HomeCardKind.FAVORITES,
                         title = "收藏",
                         subtitle = "$validFavCount 首喜爱曲目",
-                        coverPath = state.homeCovers[HomeCardKind.FAVORITES]
-                                .orEmpty()
-                                .ifEmpty { favFallback },
+                        coverPath = favCover,
                         icon = Icons.Rounded.Favorite,
                         tint = pal.tertiaryContainer,
                         onTint = pal.onTertiaryContainer,
@@ -1023,9 +1080,7 @@ private fun HomeCardsPage(
                         kind = HomeCardKind.LIBRARY,
                         title = "曲库",
                         subtitle = "${state.tracks.size} 首本地曲目",
-                        coverPath = state.homeCovers[HomeCardKind.LIBRARY]
-                                .orEmpty()
-                                .ifEmpty { libFallback },
+                        coverPath = libCover,
                         icon = Icons.Rounded.LibraryMusic,
                         tint = pal.secondaryContainer,
                         onTint = pal.onSecondaryContainer,
@@ -1232,11 +1287,7 @@ private fun PlaylistsOverviewPage(
                                 .fillMaxWidth(),
                 ) {
                         items(playlists, key = { it.id }) { pl ->
-                                val cov = pl.coverPath.ifEmpty {
-                                        pl.trackNames.firstNotNullOfOrNull {
-                                                trackCovers[it]
-                                        }.orEmpty()
-                                }
+                                val cov = resolvePlaylistDisplayCover(pl, trackCovers)
                                 Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1324,9 +1375,7 @@ private fun PlaylistDetailPage(
         val scopedTracks = remember(playlist, byName) {
                 playlist.trackNames.mapNotNull { byName[it] }
         }
-        val coverPath = playlist.coverPath.ifEmpty {
-                playlist.trackNames.firstNotNullOfOrNull { trackCovers[it] }.orEmpty()
-        }
+        val coverPath = resolvePlaylistDisplayCover(playlist, trackCovers)
 
         Column(
                 modifier = Modifier

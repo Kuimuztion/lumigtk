@@ -49,6 +49,8 @@ class LanSyncManager(
         private var serverSocket: ServerSocket? = null
         private var curEndpoint = ""
         private var curPin = ""
+        private var pinFailStreak = 0
+        private var pinLockUntilMs = 0L
 
         fun status(): LanSyncServerState = synchronized(lock) {
                 LanSyncServerState(running, curEndpoint, curPin)
@@ -63,6 +65,8 @@ class LanSyncManager(
                         serverSocket = ss
                         curEndpoint = "$ip:${ss.localPort}"
                         curPin = pin
+                        pinFailStreak = 0
+                        pinLockUntilMs = 0L
                         running = true
                         thread(name = "lumi-lan-sync", isDaemon = true) {
                                 acceptLoop(ss, pin)
@@ -116,12 +120,38 @@ class LanSyncManager(
                         sendText(out, 405, "Method Not Allowed", "text/plain", "GET only")
                         return
                 }
+                val now = System.currentTimeMillis()
+                val isLocked = synchronized(lock) { pinLockUntilMs > now }
+                if (isLocked) {
+                        sendText(out, 429, "Too Many Requests", "text/plain", "pin locked")
+                        return
+                }
                 val gotPin = reqLines.firstOrNull {
                         it.startsWith("X-Lumi-Pin:", ignoreCase = true)
                 }?.substringAfter(':')?.trim().orEmpty()
                 if (!constantTimeEq(gotPin, expectedPin)) {
-                        sendText(out, 403, "Forbidden", "text/plain", "invalid pin")
+                        var stopped = false
+                        synchronized(lock) {
+                                pinFailStreak++
+                                if (pinFailStreak >= 10) {
+                                        running = false
+                                        curPin = ""
+                                        runCatching { serverSocket?.close() }
+                                        serverSocket = null
+                                        stopped = true
+                                } else if (pinFailStreak >= 5) {
+                                        pinLockUntilMs = System.currentTimeMillis() + 30_000L
+                                }
+                        }
+                        sendText(
+                                out, 403, "Forbidden", "text/plain",
+                                if (stopped) "service stopped" else "invalid pin",
+                        )
                         return
+                }
+                synchronized(lock) {
+                        pinFailStreak = 0
+                        pinLockUntilMs = 0L
                 }
                 val uri = parts[1]
                 when {
@@ -292,7 +322,10 @@ class LanSyncManager(
                                 val hdrs = readHttpHeaders(ins)
                                 if (hdrs.isEmpty() || !hdrs[0].contains(" 200 ")) return false
                                 dst.parentFile?.mkdirs()
-                                tmp.outputStream().use { fos -> ins.copyTo(fos, 65536) }
+                                val ok = SafeFileOps.copyStreamBounded(
+                                        ins, tmp, MAX_SYNC_FILE_BYTES,
+                                )
+                                if (!ok) return false
                         }
                         if (!tmp.renameTo(dst)) {
                                 tmp.copyTo(dst, overwrite = true)
@@ -375,6 +408,8 @@ class LanSyncManager(
         }
 
         companion object {
+                private const val MAX_SYNC_FILE_BYTES = 256L * 1024L * 1024L
+
                 fun isPrivateLanIpv4(ip: String): Boolean {
                         val p = ip.split('.')
                         if (p.size != 4) return false

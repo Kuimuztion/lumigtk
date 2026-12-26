@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * LumiGTK Linux v1.4.3 (GTK4 + GStreamer + Cairo)：
+ * LumiGTK Linux v1.4.4 (GTK4 + GStreamer + Cairo)：
  * - 三大封面入口首页（歌单 / 收藏 / 曲库）+ 平滑页面过渡；
  * - 完整歌单体系、我的收藏、每曲圆形封面头像、实时搜索 (Ctrl+F)、纯随机洗牌队列；
  * - 全屏沉浸播放页（自底向上平滑滑入、大圆形唱片旋转封面 + M3 动态极坐标波浪环、
@@ -1127,6 +1127,49 @@ static const char *const audio_suffixes[] = {
 static const char *const lrc_suffixes[] = { "lrc", "txt", NULL };
 static const char *const txt_suffixes[] = { "txt", NULL };
 
+struct track_crop_ctx {
+	char *track_path;
+	char *img_path;
+};
+
+static void track_crop_ctx_free(gpointer p)
+{
+	struct track_crop_ctx *c = p;
+
+	if (!c)
+		return;
+	g_free(c->track_path);
+	g_free(c->img_path);
+	g_free(c);
+}
+
+static void on_track_cover_cropped(float cx, float cy, float cw, float ch,
+				   void *p)
+{
+	struct track_crop_ctx *c = p;
+	char *fn;
+
+	if (!c || app.closing || !app.window)
+		return;
+	fn = fname_of_path(c->track_path);
+	if (covers_set_custom_cropped(fn, c->img_path, cx, cy, cw, ch)) {
+		lumi_avatar_cache_clear();
+		set_status("已裁剪并持久化保存歌曲封面");
+		if (app.playing && strcmp(app.playing, c->track_path) == 0) {
+			char *cov = covers_get_path(fn, NULL);
+
+			lumi_circle_avatar_update(app.bot_avatar, cov,
+						  &app.pal);
+			g_free(cov);
+			update_now_playing_visuals();
+		}
+		rebuild_current_view();
+	} else {
+		set_status("保存歌曲封面失败");
+	}
+	g_free(fn);
+}
+
 static void on_track_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 {
 	char *track_path = p;
@@ -1141,26 +1184,20 @@ static void on_track_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	}
 	{
 		char *img = g_file_get_path(f);
-		char *fn = fname_of_path(track_path);
 
-		if (img && covers_set_custom(fn, img)) {
-			lumi_avatar_cache_clear();
-			set_status("已更换并持久化保存歌曲封面");
-			if (app.playing && strcmp(app.playing, track_path) == 0) {
-				char *cov = covers_get_path(fn, NULL);
-
-				lumi_circle_avatar_update(app.bot_avatar, cov,
-							  &app.pal);
-				g_free(cov);
-				update_now_playing_visuals();
-			}
-			rebuild_current_view();
-		} else {
-			set_status("保存歌曲封面失败");
-		}
-		g_free(fn);
-		g_free(img);
 		g_object_unref(f);
+		if (img) {
+			struct track_crop_ctx *ctx =
+				g_new0(struct track_crop_ctx, 1);
+
+			ctx->track_path = track_path;
+			ctx->img_path = img;
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整歌曲封面位置与裁剪",
+				img, 1.0f, true, on_track_cover_cropped,
+				ctx, track_crop_ctx_free);
+			return;
+		}
 	}
 	g_free(track_path);
 }
@@ -1257,6 +1294,42 @@ static void fetch_online_lyrics_for(const char *track_path)
 	g_free(title);
 }
 
+struct pl_crop_ctx {
+	char *pl_id;
+	char *img_path;
+};
+
+static void pl_crop_ctx_free(gpointer p)
+{
+	struct pl_crop_ctx *c = p;
+
+	if (!c)
+		return;
+	g_free(c->pl_id);
+	g_free(c->img_path);
+	g_free(c);
+}
+
+static void on_pl_cover_cropped(float cx, float cy, float cw, float ch,
+				void *p)
+{
+	struct pl_crop_ctx *c = p;
+	int idx;
+
+	if (!c || app.closing || !app.window)
+		return;
+	idx = find_playlist_idx(c->pl_id);
+	if (idx >= 0 &&
+	    playlists_set_cover_cropped(&app.playlists, idx, c->img_path,
+					cx, cy, cw, ch)) {
+		lumi_avatar_cache_clear();
+		set_status("已裁剪并更新歌单封面");
+		rebuild_current_view();
+	} else {
+		set_status("保存歌单封面失败");
+	}
+}
+
 static void on_pl_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 {
 	char *pl_id = p;
@@ -1271,16 +1344,19 @@ static void on_pl_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	}
 	{
 		char *img = g_file_get_path(f);
-		int idx = find_playlist_idx(pl_id);
 
-		if (img && idx >= 0 &&
-		    playlists_set_cover(&app.playlists, idx, img)) {
-			lumi_avatar_cache_clear();
-			set_status("已更新歌单封面");
-			rebuild_current_view();
-		}
-		g_free(img);
 		g_object_unref(f);
+		if (img) {
+			struct pl_crop_ctx *ctx = g_new0(struct pl_crop_ctx, 1);
+
+			ctx->pl_id = pl_id;
+			ctx->img_path = img;
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整歌单封面位置与裁剪",
+				img, 1.0f, true, on_pl_cover_cropped,
+				ctx, pl_crop_ctx_free);
+			return;
+		}
 	}
 	g_free(pl_id);
 }
@@ -1294,6 +1370,36 @@ static void pick_playlist_cover(const char *pl_id)
 	fd = make_file_dialog("选择歌单封面", "图片", img_suffixes);
 	gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 			     on_pl_cover_chosen, g_strdup(pl_id));
+}
+
+struct home_crop_ctx {
+	enum home_card_kind	kind;
+	char			*img_path;
+};
+
+static void home_crop_ctx_free(gpointer p)
+{
+	struct home_crop_ctx *c = p;
+
+	if (!c)
+		return;
+	g_free(c->img_path);
+	g_free(c);
+}
+
+static void on_home_cover_cropped(float cx, float cy, float cw, float ch,
+				  void *p)
+{
+	struct home_crop_ctx *c = p;
+
+	if (!c || app.closing || !app.window)
+		return;
+	if (home_cover_set_cropped(c->kind, c->img_path, cx, cy, cw, ch)) {
+		set_status("已裁剪并更新首页入口封面");
+		rebuild_current_view();
+	} else {
+		set_status("保存入口封面失败");
+	}
 }
 
 static void on_home_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
@@ -1310,12 +1416,18 @@ static void on_home_cover_chosen(GObject *src, GAsyncResult *res, gpointer p)
 	{
 		char *img = g_file_get_path(f);
 
-		if (img && home_cover_set(k, img)) {
-			set_status("已更新首页入口封面");
-			rebuild_current_view();
-		}
-		g_free(img);
 		g_object_unref(f);
+		if (img) {
+			struct home_crop_ctx *ctx =
+				g_new0(struct home_crop_ctx, 1);
+
+			ctx->kind = k;
+			ctx->img_path = img;
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整入口封面位置与裁剪",
+				img, 1.0f, false, on_home_cover_cropped,
+				ctx, home_crop_ctx_free);
+		}
 	}
 }
 
@@ -1886,6 +1998,26 @@ static void on_left_header_clicked(GtkWidget *w, gpointer u)
 	}
 }
 
+static char *resolve_playlist_display_cover(const struct playlist_item *pl)
+{
+	char *cov;
+	guint i;
+
+	if (!pl || playlists_cover_is_none(pl))
+		return NULL;
+	cov = playlists_cover_path(pl);
+	if (cov)
+		return cov;
+	for (i = 0; pl->tracks && i < pl->tracks->len; ++i) {
+		cov = covers_get_path(g_ptr_array_index(pl->tracks, i), NULL);
+		if (cov)
+			return cov;
+	}
+	return NULL;
+}
+
+static char *resolve_home_fallback_cover(enum home_card_kind k);
+
 static void on_home_card_menu_act(GtkWidget *btn, gpointer p)
 {
 	int packed = GPOINTER_TO_INT(p);
@@ -1902,12 +2034,35 @@ static void on_home_card_menu_act(GtkWidget *btn, gpointer p)
 		gtk_file_dialog_open(fd, GTK_WINDOW(app.window), app.win_cancel,
 				     on_home_cover_chosen,
 				     GINT_TO_POINTER((int)k));
+	} else if (act == 2) {
+		char *cur = resolve_home_fallback_cover(k);
+
+		if (!cur) {
+			set_status("当前卡片为无图初始封面，请先“更换封面并裁剪”");
+			return;
+		}
+		{
+			struct home_crop_ctx *ctx =
+				g_new0(struct home_crop_ctx, 1);
+
+			ctx->kind = k;
+			ctx->img_path = cur;
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整当前入口封面位置",
+				cur, 1.0f, false, on_home_cover_cropped,
+				ctx, home_crop_ctx_free);
+		}
+	} else if (act == 3) {
+		if (home_cover_set_none(k)) {
+			set_status("已切换为初始无图封面");
+			rebuild_current_view();
+		}
 	} else {
 		if (home_cover_clear(k)) {
-			set_status("已恢复默认入口封面");
+			set_status("已恢复自动跟随封面");
 			rebuild_current_view();
 		} else {
-			set_status("当前未使用自定义入口封面");
+			set_status("当前已处于自动跟随封面模式");
 		}
 	}
 }
@@ -1916,17 +2071,27 @@ static void open_home_card_menu(GtkWidget *anchor, enum home_card_kind k)
 {
 	GtkWidget *pop = gtk_popover_new();
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-	GtkWidget *b1 = gtk_button_new_with_label("更换入口封面");
-	GtkWidget *b2 = gtk_button_new_with_label("恢复默认封面");
+	GtkWidget *b1 = gtk_button_new_with_label("更换封面并裁剪");
+	GtkWidget *b2 = gtk_button_new_with_label("调整当前封面位置");
+	GtkWidget *b3 = gtk_button_new_with_label("切换初始封面（无图）");
+	GtkWidget *b4 = gtk_button_new_with_label("恢复自动跟随封面");
 
 	gtk_widget_add_css_class(b1, "menu-item");
 	gtk_widget_add_css_class(b2, "menu-item");
+	gtk_widget_add_css_class(b3, "menu-item");
+	gtk_widget_add_css_class(b4, "menu-item");
 	g_signal_connect(b1, "clicked", G_CALLBACK(on_home_card_menu_act),
 			 GINT_TO_POINTER((1 << 4) | (int)k));
 	g_signal_connect(b2, "clicked", G_CALLBACK(on_home_card_menu_act),
 			 GINT_TO_POINTER((2 << 4) | (int)k));
+	g_signal_connect(b3, "clicked", G_CALLBACK(on_home_card_menu_act),
+			 GINT_TO_POINTER((3 << 4) | (int)k));
+	g_signal_connect(b4, "clicked", G_CALLBACK(on_home_card_menu_act),
+			 GINT_TO_POINTER((4 << 4) | (int)k));
 	gtk_box_append(GTK_BOX(box), b1);
 	gtk_box_append(GTK_BOX(box), b2);
+	gtk_box_append(GTK_BOX(box), b3);
+	gtk_box_append(GTK_BOX(box), b4);
 	gtk_popover_set_child(GTK_POPOVER(pop), box);
 	gtk_widget_set_parent(pop, anchor);
 	g_signal_connect(pop, "closed", G_CALLBACK(gtk_widget_unparent), NULL);
@@ -1961,25 +2126,22 @@ static void on_home_card_dots(GtkWidget *btn, gpointer p)
 
 static char *resolve_home_fallback_cover(enum home_card_kind k)
 {
-	char *custom = home_cover_get(k);
+	char *custom;
 	guint i;
 
+	if (home_cover_is_none(k))
+		return NULL;
+	custom = home_cover_get(k);
 	if (custom)
 		return custom;
 	if (k == HOME_CARD_PLAYLISTS && app.playlists.items) {
 		for (i = 0; i < app.playlists.items->len; ++i) {
 			struct playlist_item *pl = g_ptr_array_index(
 				app.playlists.items, i);
-			char *c = playlists_cover_path(pl);
+			char *c = resolve_playlist_display_cover(pl);
 
 			if (c)
 				return c;
-			if (pl->tracks->len > 0) {
-				c = covers_get_path(
-					g_ptr_array_index(pl->tracks, 0), NULL);
-				if (c)
-					return c;
-			}
 		}
 	} else if (k == HOME_CARD_FAVORITES && app.favorites.tracks) {
 		for (i = 0; i < app.favorites.tracks->len; ++i) {
@@ -2303,6 +2465,37 @@ static void on_pl_menu_act(GtkWidget *btn, gpointer p)
 	} else if (act == 3) {
 		struct playlist_item *pl = g_ptr_array_index(app.playlists.items,
 							     idx);
+		char *cur = resolve_playlist_display_cover(pl);
+
+		if (!cur) {
+			set_status("该歌单当前无图片封面，请先选择“更换封面并裁剪”");
+		} else {
+			struct pl_crop_ctx *ctx = g_new0(struct pl_crop_ctx, 1);
+
+			ctx->pl_id = g_strdup(pl_id_owned);
+			ctx->img_path = cur;
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整当前歌单封面位置",
+				cur, 1.0f, true, on_pl_cover_cropped,
+				ctx, pl_crop_ctx_free);
+		}
+	} else if (act == 4) {
+		if (playlists_set_cover_none(&app.playlists, idx)) {
+			lumi_avatar_cache_clear();
+			set_status("已切换为初始无图歌单封面");
+			rebuild_current_view();
+		}
+	} else if (act == 5) {
+		if (playlists_clear_cover(&app.playlists, idx)) {
+			lumi_avatar_cache_clear();
+			set_status("已恢复自动跟随歌单曲目封面");
+			rebuild_current_view();
+		} else {
+			set_status("当前已处于自动跟随封面模式");
+		}
+	} else if (act == 6) {
+		struct playlist_item *pl = g_ptr_array_index(app.playlists.items,
+							     idx);
 		char msg[256];
 
 		g_snprintf(msg, sizeof(msg),
@@ -2319,24 +2512,28 @@ static void open_playlist_popover(GtkWidget *anchor, const char *pl_id)
 {
 	GtkWidget *pop = gtk_popover_new();
 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-	GtkWidget *b1 = gtk_button_new_with_label("重命名歌单");
-	GtkWidget *b2 = gtk_button_new_with_label("更换封面");
-	GtkWidget *b3 = gtk_button_new_with_label("删除歌单");
+	static const char *const labels[6] = {
+		"重命名歌单",
+		"更换封面并裁剪",
+		"调整当前封面位置",
+		"切换初始封面（无图）",
+		"恢复自动跟随封面",
+		"删除歌单",
+	};
 	char *copy = g_strdup(pl_id);
+	int i;
 
-	gtk_widget_add_css_class(b1, "menu-item");
-	gtk_widget_add_css_class(b2, "menu-item");
-	gtk_widget_add_css_class(b3, "menu-item");
-	gtk_widget_add_css_class(b3, "danger");
-	g_object_set_data(G_OBJECT(b1), "act", GINT_TO_POINTER(1));
-	g_object_set_data(G_OBJECT(b2), "act", GINT_TO_POINTER(2));
-	g_object_set_data(G_OBJECT(b3), "act", GINT_TO_POINTER(3));
-	g_signal_connect(b1, "clicked", G_CALLBACK(on_pl_menu_act), copy);
-	g_signal_connect(b2, "clicked", G_CALLBACK(on_pl_menu_act), copy);
-	g_signal_connect(b3, "clicked", G_CALLBACK(on_pl_menu_act), copy);
-	gtk_box_append(GTK_BOX(box), b1);
-	gtk_box_append(GTK_BOX(box), b2);
-	gtk_box_append(GTK_BOX(box), b3);
+	for (i = 0; i < 6; ++i) {
+		GtkWidget *b = gtk_button_new_with_label(labels[i]);
+
+		gtk_widget_add_css_class(b, "menu-item");
+		if (i == 5)
+			gtk_widget_add_css_class(b, "danger");
+		g_object_set_data(G_OBJECT(b), "act", GINT_TO_POINTER(i + 1));
+		g_signal_connect(b, "clicked", G_CALLBACK(on_pl_menu_act),
+				 copy);
+		gtk_box_append(GTK_BOX(box), b);
+	}
 	g_object_set_data_full(G_OBJECT(pop), "pl-id", copy, g_free);
 	gtk_popover_set_child(GTK_POPOVER(pop), box);
 	gtk_widget_set_parent(pop, anchor);
@@ -2406,7 +2603,7 @@ static void rebuild_playlists_page(void)
 	for (i = 0; i < app.playlists.items->len; ++i) {
 		struct playlist_item *pl = g_ptr_array_index(app.playlists.items,
 							     i);
-		char *cov = playlists_cover_path(pl);
+		char *cov = resolve_playlist_display_cover(pl);
 		GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 		GtkWidget *av;
 		GtkWidget *col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
@@ -2417,9 +2614,6 @@ static void rebuild_playlists_page(void)
 		GtkGesture *av_clk = gtk_gesture_click_new();
 		GtkGesture *open_clk = gtk_gesture_click_new();
 
-		if (!cov && pl->tracks->len > 0)
-			cov = covers_get_path(g_ptr_array_index(pl->tracks, 0),
-					      NULL);
 		av = lumi_circle_avatar_new(cov, 46, &app.pal);
 		g_free(cov);
 
@@ -2543,10 +2737,7 @@ static void rebuild_pl_detail_page(void)
 
 		g_object_set_data_full(G_OBJECT(hdr), "pl-id-owned",
 				       pl_id_owned, g_free);
-		cov = playlists_cover_path(pl);
-		if (!cov && pl->tracks->len > 0)
-			cov = covers_get_path(g_ptr_array_index(pl->tracks, 0),
-					      NULL);
+		cov = resolve_playlist_display_cover(pl);
 		av = lumi_circle_avatar_new(cov, 54, &app.pal);
 		g_free(cov);
 		av_clk = gtk_gesture_click_new();
@@ -3008,10 +3199,25 @@ static void on_open_import_clicked(GtkWidget *w, gpointer u)
 				on_import_local_from_dlg, NULL);
 }
 
+static void on_wp_cropped(float cx, float cy, float cw, float ch, void *p)
+{
+	char *img = p;
+
+	if (!img || app.closing || !app.window)
+		return;
+	if (!settings_set_wallpaper_cropped(&app.cfg, img, cx, cy, cw, ch))
+		settings_set_wallpaper(&app.cfg, img);
+	settings_save(&app.cfg);
+	apply_theme_and_backdrop();
+	lumi_settings_window_refresh(&app.cfg, &app.pal);
+	set_status("已裁剪设置壁纸并提取 Monet 动态配色");
+}
+
 static void on_wp_chosen(GObject *src, GAsyncResult *res, gpointer u)
 {
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
 
+	(void)u;
 	g_object_unref(src);
 	if (!f || app.closing || !app.window) {
 		if (f)
@@ -3021,25 +3227,37 @@ static void on_wp_chosen(GObject *src, GAsyncResult *res, gpointer u)
 	{
 		char *p = g_file_get_path(f);
 
+		g_object_unref(f);
 		if (p) {
-			settings_set_wallpaper(&app.cfg, p);
-			settings_save(&app.cfg);
-			apply_theme_and_backdrop();
-			set_status("已设置壁纸并提取 Monet 动态配色");
-			g_free(p);
+			lumi_open_crop_dialog(
+				GTK_WINDOW(app.window), "调整壁纸位置与裁剪", p,
+				16.0f / 9.0f, false, on_wp_cropped, p, g_free);
 		}
 	}
-	g_object_unref(f);
 }
 
 static void cb_pick_wallpaper(GtkWindow *win, void *u)
 {
 	GtkFileDialog *fd;
 
+	(void)u;
 	if (app.closing || !app.window)
 		return;
 	fd = make_file_dialog("选择壁纸", "图片", img_suffixes);
 	gtk_file_dialog_open(fd, win, app.win_cancel, on_wp_chosen, NULL);
+}
+
+static void cb_crop_wallpaper(GtkWindow *win, void *u)
+{
+	char *copy;
+
+	(void)u;
+	if (app.closing || !app.window || !app.cfg.wallpaper ||
+	    !*app.cfg.wallpaper)
+		return;
+	copy = g_strdup(app.cfg.wallpaper);
+	lumi_open_crop_dialog(win, "调整当前壁纸裁剪", copy, 16.0f / 9.0f,
+			      false, on_wp_cropped, copy, g_free);
 }
 
 static void cb_clear_wallpaper(void *u)
@@ -3589,25 +3807,19 @@ static void cb_import_backup(GtkWindow *parent, void *u)
 
 static void on_update_check_done_cb(bool ok, bool has_update,
 				    const char *latest_ver,
+				    const char *release_title,
 				    const char *summary,
+				    const char *release_notes,
 				    const char *download_url, void *u)
 {
-	char detail[512];
-
 	(void)ok;
-	(void)latest_ver;
 	(void)u;
 	if (app.closing || !app.window)
 		return;
 	set_status(summary ? summary : "检查更新完成");
-	if (has_update)
-		g_snprintf(detail, sizeof(detail), "%s\n\n官方直链：%s",
-			   summary, download_url);
-	else
-		g_snprintf(detail, sizeof(detail), "%s", summary);
-	show_info_dialog(GTK_WINDOW(app.window),
-			 has_update ? "发现 LumiGTK 新版本" : "检查更新",
-			 detail);
+	lumi_open_update_dialog(GTK_WINDOW(app.window), has_update, latest_ver,
+				release_title, summary, release_notes,
+				download_url);
 }
 
 static void cb_check_update(void *u)
@@ -3624,6 +3836,7 @@ static void open_settings_dialog(void)
 	static const struct settings_callbacks cbs = {
 		.on_settings_changed = on_settings_changed_cb,
 		.on_pick_wallpaper = cb_pick_wallpaper,
+		.on_crop_wallpaper = cb_crop_wallpaper,
 		.on_clear_wallpaper = cb_clear_wallpaper,
 		.on_sleep_timer = cb_sleep_timer,
 		.on_bitrate_changed = cb_bitrate_changed,

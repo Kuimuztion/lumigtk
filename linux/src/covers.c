@@ -282,25 +282,15 @@ static void delete_cover_if_unused_locked(const char *file_name)
 	g_free(dir);
 }
 
-bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
-			     int max_dim, bool square_crop)
+static GdkPixbuf *load_pixbuf_bounded(const char *src_path, int max_dim)
 {
 	GdkPixbuf *raw;
-	GdkPixbuf *work = NULL;
-	GdkPixbuf *scaled = NULL;
 	char *fallback_jpg = NULL;
 	const char *load_path = src_path;
 	int iw = 0, ih = 0;
-	int w, h;
-	bool ok;
 
-	if (!src_path || !dst_path || max_dim < 16)
-		return false;
-	/*
-	 * 解码前先探查图片头尺寸，防御超高分辨率图片解压炸弹 OOM；
-	 * 若系统缺少 webp-pixbuf-loader 等导致 gdk-pixbuf 无法识别（如抖音 WebP 封面），
-	 * 仅在魔数确认为受支持图片后，使用受限白名单协议的 ffmpeg 单帧转为临时 JPEG。
-	 */
+	if (!src_path || max_dim < 16)
+		return NULL;
 	if (!gdk_pixbuf_get_file_info(load_path, &iw, &ih) ||
 	    iw <= 0 || ih <= 0) {
 		char *wdir;
@@ -308,7 +298,7 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 		char *err = NULL;
 
 		if (!is_safe_image_file(src_path))
-			return false;
+			return NULL;
 		wdir = tmp_work_dir();
 		fallback_jpg = g_strdup_printf("%s/cov_fb_%08x.jpg", wdir,
 					       g_random_int());
@@ -320,7 +310,7 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 				"-protocol_whitelist", "file",
 				"-y", "-i", src_path, "-an", "-sn",
 				"-frames:v", "1",
-				"-vf", "scale='min(1280,iw)':'min(1280,ih)':"
+				"-vf", "scale='min(1600,iw)':'min(1600,ih)':"
 				       "force_original_aspect_ratio=decrease",
 				"-q:v", "3", fallback_jpg, NULL,
 			};
@@ -332,7 +322,7 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 				g_free(err);
 				g_unlink(fallback_jpg);
 				g_free(fallback_jpg);
-				return false;
+				return NULL;
 			}
 			g_free(out);
 			g_free(err);
@@ -344,7 +334,7 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 			g_unlink(fallback_jpg);
 			g_free(fallback_jpg);
 		}
-		return false;
+		return NULL;
 	}
 	if (iw > max_dim * 4 || ih > max_dim * 4)
 		raw = gdk_pixbuf_new_from_file_at_scale(
@@ -355,6 +345,100 @@ bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
 		g_unlink(fallback_jpg);
 		g_free(fallback_jpg);
 	}
+	return raw;
+}
+
+bool covers_save_cropped_jpeg(const char *src_path, const char *dst_path,
+			      float cx, float cy, float cw, float ch,
+			      int max_dim)
+{
+	GdkPixbuf *raw;
+	GdkPixbuf *sub = NULL;
+	GdkPixbuf *scaled = NULL;
+	int w, h, rx, ry, rw, rh, longest;
+	bool ok;
+
+	if (!src_path || !dst_path || max_dim < 16)
+		return false;
+	raw = load_pixbuf_bounded(src_path, max_dim);
+	if (!raw)
+		return false;
+	w = gdk_pixbuf_get_width(raw);
+	h = gdk_pixbuf_get_height(raw);
+	if (w <= 0 || h <= 0) {
+		g_object_unref(raw);
+		return false;
+	}
+	if (cx < 0.0f)
+		cx = 0.0f;
+	if (cy < 0.0f)
+		cy = 0.0f;
+	if (cx > 0.99f)
+		cx = 0.99f;
+	if (cy > 0.99f)
+		cy = 0.99f;
+	if (cw <= 0.0f || cw > 1.0f - cx)
+		cw = 1.0f - cx;
+	if (ch <= 0.0f || ch > 1.0f - cy)
+		ch = 1.0f - cy;
+	rx = (int)(cx * (float)w + 0.5f);
+	ry = (int)(cy * (float)h + 0.5f);
+	rw = (int)(cw * (float)w + 0.5f);
+	rh = (int)(ch * (float)h + 0.5f);
+	if (rx < 0)
+		rx = 0;
+	if (ry < 0)
+		ry = 0;
+	if (rw < 1)
+		rw = 1;
+	if (rh < 1)
+		rh = 1;
+	if (rx + rw > w)
+		rw = w - rx;
+	if (ry + rh > h)
+		rh = h - ry;
+	if (rw < 1 || rh < 1) {
+		g_object_unref(raw);
+		return false;
+	}
+	sub = gdk_pixbuf_new_subpixbuf(raw, rx, ry, rw, rh);
+	longest = rw > rh ? rw : rh;
+	if (longest > max_dim) {
+		double ratio = (double)max_dim / (double)longest;
+		int nw = (int)(rw * ratio + 0.5);
+		int nh = (int)(rh * ratio + 0.5);
+
+		if (nw < 1)
+			nw = 1;
+		if (nh < 1)
+			nh = 1;
+		scaled = gdk_pixbuf_scale_simple(sub, nw, nh,
+						 GDK_INTERP_BILINEAR);
+	} else {
+		scaled = g_object_ref(sub);
+	}
+	ok = scaled && gdk_pixbuf_save(scaled, dst_path, "jpeg", NULL,
+				       "quality", "88", NULL);
+	if (scaled)
+		g_object_unref(scaled);
+	if (sub)
+		g_object_unref(sub);
+	g_object_unref(raw);
+	return ok;
+}
+
+bool covers_save_scaled_jpeg(const char *src_path, const char *dst_path,
+			     int max_dim, bool square_crop)
+{
+	GdkPixbuf *raw;
+	GdkPixbuf *work = NULL;
+	GdkPixbuf *scaled = NULL;
+	int w, h;
+	bool ok;
+
+	if (!src_path || !dst_path || max_dim < 16)
+		return false;
+	raw = load_pixbuf_bounded(src_path, max_dim);
 	if (!raw)
 		return false;
 	w = gdk_pixbuf_get_width(raw);
@@ -446,8 +530,9 @@ char *covers_get_path(const char *track_fname, bool *out_is_custom)
 	return res;
 }
 
-static bool store_cover(const char *track_fname, const char *src_image,
-			bool is_custom)
+static bool store_cover_cropped(const char *track_fname, const char *src_image,
+				bool is_custom, bool use_crop,
+				float cx, float cy, float cw, float ch)
 {
 	char *dir;
 	char *new_name;
@@ -481,9 +566,16 @@ static bool store_cover(const char *track_fname, const char *src_image,
 	char *tmp_name = g_strdup_printf(".cov_%08x.tmp", g_random_int());
 	char *tmp_path = g_build_filename(dir, tmp_name, NULL);
 	char *hex;
+	bool saved;
 
 	g_free(tmp_name);
-	if (!covers_save_scaled_jpeg(src_image, tmp_path, COVER_MAX_DIM, true)) {
+	if (use_crop)
+		saved = covers_save_cropped_jpeg(src_image, tmp_path,
+						 cx, cy, cw, ch, COVER_MAX_DIM);
+	else
+		saved = covers_save_scaled_jpeg(src_image, tmp_path,
+						COVER_MAX_DIM, true);
+	if (!saved) {
 		g_unlink(tmp_path);
 		g_free(tmp_path);
 		g_free(dir);
@@ -549,12 +641,21 @@ static bool store_cover(const char *track_fname, const char *src_image,
 
 bool covers_set_custom(const char *track_fname, const char *src_image)
 {
-	return store_cover(track_fname, src_image, true);
+	return store_cover_cropped(track_fname, src_image, true, false,
+				   0.0f, 0.0f, 1.0f, 1.0f);
+}
+
+bool covers_set_custom_cropped(const char *track_fname, const char *src_image,
+			       float cx, float cy, float cw, float ch)
+{
+	return store_cover_cropped(track_fname, src_image, true, true,
+				   cx, cy, cw, ch);
 }
 
 bool covers_set_auto(const char *track_fname, const char *src_image)
 {
-	return store_cover(track_fname, src_image, false);
+	return store_cover_cropped(track_fname, src_image, false, false,
+				   0.0f, 0.0f, 1.0f, 1.0f);
 }
 
 bool covers_clear_custom(const char *track_fname)

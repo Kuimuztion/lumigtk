@@ -19,8 +19,12 @@
 #include "meta.h"
 #include "sync.h"
 
-#define SYNC_PORT_BASE	38500
-#define SYNC_PORT_SPAN	500
+#define SYNC_PORT_BASE		38500
+#define SYNC_PORT_SPAN		500
+#define SYNC_MAX_FILE_BYTES	(256ULL * 1024ULL * 1024ULL)
+#define SYNC_PIN_LOCK_FAILS	5
+#define SYNC_PIN_STOP_FAILS	10
+#define SYNC_PIN_LOCK_US	(30LL * G_USEC_PER_SEC)
 
 struct pull_job {
 	char			host[128];
@@ -42,6 +46,23 @@ static GThread *srv_thread;
 static uint16_t srv_port;
 static char srv_ip[64];
 static char srv_pin[16];
+static int pin_fail_streak;
+static gint64 pin_lock_until_us;
+
+static void generate_secure_pin6(char out[16])
+{
+	uint32_t rnd = 0;
+	FILE *fp = fopen("/dev/urandom", "rb");
+	bool got = false;
+
+	if (fp) {
+		got = fread(&rnd, 1, sizeof(rnd), fp) == sizeof(rnd);
+		fclose(fp);
+	}
+	if (!got)
+		rnd = g_random_int();
+	g_snprintf(out, 16, "%06u", (unsigned int)(rnd % 1000000U));
+}
 
 static bool ct_eq_pin(const char *a, const char *b)
 {
@@ -129,7 +150,7 @@ static void send_http_text(int fd, int code, const char *status,
 		send_all_fd(fd, body, blen);
 }
 
-static void url_decode(const char *src, char *dst, size_t cap)
+static bool url_decode(const char *src, char *dst, size_t cap)
 {
 	size_t o = 0;
 
@@ -137,8 +158,13 @@ static void url_decode(const char *src, char *dst, size_t cap)
 		if (*src == '%' && isxdigit((unsigned char)src[1]) &&
 		    isxdigit((unsigned char)src[2])) {
 			char hx[3] = { src[1], src[2], '\0' };
+			long val = strtol(hx, NULL, 16);
 
-			dst[o++] = (char)strtol(hx, NULL, 16);
+			if (val == 0) {
+				dst[0] = '\0';
+				return false;
+			}
+			dst[o++] = (char)val;
 			src += 3;
 		} else if (*src == '+') {
 			dst[o++] = ' ';
@@ -148,6 +174,7 @@ static void url_decode(const char *src, char *dst, size_t cap)
 		}
 	}
 	dst[o] = '\0';
+	return true;
 }
 
 static void url_encode(const char *src, char *dst, size_t cap)
@@ -262,7 +289,10 @@ static void serve_file_fd(int fd, const char *cat, const char *enc_name)
 	uint8_t *io;
 	int hlen;
 
-	url_decode(enc_name, dec, sizeof(dec));
+	if (!url_decode(enc_name, dec, sizeof(dec))) {
+		send_http_text(fd, 400, "Bad Request", "text/plain", "bad");
+		return;
+	}
 	path = resolve_cat_file(cat, dec);
 	if (!path) {
 		send_http_text(fd, 400, "Bad Request", "text/plain", "bad");
@@ -297,46 +327,104 @@ static void serve_file_fd(int fd, const char *cat, const char *enc_name)
 	fclose(fp);
 }
 
+static void extract_pin_hdr(const char *req, char out[32])
+{
+	const char *p = req;
+
+	out[0] = '\0';
+	while (*p) {
+		const char *eol = strstr(p, "\r\n");
+		size_t len = eol ? (size_t)(eol - p) : strlen(p);
+
+		if (len == 0)
+			break;
+		if (len > 11 && g_ascii_strncasecmp(p, "X-Lumi-Pin:", 11) == 0) {
+			const char *v = p + 11;
+			size_t o = 0;
+
+			while (v < p + len && (*v == ' ' || *v == '\t'))
+				++v;
+			while (v < p + len && o + 1 < 32)
+				out[o++] = *v++;
+			while (o > 0 && (out[o - 1] == ' ' ||
+					 out[o - 1] == '\t'))
+				--o;
+			out[o] = '\0';
+			return;
+		}
+		if (!eol)
+			break;
+		p = eol + 2;
+	}
+}
+
 static void handle_client_fd(int cli)
 {
 	char req[4096];
-	ssize_t nr;
+	size_t total = 0;
 	char method[16];
 	char uri[1024];
-	const char *ph;
 	char got_pin[32] = { 0 };
+	char pin_copy[16] = { 0 };
+	gint64 now;
+	bool locked = false;
+	bool auto_stop = false;
 	struct timeval tv = { 5, 0 };
 
 	setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	nr = recv(cli, req, sizeof(req) - 1, 0);
-	if (nr <= 0)
+	while (total + 1 < sizeof(req)) {
+		ssize_t nr = recv(cli, req + total, sizeof(req) - 1 - total, 0);
+
+		if (nr <= 0)
+			break;
+		total += (size_t)nr;
+		req[total] = '\0';
+		if (strstr(req, "\r\n\r\n") != NULL)
+			break;
+	}
+	if (total == 0)
 		return;
-	req[nr] = '\0';
 	if (sscanf(req, "%15s %1023s", method, uri) != 2 ||
 	    strcmp(method, "GET") != 0) {
 		send_http_text(cli, 405, "Method Not Allowed", "text/plain",
 			       "GET only");
 		return;
 	}
-	ph = strstr(req, "X-Lumi-Pin:");
-	if (!ph)
-		ph = strstr(req, "x-lumi-pin:");
-	if (ph) {
-		size_t o = 0;
-
-		ph += 11;
-		while (*ph == ' ' || *ph == '\t')
-			++ph;
-		while (*ph && *ph != '\r' && *ph != '\n' &&
-		       o + 1 < sizeof(got_pin))
-			got_pin[o++] = *ph++;
-		got_pin[o] = '\0';
-	}
-	if (!ct_eq_pin(got_pin, srv_pin)) {
-		send_http_text(cli, 403, "Forbidden", "text/plain", "bad pin");
+	now = g_get_monotonic_time();
+	g_mutex_lock(&sync_lock);
+	if (pin_lock_until_us > now)
+		locked = true;
+	g_snprintf(pin_copy, sizeof(pin_copy), "%s", srv_pin);
+	g_mutex_unlock(&sync_lock);
+	if (locked) {
+		send_http_text(cli, 429, "Too Many Requests", "text/plain",
+			       "pin locked");
 		return;
 	}
+	extract_pin_hdr(req, got_pin);
+	if (!ct_eq_pin(got_pin, pin_copy)) {
+		g_mutex_lock(&sync_lock);
+		++pin_fail_streak;
+		if (pin_fail_streak >= SYNC_PIN_STOP_FAILS) {
+			g_atomic_int_set(&srv_run, 0);
+			srv_pin[0] = '\0';
+			auto_stop = true;
+		} else if (pin_fail_streak >= SYNC_PIN_LOCK_FAILS) {
+			pin_lock_until_us = g_get_monotonic_time() +
+					    SYNC_PIN_LOCK_US;
+		}
+		g_mutex_unlock(&sync_lock);
+		send_http_text(cli, 403, "Forbidden", "text/plain",
+			       auto_stop ? "service stopped" : "bad pin");
+		if (auto_stop && srv_fd >= 0)
+			shutdown(srv_fd, SHUT_RDWR);
+		return;
+	}
+	g_mutex_lock(&sync_lock);
+	pin_fail_streak = 0;
+	pin_lock_until_us = 0;
+	g_mutex_unlock(&sync_lock);
 	if (strcmp(uri, "/api/ping") == 0) {
 		send_http_text(cli, 200, "OK", "application/json",
 			       "{\"ok\":true,\"app\":\"lumigtk\",\"v\":1}");
@@ -434,8 +522,9 @@ bool sync_server_start(struct sync_server_info *out_info)
 		return false;
 	}
 	detect_lan_ip(srv_ip, sizeof(srv_ip));
-	g_snprintf(srv_pin, sizeof(srv_pin), "%06u",
-		   (unsigned int)g_random_int_range(0, 1000000));
+	generate_secure_pin6(srv_pin);
+	pin_fail_streak = 0;
+	pin_lock_until_us = 0;
 	srv_port = port;
 	srv_fd = fd;
 	g_atomic_int_set(&srv_run, 1);
@@ -555,23 +644,38 @@ static bool http_get_lan(const char *host, uint16_t port, const char *pin,
 
 	{
 		size_t flen = (size_t)((hbuf + hused) - bstart);
+		uint64_t written = 0;
 		char *chunk = g_malloc(16384);
 
 		if (flen > 0) {
-			if (fp)
-				fwrite(bstart, 1, flen, fp);
-			else
+			if (fp) {
+				if (flen > SYNC_MAX_FILE_BYTES ||
+				    fwrite(bstart, 1, flen, fp) != flen) {
+					g_free(chunk);
+					goto cleanup;
+				}
+				written += flen;
+			} else {
 				g_string_append_len(mem, bstart, (gssize)flen);
+			}
 		}
 		for (;;) {
 			ssize_t nr = recv(fd, chunk, 16384, 0);
 
 			if (nr <= 0)
 				break;
-			if (fp)
-				fwrite(chunk, 1, (size_t)nr, fp);
-			else if (mem->len + (size_t)nr < 4U * 1024U * 1024U)
+			if (fp) {
+				if (written + (uint64_t)nr >
+				    SYNC_MAX_FILE_BYTES ||
+				    fwrite(chunk, 1, (size_t)nr, fp) !=
+				    (size_t)nr) {
+					g_free(chunk);
+					goto cleanup;
+				}
+				written += (uint64_t)nr;
+			} else if (mem->len + (size_t)nr < 4U * 1024U * 1024U) {
 				g_string_append_len(mem, chunk, nr);
+			}
 		}
 		g_free(chunk);
 	}

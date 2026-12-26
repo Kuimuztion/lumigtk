@@ -45,6 +45,8 @@ void settings_save(const struct app_settings *s);
 void settings_free(struct app_settings *s);
 
 void settings_set_wallpaper(struct app_settings *s, const char *path);
+bool settings_set_wallpaper_cropped(struct app_settings *s, const char *src,
+				    float cx, float cy, float cw, float ch);
 void settings_clear_wallpaper(struct app_settings *s);
 
 /* 曲目自定义排序（~/.config/lumigtk/track_order.txt） */
