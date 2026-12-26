@@ -40,6 +40,7 @@ struct win_settings_callbacks {
 	void	(*on_audio_reactive_changed)(bool enabled, void *ctx);
 	void	(*on_crossfade_changed)(int ms, void *ctx);
 	void	(*on_desktop_lyrics_changed)(bool enabled, void *ctx);
+	void	(*on_desktop_lyrics_lock_changed)(bool locked, void *ctx);
 	void	(*on_toggle_mini_mode)(void *ctx);
 	void	(*on_open_stats)(void *ctx);
 	void	(*on_open_lan_sync)(void *ctx);

@@ -67,6 +67,7 @@
 #define IDM_TRAY_PREV		4003
 #define IDM_TRAY_NEXT		4004
 #define IDM_TRAY_FLRC		4006
+#define IDM_TRAY_FLRC_LOCK	4008
 #define IDM_TRAY_MINI		4007
 #define IDM_TRAY_EXIT		4005
 #define HK_TOGGLE		5001
@@ -3303,6 +3304,17 @@ static void on_crossfade_changed_cb(int ms, void *ctx)
 	}
 }
 
+static void on_desktop_lyrics_lock_changed_cb(bool locked, void *ctx)
+{
+	(void)ctx;
+	g_app.cfg.desktop_lyrics_locked = locked;
+	win_settings_save(&g_app.cfg);
+	win_float_lrc_set_locked(locked);
+	refresh_settings_snapshot();
+	set_status(locked ? L"桌面歌词已锁定（左键穿透，右键可随时解锁）"
+			  : L"桌面歌词已解锁，可自由拖动");
+}
+
 static void on_desktop_lyrics_changed_cb(bool enabled, void *ctx)
 {
 	(void)ctx;
@@ -3312,7 +3324,8 @@ static void on_desktop_lyrics_changed_cb(bool enabled, void *ctx)
 			   g_app.cfg.desktop_lyrics_locked);
 	if (enabled)
 		sync_float_lyrics_now();
-	set_status(enabled ? L"已开启桌面悬浮歌词条（右键可锁定穿透）"
+	refresh_settings_snapshot();
+	set_status(enabled ? L"已开启桌面悬浮歌词条（右键可锁定或解锁）"
 			   : L"已隐藏桌面悬浮歌词条");
 }
 
@@ -3340,6 +3353,7 @@ static void open_settings_window(void)
 	cbs.on_audio_reactive_changed = on_audio_reactive_changed_cb;
 	cbs.on_crossfade_changed = on_crossfade_changed_cb;
 	cbs.on_desktop_lyrics_changed = on_desktop_lyrics_changed_cb;
+	cbs.on_desktop_lyrics_lock_changed = on_desktop_lyrics_lock_changed_cb;
 	cbs.on_toggle_mini_mode = on_toggle_mini_cb;
 	cbs.on_open_stats = on_open_stats_cb;
 	cbs.on_open_lan_sync = on_open_lan_sync_cb;
@@ -7266,6 +7280,9 @@ static void show_tray_context_menu(void)
 	AppendMenuW(menu, MF_STRING, IDM_TRAY_FLRC,
 		    g_app.cfg.desktop_lyrics ? L"隐藏桌面歌词"
 					     : L"显示桌面歌词");
+	AppendMenuW(menu, MF_STRING, IDM_TRAY_FLRC_LOCK,
+		    g_app.cfg.desktop_lyrics_locked ? L"解锁桌面歌词拖动"
+						    : L"锁定桌面歌词（穿透）");
 	AppendMenuW(menu, MF_STRING, IDM_TRAY_MINI,
 		    g_app.mini_mode ? L"还原标准窗口" : L"切换迷你模式");
 	AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
@@ -7880,6 +7897,10 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			on_desktop_lyrics_changed_cb(!g_app.cfg.desktop_lyrics,
 						     NULL);
 			return 0;
+		case IDM_TRAY_FLRC_LOCK:
+			on_desktop_lyrics_lock_changed_cb(
+				!g_app.cfg.desktop_lyrics_locked, NULL);
+			return 0;
 		case IDM_TRAY_MINI:
 			do_toggle_mini_mode();
 			return 0;
@@ -8097,14 +8118,8 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 	}
 	case WM_APP_FLOAT_LRC_CMD:
 		if ((enum win_float_lrc_cmd)wp == WIN_FLRC_TOGGLE_LOCK) {
-			g_app.cfg.desktop_lyrics_locked =
-				!g_app.cfg.desktop_lyrics_locked;
-			win_settings_save(&g_app.cfg);
-			win_float_lrc_set_locked(
-				g_app.cfg.desktop_lyrics_locked);
-			set_status(g_app.cfg.desktop_lyrics_locked
-				   ? L"桌面歌词已锁定（鼠标穿透）"
-				   : L"桌面歌词已解锁拖动");
+			on_desktop_lyrics_lock_changed_cb(
+				!g_app.cfg.desktop_lyrics_locked, NULL);
 		} else if ((enum win_float_lrc_cmd)wp == WIN_FLRC_HIDE) {
 			on_desktop_lyrics_changed_cb(false, NULL);
 		}

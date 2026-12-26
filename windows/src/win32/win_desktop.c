@@ -26,11 +26,12 @@
 #include "win_desktop.h"
 #include "win_messages.h"
 
-#define FLRC_CLASS	L"LumiGTKFloatLyricsWnd"
-#define FLRC_DIP_W	820
-#define FLRC_DIP_H	96
-#define IDM_FLRC_LOCK	40101
-#define IDM_FLRC_HIDE	40102
+#define FLRC_CLASS		L"LumiGTKFloatLyricsWnd"
+#define FLRC_DIP_W		820
+#define FLRC_DIP_H		96
+#define IDM_FLRC_LOCK		40101
+#define IDM_FLRC_HIDE		40102
+#define WM_APP_FLRC_MENU	(WM_APP + 190)
 
 static HWND g_flrc_hwnd;
 static HWND g_flrc_owner;
@@ -38,6 +39,9 @@ static bool g_flrc_visible;
 static bool g_flrc_locked;
 static bool g_flrc_class_reg;
 static bool g_flrc_dragging;
+static bool g_flrc_menu_open;
+static bool g_hook_rdown_in_flrc;
+static HHOOK g_flrc_hook;
 static POINT g_drag_cursor_start;
 static POINT g_drag_wnd_start;
 
@@ -374,22 +378,72 @@ static void paint_layered(void)
 	ReleaseDC(NULL, scr);
 }
 
-static void show_context_menu(HWND hwnd)
+static LRESULT CALLBACK flrc_mouse_ll_proc(int code, WPARAM wp, LPARAM lp)
+{
+	if (code == HC_ACTION &&
+	    (wp == WM_RBUTTONDOWN || wp == WM_RBUTTONUP) &&
+	    g_flrc_hwnd && g_flrc_visible && g_flrc_locked &&
+	    !g_flrc_menu_open) {
+		const MSLLHOOKSTRUCT *ms = (const MSLLHOOKSTRUCT *)lp;
+		RECT rc;
+
+		if (ms && GetWindowRect(g_flrc_hwnd, &rc) &&
+		    PtInRect(&rc, ms->pt)) {
+			if (wp == WM_RBUTTONDOWN) {
+				g_hook_rdown_in_flrc = true;
+				return 1;
+			}
+			g_hook_rdown_in_flrc = false;
+			PostMessageW(g_flrc_hwnd, WM_APP_FLRC_MENU,
+				     (WPARAM)ms->pt.x, (LPARAM)ms->pt.y);
+			return 1;
+		}
+		if (wp == WM_RBUTTONUP && g_hook_rdown_in_flrc)
+			g_hook_rdown_in_flrc = false;
+	}
+	return CallNextHookEx(g_flrc_hook, code, wp, lp);
+}
+
+static void sync_lock_mouse_hook(void)
+{
+	bool need = g_flrc_visible && g_flrc_locked && g_flrc_hwnd != NULL;
+
+	if (need && !g_flrc_hook) {
+		g_flrc_hook = SetWindowsHookExW(WH_MOUSE_LL,
+						flrc_mouse_ll_proc,
+						GetModuleHandleW(NULL), 0);
+	} else if (!need && g_flrc_hook) {
+		UnhookWindowsHookEx(g_flrc_hook);
+		g_flrc_hook = NULL;
+		g_hook_rdown_in_flrc = false;
+	}
+}
+
+static void show_context_menu(HWND hwnd, const POINT *opt_pt)
 {
 	POINT pt;
-	HMENU hm = CreatePopupMenu();
+	HMENU hm;
 
+	if (g_flrc_menu_open)
+		return;
+	hm = CreatePopupMenu();
 	if (!hm)
 		return;
-	GetCursorPos(&pt);
+	if (opt_pt)
+		pt = *opt_pt;
+	else
+		GetCursorPos(&pt);
 	AppendMenuW(hm, MF_STRING, IDM_FLRC_LOCK,
 		    g_flrc_locked ? L"解锁鼠标拖动" : L"锁定歌词（鼠标穿透）");
 	AppendMenuW(hm, MF_STRING, IDM_FLRC_HIDE, L"隐藏桌面悬浮歌词");
+	g_flrc_menu_open = true;
+	SetForegroundWindow(hwnd);
 	{
 		UINT cmd = (UINT)TrackPopupMenu(
 			hm, TPM_RETURNCMD | TPM_RIGHTBUTTON,
 			pt.x, pt.y, 0, hwnd, NULL);
 
+		PostMessageW(hwnd, WM_NULL, 0, 0);
 		if (cmd == IDM_FLRC_LOCK && g_flrc_owner)
 			PostMessageW(g_flrc_owner, WM_APP_FLOAT_LRC_CMD,
 				     WIN_FLRC_TOGGLE_LOCK, 0);
@@ -397,6 +451,7 @@ static void show_context_menu(HWND hwnd)
 			PostMessageW(g_flrc_owner, WM_APP_FLOAT_LRC_CMD,
 				     WIN_FLRC_HIDE, 0);
 	}
+	g_flrc_menu_open = false;
 	DestroyMenu(hm);
 }
 
@@ -464,8 +519,14 @@ static LRESULT CALLBACK flrc_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		return 0;
 	case WM_RBUTTONUP:
 	case WM_NCRBUTTONUP:
-		show_context_menu(hwnd);
+		show_context_menu(hwnd, NULL);
 		return 0;
+	case WM_APP_FLRC_MENU: {
+		POINT pt = { (LONG)(intptr_t)wp, (LONG)(intptr_t)lp };
+
+		show_context_menu(hwnd, &pt);
+		return 0;
+	}
 	case WM_DPICHANGED:
 		if (g_flrc_visible)
 			paint_layered();
@@ -525,6 +586,7 @@ void win_float_lrc_show(HWND owner, bool show, bool locked)
 			g_flrc_dragging = false;
 			ReleaseCapture();
 		}
+		sync_lock_mouse_hook();
 		if (g_flrc_hwnd)
 			ShowWindow(g_flrc_hwnd, SW_HIDE);
 		return;
@@ -537,6 +599,7 @@ void win_float_lrc_show(HWND owner, bool show, bool locked)
 	SetWindowPos(g_flrc_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
 		     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
 		     SWP_SHOWWINDOW);
+	sync_lock_mouse_hook();
 	paint_layered();
 }
 
@@ -557,6 +620,7 @@ void win_float_lrc_set_locked(bool locked)
 	else
 		ex &= ~WS_EX_TRANSPARENT;
 	SetWindowLongPtrW(g_flrc_hwnd, GWL_EXSTYLE, ex);
+	sync_lock_mouse_hook();
 	if (g_flrc_visible)
 		paint_layered();
 }
@@ -601,6 +665,7 @@ void win_float_lrc_shutdown(void)
 {
 	g_flrc_visible = false;
 	g_flrc_dragging = false;
+	sync_lock_mouse_hook();
 	release_d2d_resources();
 	if (g_flrc_hwnd) {
 		DestroyWindow(g_flrc_hwnd);

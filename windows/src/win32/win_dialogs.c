@@ -1344,6 +1344,7 @@ enum settings_hit {
 	SHIT_UPDATE_YTDL,
 	SHIT_AUDIO_REACTIVE,
 	SHIT_DESKTOP_LYRICS,
+	SHIT_DESKTOP_LYRICS_LOCK,
 	SHIT_REPLAY_GAIN,
 	SHIT_CROSSFADE,
 	SHIT_OPEN_STATS,
@@ -1395,6 +1396,7 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_vinyl_spin;
 	D2D1_RECT_F	rc_audio_reactive;
 	D2D1_RECT_F	rc_desktop_lyrics;
+	D2D1_RECT_F	rc_desktop_lyrics_lock;
 	D2D1_RECT_F	rc_ring_seg;
 
 	D2D1_RECT_F	rc_card_play;
@@ -1502,15 +1504,17 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	y += 282.0f + 12.0f;
 
 	/* 卡片 2：全屏播放页与动效 */
-	s->rc_card_nowplay = win_d2d_rect(pad, y, cw, 280.0f);
+	s->rc_card_nowplay = win_d2d_rect(pad, y, cw, 328.0f);
 	s->rc_np_blur = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
 	s->rc_vinyl_spin = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
 	s->rc_audio_reactive = win_d2d_rect(rx - 52.0f, y + 132.0f,
 					    52.0f, 32.0f);
 	s->rc_desktop_lyrics = win_d2d_rect(rx - 52.0f, y + 180.0f,
 					    52.0f, 32.0f);
-	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 228.0f, 204.0f, 34.0f);
-	y += 280.0f + 12.0f;
+	s->rc_desktop_lyrics_lock = win_d2d_rect(rx - 52.0f, y + 228.0f,
+						 52.0f, 32.0f);
+	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 276.0f, 204.0f, 34.0f);
+	y += 328.0f + 12.0f;
 
 	/* 卡片 3：播放体验与系统集成（倍速切换已移至全屏播放页） */
 	s->rc_card_play = win_d2d_rect(pad, y, cw, 456.0f);
@@ -1801,7 +1805,7 @@ static void swin_paint(struct settings_win_state *s)
 				   240.0f, 20.0f),
 		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
 	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
-		      L"独立透明置顶双语歌词条，右键可锁定鼠标穿透",
+		      L"独立纯透明无阴影双语歌词，右键可锁定或解锁",
 		      win_d2d_rect(tx, s->rc_desktop_lyrics.top - sy + 18.0f,
 				   310.0f, 18.0f),
 		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -1809,6 +1813,20 @@ static void swin_paint(struct settings_win_state *s)
 			   shift_rect(s->rc_desktop_lyrics, -sy),
 			   s->cfg->desktop_lyrics,
 			   s->hover == SHIT_DESKTOP_LYRICS, &pal);
+
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"锁定桌面歌词（穿透）",
+		      win_d2d_rect(tx, s->rc_desktop_lyrics_lock.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"左键穿透不遮挡操作，右键歌词或在此随时解锁拖动",
+		      win_d2d_rect(tx, s->rc_desktop_lyrics_lock.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_desktop_lyrics_lock, -sy),
+			   s->cfg->desktop_lyrics_locked,
+			   s->hover == SHIT_DESKTOP_LYRICS_LOCK, &pal);
 
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"外圈进度环风格",
 		      win_d2d_rect(tx, s->rc_ring_seg.top - sy, 140.0f, 34.0f),
@@ -2126,6 +2144,8 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_AUDIO_REACTIVE;
 	if (win_pt_in_rect(x, cy, s->rc_desktop_lyrics))
 		return SHIT_DESKTOP_LYRICS;
+	if (win_pt_in_rect(x, cy, s->rc_desktop_lyrics_lock))
+		return SHIT_DESKTOP_LYRICS_LOCK;
 	if (win_pt_in_rect(x, cy, s->rc_ring_seg)) {
 		float mx = (s->rc_ring_seg.left + s->rc_ring_seg.right) * 0.5f;
 
@@ -2396,6 +2416,12 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 		if (s->cbs.on_desktop_lyrics_changed)
 			s->cbs.on_desktop_lyrics_changed(s->cfg->desktop_lyrics,
 							 s->cbs.ctx);
+		break;
+	case SHIT_DESKTOP_LYRICS_LOCK:
+		s->cfg->desktop_lyrics_locked = !s->cfg->desktop_lyrics_locked;
+		if (s->cbs.on_desktop_lyrics_lock_changed)
+			s->cbs.on_desktop_lyrics_lock_changed(
+				s->cfg->desktop_lyrics_locked, s->cbs.ctx);
 		break;
 	case SHIT_REPLAY_GAIN:
 		s->cfg->replay_gain = !s->cfg->replay_gain;
