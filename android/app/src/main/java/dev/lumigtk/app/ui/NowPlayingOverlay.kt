@@ -60,6 +60,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -555,7 +556,8 @@ private fun CenteredLyricsView(
         }
         val listState = rememberLazyListState()
         var manualUntilMs by remember(lines) { mutableLongStateOf(0L) }
-        val scrollGuard = remember {
+        var resumeTick by remember(lines) { mutableIntStateOf(0) }
+        val scrollGuard = remember(lines) {
                 object : NestedScrollConnection {
                         override fun onPreScroll(
                                 available: Offset,
@@ -571,7 +573,15 @@ private fun CenteredLyricsView(
                 }
         }
 
-        LaunchedEffect(activeIdx) {
+        LaunchedEffect(manualUntilMs) {
+                val waitMs = manualUntilMs - SystemClock.elapsedRealtime()
+                if (waitMs > 0L) {
+                        kotlinx.coroutines.delay(waitMs + 40L)
+                        resumeTick++
+                }
+        }
+
+        LaunchedEffect(activeIdx, resumeTick) {
                 if (activeIdx >= 0 && activeIdx < lines.size &&
                         SystemClock.elapsedRealtime() >= manualUntilMs
                 ) {

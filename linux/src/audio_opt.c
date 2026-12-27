@@ -484,11 +484,17 @@ static gpointer opt_worker(gpointer p)
 				g_free(src);
 				continue;
 			}
-			if (is_playing_now(src)) {
-				++sum.skipped_busy;
+			g_mutex_lock(&opt_lock);
+			stop_now = opt_stop_req;
+			g_mutex_unlock(&opt_lock);
+			if (stop_now || is_playing_now(src)) {
+				if (!stop_now)
+					++sum.skipped_busy;
 				g_unlink(tmp);
 				g_free(tmp);
 				g_free(src);
+				if (stop_now)
+					break;
 				continue;
 			}
 			/* 替换前校验源文件未被用户删除或修改，防复活已删曲目 */
@@ -619,5 +625,6 @@ void audio_opt_request_stop(void)
 {
 	g_mutex_lock(&opt_lock);
 	opt_stop_req = true;
+	opt_rescan_req = false;
 	g_mutex_unlock(&opt_lock);
 }

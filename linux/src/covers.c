@@ -186,6 +186,89 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 	g_free(dir);
 }
 
+void covers_reload_cache(void)
+{
+	g_mutex_lock(&cover_lock);
+	if (cover_cache) {
+		g_hash_table_unref(cover_cache);
+		cover_cache = NULL;
+	}
+	g_mutex_unlock(&cover_lock);
+}
+
+static void ensure_loaded_locked(void);
+
+int covers_merge_tsv(const char *tsv_utf8)
+{
+	char *dir;
+	gchar **lines;
+	guint i;
+	int added = 0;
+	bool dirty = false;
+
+	if (!tsv_utf8 || !*tsv_utf8)
+		return 0;
+	if ((unsigned char)tsv_utf8[0] == 0xEF &&
+	    (unsigned char)tsv_utf8[1] == 0xBB &&
+	    (unsigned char)tsv_utf8[2] == 0xBF)
+		tsv_utf8 += 3;
+	dir = covers_dir();
+	lines = g_strsplit(tsv_utf8, "\n", -1);
+	g_mutex_lock(&cover_lock);
+	ensure_loaded_locked();
+	for (i = 0; lines[i]; ++i) {
+		gchar **cols;
+		struct cover_rec *r;
+		bool changed = false;
+
+		g_strchomp(lines[i]);
+		if (!lines[i][0] || lines[i][0] == '#')
+			continue;
+		cols = g_strsplit(lines[i], "\t", 3);
+		if (g_strv_length(cols) >= 3 && is_safe_basename(cols[0])) {
+			r = g_hash_table_lookup(cover_cache, cols[0]);
+			if (!r) {
+				r = g_new0(struct cover_rec, 1);
+				g_hash_table_insert(cover_cache,
+						    g_strdup(cols[0]), r);
+			}
+			if (is_safe_basename(cols[1]) &&
+			    (!r->auto_file || !*r->auto_file)) {
+				char *p = g_build_filename(dir, cols[1], NULL);
+
+				if (g_file_test(p, G_FILE_TEST_IS_REGULAR)) {
+					g_free(r->auto_file);
+					r->auto_file = g_strdup(cols[1]);
+					changed = true;
+				}
+				g_free(p);
+			}
+			if (is_safe_basename(cols[2]) &&
+			    (!r->custom_file || !*r->custom_file)) {
+				char *p = g_build_filename(dir, cols[2], NULL);
+
+				if (g_file_test(p, G_FILE_TEST_IS_REGULAR)) {
+					g_free(r->custom_file);
+					r->custom_file = g_strdup(cols[2]);
+					changed = true;
+				}
+				g_free(p);
+			}
+			if (changed) {
+				dirty = true;
+				++added;
+			}
+		}
+		g_strfreev(cols);
+	}
+	if (dirty)
+		save_index_locked();
+	g_mutex_unlock(&cover_lock);
+	g_strfreev(lines);
+	g_free(dir);
+	return added;
+}
+
 static void ensure_loaded_locked(void)
 {
 	char *p;

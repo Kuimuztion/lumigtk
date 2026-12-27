@@ -822,6 +822,66 @@ class CoverStore(private val context: Context) {
                 }
         }
 
+        fun reloadCache() {
+                synchronized(lock) {
+                        loaded = false
+                        entries.clear()
+                }
+        }
+
+        fun exportCoversTsv(): String {
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        val sb = StringBuilder("# lumigtk-covers v1\n")
+                        for ((track, e) in entries) {
+                                if (e.autoFile.isNotEmpty() || e.customFile.isNotEmpty()) {
+                                        sb.append(track).append('\t')
+                                                .append(e.autoFile).append('\t')
+                                                .append(e.customFile).append('\n')
+                                }
+                        }
+                        return sb.toString()
+                }
+        }
+
+        fun mergeCoversTsv(tsv: String): Int {
+                if (tsv.isBlank()) return 0
+                val dir = coversDir()
+                var added = 0
+                synchronized(lock) {
+                        ensureLoadedLocked()
+                        tsv.removePrefix("\uFEFF").lineSequence().forEach { raw ->
+                                val line = raw.trimEnd('\r', '\n')
+                                if (line.isBlank() || line.startsWith("#")) return@forEach
+                                val cols = line.split('\t')
+                                if (cols.size < 3) return@forEach
+                                val track = cols[0].trim()
+                                val autoF = cols[1].trim()
+                                val cusF = cols[2].trim()
+                                if (!SafeFileOps.isSafeBaseName(track)) return@forEach
+                                val entry = entries.getOrPut(track) { CoverEntry() }
+                                var changed = false
+                                if (entry.autoFile.isEmpty() &&
+                                        SafeFileOps.isSafeBaseName(autoF) &&
+                                        SafeFileOps.safeChildFile(dir, autoF)?.isFile == true
+                                ) {
+                                        entry.autoFile = autoF
+                                        changed = true
+                                }
+                                if (entry.customFile.isEmpty() &&
+                                        SafeFileOps.isSafeBaseName(cusF) &&
+                                        SafeFileOps.safeChildFile(dir, cusF)?.isFile == true
+                                ) {
+                                        entry.customFile = cusF
+                                        changed = true
+                                }
+                                if (changed) added++
+                        }
+                        if (added > 0) saveIndexLocked()
+                }
+                return added
+        }
+
         companion object {
                 private const val COVER_MAX_DIM = 640
         }

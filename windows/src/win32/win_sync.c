@@ -436,7 +436,7 @@ static char *build_manifest_json(void)
 		str_append(&buf, &len, &cap, "[]");
 
 	str_append(&buf, &len, &cap,
-		   ",\"meta\":[\"tags.tsv\",\"playlists.tsv\",\"favorites.tsv\"]}");
+		   ",\"meta\":[\"tags.tsv\",\"playlists.tsv\",\"favorites.tsv\",\"covers.tsv\"]}");
 	return buf;
 }
 
@@ -496,7 +496,8 @@ static bool resolve_cat_file(const char *cat, const wchar_t *wname,
 	if (strcmp(cat, "meta") == 0) {
 		if (_wcsicmp(wname, L"tags.tsv") != 0 &&
 		    _wcsicmp(wname, L"playlists.tsv") != 0 &&
-		    _wcsicmp(wname, L"favorites.tsv") != 0)
+		    _wcsicmp(wname, L"favorites.tsv") != 0 &&
+		    _wcsicmp(wname, L"covers.tsv") != 0)
 			return false;
 		return win_config_dir(dir, WIN_PATH_CAP) &&
 		       win_swprintf(out, cap, L"%ls\\%ls", dir, wname) > 0;
@@ -1781,6 +1782,16 @@ static DWORD WINAPI pull_worker(LPVOID arg)
 			    "/api/file?cat=meta&name=playlists.tsv",
 			    NULL, false, &pl_tsv) && pl_tsv)
 			pl_added = merge_remote_playlists_tsv(pl_tsv);
+		{
+			char *cov_tsv = NULL;
+
+			if (http_get_to_file_or_mem(
+				    job->host, job->port, job->pin,
+				    "/api/file?cat=meta&name=covers.tsv",
+				    NULL, false, &cov_tsv) && cov_tsv)
+				win_covers_merge_tsv(cov_tsv);
+			free(cov_tsv);
+		}
 		res->ok = true;
 		win_swprintf(res->message, 256,
 			     L"局域网同步完成：+%d 曲目、+%d 封面、+%d 歌词、+%d 收藏、+%d 歌单条目",

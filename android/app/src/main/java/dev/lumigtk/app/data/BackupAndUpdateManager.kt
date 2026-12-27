@@ -89,17 +89,48 @@ class BackupAndUpdateManager(
 
         fun exportToStream(os: OutputStream, includeAudio: Boolean): Int {
                 val entries = ArrayList<Pair<String, File>>()
+                val synthetic = ArrayList<Pair<String, ByteArray>>()
                 val metaNames = listOf(
                         "tags.tsv", "stats.tsv", "replaygain.tsv",
                         "playlists.json", "favorites.json", "home_covers.json",
-                        "track_sources.json",
+                        "track_sources.json", "covers_index.json",
                 )
+                var totalBytes = 0L
                 for (mn in metaNames) {
                         val f = File(context.filesDir, mn)
-                        if (f.isFile && f.length() <= MAX_ENTRY_BYTES) {
+                        if (f.isFile) {
                                 entries.add("meta/$mn" to f)
                         }
                 }
+                // 同时导出桌面端直接可读的 TSV 元数据，实现三端双向互通
+                val pStore = PlaylistStore(context)
+                val favTsv = buildString {
+                        append("# lumigtk-favorites v1\n")
+                        pStore.loadFavorites().forEach { append(it).append('\n') }
+                }.toByteArray(Charsets.UTF_8)
+                val plTsv = buildString {
+                        append("# lumigtk-playlists v1\n")
+                        pStore.loadPlaylists().forEach { pl ->
+                                val cleanName = pl.name.replace('\t', ' ').replace('\n', ' ')
+                                val cov = when {
+                                        pl.coverPath == ":none" -> ":none"
+                                        pl.coverPath.isNotEmpty() -> File(pl.coverPath).name
+                                        else -> ""
+                                }
+                                append("P\t").append(pl.id).append('\t')
+                                        .append(cleanName).append('\t')
+                                        .append(cov).append('\n')
+                                pl.trackNames.forEach { tr ->
+                                        append("T\t").append(pl.id).append('\t')
+                                                .append(tr).append('\n')
+                                }
+                        }
+                }.toByteArray(Charsets.UTF_8)
+                val covTsv = coverStore.exportCoversTsv().toByteArray(Charsets.UTF_8)
+                synthetic.add("meta/favorites.tsv" to favTsv)
+                synthetic.add("meta/playlists.tsv" to plTsv)
+                synthetic.add("meta/covers.tsv" to covTsv)
+
                 collectDir(entries, coverStore.coversDir(), "covers", false)
                 collectDir(entries, playlistsDir(), "playlists", false)
                 collectDir(entries, lyricsManager.lyricsDir(), "lyrics", false)
@@ -107,18 +138,44 @@ class BackupAndUpdateManager(
                         collectDir(entries, library.audioDir(), "audio", true)
                 }
 
+                // 统一导出预检：严禁静默跳过生成不完整备份包
+                val totalCount = entries.size + synthetic.size
+                if (totalCount > MAX_ENTRIES) {
+                        throw IllegalStateException("导出失败：文件数量超过上限（$MAX_ENTRIES 个）")
+                }
+                for ((rel, f) in entries) {
+                        val sz = f.length()
+                        if (sz > MAX_ENTRY_BYTES) {
+                                throw IllegalStateException("导出失败：${f.name} 超过单文件上限（256 MiB）")
+                        }
+                        if (rel.startsWith("audio/") && sz == 0L) {
+                                throw IllegalStateException("导出失败：检测到零字节音频 ${f.name}")
+                        }
+                        if (totalBytes > MAX_TOTAL_BYTES - sz) {
+                                throw IllegalStateException("导出失败：总大小超过安全上限（4 GiB），请改用轻量备份")
+                        }
+                        totalBytes += sz
+                }
+                for ((_, bytes) in synthetic) {
+                        val sz = bytes.size.toLong()
+                        if (sz > MAX_ENTRY_BYTES || totalBytes > MAX_TOTAL_BYTES - sz) {
+                                throw IllegalStateException("导出失败：元数据体积超出安全上限")
+                        }
+                        totalBytes += sz
+                }
+
                 val dos = DataOutputStream(BufferedOutputStream(os, 65536))
                 dos.write(BAK_MAGIC)
-                dos.writeInt(entries.size)
+                dos.writeInt(totalCount)
                 val buf = ByteArray(65536)
                 for ((rel, file) in entries) {
                         val pb = rel.toByteArray(Charsets.UTF_8)
-                        dos.writeShort(pb.size)
-                        dos.write(pb)
                         val sz = file.length()
-                        dos.writeLong(sz)
                         var rem = sz
                         file.inputStream().use { fis ->
+                                dos.writeShort(pb.size)
+                                dos.write(pb)
+                                dos.writeLong(sz)
                                 while (rem > 0L) {
                                         val want = minOf(rem, buf.size.toLong()).toInt()
                                         val n = fis.read(buf, 0, want)
@@ -132,10 +189,24 @@ class BackupAndUpdateManager(
                                 throw IllegalStateException("导出期间源文件发生变化，请重试")
                         }
                 }
+                for ((rel, bytes) in synthetic) {
+                        val pb = rel.toByteArray(Charsets.UTF_8)
+                        dos.writeShort(pb.size)
+                        dos.write(pb)
+                        dos.writeLong(bytes.size.toLong())
+                        dos.write(bytes)
+                }
                 dos.write(BAK_EOF)
                 dos.flush()
-                return entries.size
+                return totalCount
         }
+
+        private data class StagedBakEntry(
+                val stageFile: File,
+                val dstFile: File,
+                var undoFile: File? = null,
+                var hadPrev: Boolean = false,
+        )
 
         fun importFromStream(ins: InputStream): Int {
                 val dis = DataInputStream(BufferedInputStream(ins, 65536))
@@ -148,31 +219,41 @@ class BackupAndUpdateManager(
                 if (count < 0 || count > MAX_ENTRIES) {
                         throw IllegalArgumentException("备份文件条目数量异常")
                 }
+                val stageDir = File(context.cacheDir, "bak_stage_${java.util.UUID.randomUUID()}")
+                if (!stageDir.mkdirs()) {
+                        throw IllegalStateException("无法创建临时校验目录")
+                }
+                val staged = ArrayList<StagedBakEntry>()
+                var pendingFavTsv: String? = null
+                var pendingPlTsv: String? = null
+                var pendingCovTsv: String? = null
                 val buf = ByteArray(65536)
-                var restored = 0
                 var totalBytes = 0L
-                for (i in 0 until count) {
-                        val plen = dis.readUnsignedShort()
-                        if (plen == 0 || plen > 512) {
-                                throw IllegalArgumentException("备份路径字段损坏")
-                        }
-                        val pb = ByteArray(plen)
-                        dis.readFully(pb)
-                        val rel = String(pb, Charsets.UTF_8)
-                        val dlen = dis.readLong()
-                        if (dlen < 0L || dlen > MAX_ENTRY_BYTES ||
-                                totalBytes + dlen > MAX_TOTAL_BYTES
-                        ) {
-                                throw IllegalArgumentException("备份文件体积超出安全上限")
-                        }
-                        totalBytes += dlen
-                        val dst = resolveRestoreTarget(rel)
-                        val tmp = dst?.let { File(it.parentFile, "${it.name}.bak_tmp") }
-                        var rem = dlen
-                        if (dst != null && tmp != null) {
-                                dst.parentFile?.mkdirs()
-                                try {
-                                        tmp.outputStream().use { fos ->
+                try {
+                        // 阶段 1：全部条目先解包到独立暂存目录并校验，绝不提前改写曲库
+                        for (i in 0 until count) {
+                                val plen = dis.readUnsignedShort()
+                                if (plen == 0 || plen > 512) {
+                                        throw IllegalArgumentException("备份路径字段损坏")
+                                }
+                                val pb = ByteArray(plen)
+                                dis.readFully(pb)
+                                val rel = String(pb, Charsets.UTF_8)
+                                val dlen = dis.readLong()
+                                if (dlen < 0L || dlen > MAX_ENTRY_BYTES ||
+                                        totalBytes > MAX_TOTAL_BYTES - dlen
+                                ) {
+                                        throw IllegalArgumentException("备份文件体积超出安全上限")
+                                }
+                                totalBytes += dlen
+                                if (rel.startsWith("audio/") && dlen == 0L) {
+                                        throw IllegalArgumentException("备份包含零字节音频文件，已拒绝恢复")
+                                }
+                                val dst = resolveRestoreTarget(rel)
+                                var rem = dlen
+                                if (dst != null) {
+                                        val stg = File(stageDir, "item_$i.dat")
+                                        stg.outputStream().use { fos ->
                                                 while (rem > 0L) {
                                                         val want = minOf(rem, buf.size.toLong()).toInt()
                                                         dis.readFully(buf, 0, want)
@@ -182,26 +263,39 @@ class BackupAndUpdateManager(
                                         }
                                         val isImg = rel.startsWith("covers/") ||
                                                 rel.startsWith("playlists/")
-                                        if (isImg && !SafeFileOps.isSafeImageFile(tmp)) {
-                                                tmp.delete()
+                                        if (isImg && !SafeFileOps.isSafeImageFile(stg)) {
+                                                stg.delete()
                                         } else {
-                                                if (!tmp.renameTo(dst)) {
-                                                        tmp.copyTo(dst, overwrite = true)
-                                                        tmp.delete()
+                                                val dupIdx = staged.indexOfFirst {
+                                                        it.dstFile.absolutePath == dst.absolutePath
                                                 }
-                                                restored++
+                                                if (dupIdx >= 0) {
+                                                        staged[dupIdx].stageFile.delete()
+                                                        staged[dupIdx] = StagedBakEntry(stg, dst)
+                                                } else {
+                                                        staged.add(StagedBakEntry(stg, dst))
+                                                }
                                         }
-                                } catch (t: Throwable) {
-                                        tmp.delete()
-                                        throw t
-                                }
-                        } else if (rel == "meta/favorites.tsv" || rel == "meta/playlists.tsv") {
-                                // 兼容桌面端导出的 TSV 收藏与歌单，实现真正三端 .lumibak 互通
-                                if (dlen <= 2L * 1024L * 1024L) {
-                                        val raw = ByteArray(dlen.toInt())
-                                        dis.readFully(raw)
-                                        val text = String(raw, Charsets.UTF_8)
-                                        if (importDesktopTsvMeta(rel, text)) restored++
+                                } else if (rel == "meta/favorites.tsv" ||
+                                        rel == "meta/playlists.tsv" ||
+                                        rel == "meta/covers.tsv"
+                                ) {
+                                        if (dlen <= 4L * 1024L * 1024L) {
+                                                val raw = ByteArray(dlen.toInt())
+                                                dis.readFully(raw)
+                                                val text = String(raw, Charsets.UTF_8)
+                                                when (rel) {
+                                                        "meta/favorites.tsv" -> pendingFavTsv = text
+                                                        "meta/playlists.tsv" -> pendingPlTsv = text
+                                                        "meta/covers.tsv" -> pendingCovTsv = text
+                                                }
+                                        } else {
+                                                while (rem > 0L) {
+                                                        val want = minOf(rem, buf.size.toLong()).toInt()
+                                                        dis.readFully(buf, 0, want)
+                                                        rem -= want.toLong()
+                                                }
+                                        }
                                 } else {
                                         while (rem > 0L) {
                                                 val want = minOf(rem, buf.size.toLong()).toInt()
@@ -209,71 +303,175 @@ class BackupAndUpdateManager(
                                                 rem -= want.toLong()
                                         }
                                 }
-                        } else {
-                                while (rem > 0L) {
-                                        val want = minOf(rem, buf.size.toLong()).toInt()
-                                        dis.readFully(buf, 0, want)
-                                        rem -= want.toLong()
+                        }
+                        // 阶段 2：严格校验 LUMIEOF1 尾标后才开始提交
+                        dis.readFully(magic)
+                        if (!magic.contentEquals(BAK_EOF)) {
+                                throw IllegalArgumentException("备份尾部校验失败")
+                        }
+                        // 阶段 3：提交前备份现有文件，任一步写入失败自动回滚
+                        for (k in staged.indices) {
+                                val it = staged[k]
+                                if (it.dstFile.isFile) {
+                                        val undo = File(stageDir, "undo_$k.dat")
+                                        it.dstFile.copyTo(undo, overwrite = true)
+                                        it.undoFile = undo
+                                        it.hadPrev = true
                                 }
                         }
+                        var restored = 0
+                        for (k in staged.indices) {
+                                val it = staged[k]
+                                try {
+                                        it.dstFile.parentFile?.mkdirs()
+                                        if (!it.stageFile.renameTo(it.dstFile)) {
+                                                it.stageFile.copyTo(it.dstFile, overwrite = true)
+                                                it.stageFile.delete()
+                                        }
+                                        restored++
+                                } catch (t: Throwable) {
+                                        for (r in k - 1 downTo 0) {
+                                                val prev = staged[r]
+                                                runCatching {
+                                                        if (prev.hadPrev && prev.undoFile?.isFile == true) {
+                                                                prev.undoFile!!.copyTo(prev.dstFile, overwrite = true)
+                                                        } else {
+                                                                prev.dstFile.delete()
+                                                        }
+                                                }
+                                        }
+                                        throw t
+                                }
+                        }
+                        // 尾标校验通过且文件落盘后，再统一刷新/合并元数据
+                        coverStore.reloadCache()
+                        val hasNativeFav = staged.any { it.dstFile.name == "favorites.json" }
+                        val hasNativePl = staged.any { it.dstFile.name == "playlists.json" }
+                        val hasNativeCov = staged.any { it.dstFile.name == "covers_index.json" }
+                        if (!hasNativeFav && pendingFavTsv != null &&
+                                importDesktopTsvMeta("meta/favorites.tsv", pendingFavTsv)
+                        ) restored++
+                        if (!hasNativePl && pendingPlTsv != null &&
+                                importDesktopTsvMeta("meta/playlists.tsv", pendingPlTsv)
+                        ) restored++
+                        if (!hasNativeCov && pendingCovTsv != null &&
+                                coverStore.mergeCoversTsv(pendingCovTsv) > 0
+                        ) restored++
+                        return restored
+                } finally {
+                        stageDir.deleteRecursively()
                 }
-                dis.readFully(magic)
-                if (!magic.contentEquals(BAK_EOF)) {
-                        throw IllegalArgumentException("备份尾部校验失败")
-                }
-                return restored
         }
 
         private fun importDesktopTsvMeta(rel: String, text: String): Boolean {
                 val pStore = PlaylistStore(context)
                 return if (rel == "meta/favorites.tsv") {
-                        var cur = pStore.loadFavorites()
+                        val cur = pStore.loadFavorites().toMutableList()
                         var changed = false
-                        text.lineSequence().forEach { line ->
+                        text.removePrefix("\uFEFF").lineSequence().forEach { line ->
                                 val s = line.trim()
                                 if (s.isNotEmpty() && !s.startsWith("#") &&
-                                        SafeFileOps.isSafeBaseName(s) && s !in cur
+                                        SafeFileOps.isSafeBaseName(s) &&
+                                        cur.none { it.equals(s, ignoreCase = true) }
                                 ) {
-                                        val (next, added) = pStore.toggleFavorite(cur, s)
-                                        cur = next
-                                        if (added) changed = true
+                                        cur.add(s)
+                                        changed = true
                                 }
                         }
+                        if (changed) pStore.saveFavorites(cur)
                         changed
                 } else {
+                        val cur = pStore.loadPlaylists().toMutableList()
+                        val idToName = HashMap<String, String>()
+                        var curName = ""
                         var changed = false
-                        text.lineSequence().forEach { line ->
-                                val s = line.trim()
-                                if (s.isEmpty() || s.startsWith("#")) return@forEach
-                                val cols = s.split('\t')
-                                if (cols.size >= 2 && cols[1].isNotBlank()) {
-                                        val name = cols[1].trim()
-                                        val tracks = if (cols.size >= 4 && cols[3].isNotBlank()) {
-                                                cols[3].split('|').map { it.trim() }
-                                                        .filter { SafeFileOps.isSafeBaseName(it) }
-                                        } else {
-                                                emptyList()
-                                        }
-                                        val existing = pStore.loadPlaylists()
-                                        val match = existing.firstOrNull { it.name == name }
-                                        if (match == null) {
-                                                val (plList, created) = pStore.createPlaylist(
-                                                        existing, name,
-                                                )
-                                                if (created != null && tracks.isNotEmpty()) {
-                                                        pStore.addTracksToPlaylist(
-                                                                plList, created.id, tracks,
-                                                        )
+                        text.removePrefix("\uFEFF").lineSequence().forEach { raw ->
+                                val s = raw.trimEnd('\r', '\n')
+                                if (s.isBlank() || s.startsWith("#")) return@forEach
+                                when {
+                                        s.startsWith("P\t") -> {
+                                                val cols = s.substring(2).split('\t')
+                                                if (cols.size >= 2 && cols[0].isNotBlank() && cols[1].isNotBlank()) {
+                                                        val rid = cols[0].trim()
+                                                        val rname = cols[1].trim().take(64)
+                                                        val rcov = cols.getOrNull(2)?.trim().orEmpty()
+                                                        val safeCov = if (rcov == ":none" || SafeFileOps.isSafeBaseName(rcov)) rcov else ""
+                                                        curName = rname
+                                                        idToName[rid] = rname
+                                                        if (cur.none { it.name.equals(rname, ignoreCase = true) }) {
+                                                                val newId = java.util.UUID.randomUUID()
+                                                                        .toString().replace("-", "").take(12)
+                                                                cur.add(
+                                                                        dev.lumigtk.app.model.PlaylistItem(
+                                                                                id = newId,
+                                                                                name = rname,
+                                                                                coverPath = safeCov,
+                                                                        ),
+                                                                )
+                                                                changed = true
+                                                        }
                                                 }
-                                                changed = true
-                                        } else if (tracks.isNotEmpty()) {
-                                                pStore.addTracksToPlaylist(
-                                                        existing, match.id, tracks,
-                                                )
-                                                changed = true
+                                        }
+                                        s.startsWith("T\t") -> {
+                                                val cols = s.substring(2).split('\t')
+                                                val (tname, trk) = when {
+                                                        cols.size >= 2 -> idToName[cols[0].trim()].orEmpty() to cols[1].trim()
+                                                        cols.size == 1 -> curName to cols[0].trim()
+                                                        else -> "" to ""
+                                                }
+                                                if (tname.isNotEmpty() && SafeFileOps.isSafeBaseName(trk)) {
+                                                        val idx = cur.indexOfFirst {
+                                                                it.name.equals(tname, ignoreCase = true)
+                                                        }
+                                                        if (idx >= 0 && cur[idx].trackNames.none {
+                                                                        it.equals(trk, ignoreCase = true)
+                                                                }
+                                                        ) {
+                                                                cur[idx] = cur[idx].copy(
+                                                                        trackNames = cur[idx].trackNames + trk,
+                                                                )
+                                                                changed = true
+                                                        }
+                                                }
+                                        }
+                                        else -> {
+                                                // 兼容历史 4 列旧格式
+                                                val cols = s.split('\t')
+                                                if (cols.size >= 4 && cols[1].isNotBlank()) {
+                                                        val rname = cols[1].trim().take(64)
+                                                        val tracks = cols[3].split('|').map { it.trim() }
+                                                                .filter { SafeFileOps.isSafeBaseName(it) }
+                                                        var idx = cur.indexOfFirst {
+                                                                it.name.equals(rname, ignoreCase = true)
+                                                        }
+                                                        if (idx < 0) {
+                                                                val newId = java.util.UUID.randomUUID()
+                                                                        .toString().replace("-", "").take(12)
+                                                                cur.add(
+                                                                        dev.lumigtk.app.model.PlaylistItem(
+                                                                                id = newId,
+                                                                                name = rname,
+                                                                        ),
+                                                                )
+                                                                idx = cur.lastIndex
+                                                                changed = true
+                                                        }
+                                                        for (tr in tracks) {
+                                                                if (cur[idx].trackNames.none {
+                                                                                it.equals(tr, ignoreCase = true)
+                                                                        }
+                                                                ) {
+                                                                        cur[idx] = cur[idx].copy(
+                                                                                trackNames = cur[idx].trackNames + tr,
+                                                                        )
+                                                                        changed = true
+                                                                }
+                                                        }
+                                                }
                                         }
                                 }
                         }
+                        if (changed) pStore.savePlaylists(cur)
                         changed
                 }
         }
@@ -285,9 +483,8 @@ class BackupAndUpdateManager(
                 audioOnly: Boolean,
         ) {
                 dir.listFiles()?.forEach { f ->
-                        if (out.size >= MAX_ENTRIES) return@forEach
                         if (!f.isFile || !SafeFileOps.isSafeBaseName(f.name)) return@forEach
-                        if (f.name.contains(".tmp") || f.length() > MAX_ENTRY_BYTES) return@forEach
+                        if (f.name.contains(".tmp")) return@forEach
                         if (audioOnly && !TrackLibrary.isSupportedAudio(f.name)) return@forEach
                         out.add("$prefix/${f.name}" to f)
                 }
@@ -912,7 +1109,7 @@ class BackupAndUpdateManager(
                 private val ALLOWED_META = setOf(
                         "tags.tsv", "stats.tsv", "replaygain.tsv",
                         "playlists.json", "favorites.json", "home_covers.json",
-                        "track_sources.json",
+                        "track_sources.json", "covers_index.json",
                 )
 
                 fun isValidSha256Hex(s: String): Boolean {

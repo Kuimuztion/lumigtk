@@ -679,10 +679,14 @@ static bool is_valid_trimmed_file(const wchar_t *path)
 static DWORD WINAPI trim_worker(LPVOID arg)
 {
 	struct trim_job *job = arg;
-	wchar_t tmp_path[WIN_PATH_CAP];
+	static volatile LONG trim_seq;
+	wchar_t stage_dir[WIN_PATH_CAP] = { 0 };
+	wchar_t parent_dir[WIN_PATH_CAP];
+	wchar_t tmp_path[WIN_PATH_CAP] = { 0 };
 	wchar_t ss_buf[32];
 	wchar_t to_buf[32];
 	const wchar_t *ext;
+	const wchar_t *slash;
 	const wchar_t *argv[24];
 	char *out = NULL;
 	struct win_trim_res *res;
@@ -691,8 +695,23 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 	ext = wcsrchr(job->audio_path, L'.');
 	if (!ext || wcslen(ext) > 12)
 		ext = L".m4a";
-	win_swprintf(tmp_path, WIN_PATH_CAP, L"%ls.trim_tmp%ls",
-		     job->audio_path, ext);
+	win_swprintf(parent_dir, WIN_PATH_CAP, L"%ls", job->audio_path);
+	slash = wcsrchr(parent_dir, L'\\');
+	if (!slash)
+		slash = wcsrchr(parent_dir, L'/');
+	if (slash)
+		parent_dir[slash - parent_dir] = L'\0';
+	else
+		win_swprintf(parent_dir, WIN_PATH_CAP, L".");
+	win_swprintf(stage_dir, WIN_PATH_CAP, L"%ls\\.lumi_trim_%lu_%lu_%ld",
+		     parent_dir, (unsigned long)GetCurrentProcessId(),
+		     (unsigned long)GetTickCount(),
+		     (long)InterlockedIncrement(&trim_seq));
+	if (!CreateDirectoryW(stage_dir, NULL)) {
+		stage_dir[0] = L'\0';
+		goto done_notify;
+	}
+	win_swprintf(tmp_path, WIN_PATH_CAP, L"%ls\\out%ls", stage_dir, ext);
 	win_swprintf(ss_buf, 32, L"%.3f", job->start_sec);
 	win_swprintf(to_buf, 32, L"%.3f", job->end_sec);
 
@@ -725,12 +744,14 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 				MOVEFILE_WRITE_THROUGH)) {
 			ok = true;
 			win_audio_fx_on_delete(job->track_fname);
-		} else {
-			DeleteFileW(tmp_path);
 		}
-	} else {
-		DeleteFileW(tmp_path);
 	}
+
+done_notify:
+	if (tmp_path[0])
+		DeleteFileW(tmp_path);
+	if (stage_dir[0])
+		RemoveDirectoryW(stage_dir);
 
 	InterlockedDecrement(&g_fx_inflight);
 	res = calloc(1, sizeof(*res));

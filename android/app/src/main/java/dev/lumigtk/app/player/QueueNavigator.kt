@@ -15,21 +15,36 @@ import kotlin.random.Random
 class QueueNavigator(private val random: Random = Random.Default) {
         private val lock = Any()
         private var tracks: List<TrackItem> = emptyList()
+        private var allTracks: List<TrackItem> = emptyList()
         private var mode: PlayMode = PlayMode.SEQUENTIAL
         private var currentPath: String = ""
+        private var resumePath: String = ""
         private val shuffleBag = ArrayDeque<String>()
         private val shuffleHistory = ArrayDeque<String>()
         private val upNext = ArrayDeque<String>()
+
+        fun updateLibraryLookup(libraryTracks: List<TrackItem>) {
+                synchronized(lock) {
+                        allTracks = libraryTracks
+                        val libValid = libraryTracks.mapTo(HashSet()) { it.path }
+                        val scopeValid = tracks.mapTo(HashSet()) { it.path }
+                        upNext.removeAll { it !in scopeValid && it !in libValid }
+                }
+        }
 
         fun updateTracks(newTracks: List<TrackItem>) {
                 synchronized(lock) {
                         tracks = newTracks
                         val valid = newTracks.mapTo(HashSet()) { it.path }
+                        val libValid = allTracks.mapTo(HashSet()) { it.path }
                         shuffleBag.removeAll { it !in valid }
                         shuffleHistory.removeAll { it !in valid }
-                        upNext.removeAll { it !in valid }
+                        upNext.removeAll { it !in valid && (allTracks.isEmpty() || it !in libValid) }
                         if (currentPath.isNotEmpty() && currentPath !in valid) {
                                 currentPath = ""
+                        }
+                        if (resumePath.isNotEmpty() && resumePath !in valid) {
+                                resumePath = ""
                         }
                 }
         }
@@ -81,6 +96,9 @@ class QueueNavigator(private val random: Random = Random.Default) {
                                 pushHistoryLocked(currentPath)
                         }
                         currentPath = path
+                        if (tracks.any { it.path == path }) {
+                                resumePath = ""
+                        }
                         shuffleBag.remove(path)
                 }
         }
@@ -115,16 +133,35 @@ class QueueNavigator(private val random: Random = Random.Default) {
                                 val head = upNext.removeFirst()
                                 val item = list.firstOrNull { it.path == head }
                                 if (item != null) {
+                                        resumePath = ""
                                         return moveToLocked(item)
+                                }
+                                val extItem = allTracks.firstOrNull { it.path == head }
+                                if (extItem != null) {
+                                        if (resumePath.isEmpty() &&
+                                                list.any { it.path == currentPath }
+                                        ) {
+                                                resumePath = currentPath
+                                        }
+                                        return moveToLocked(extItem)
                                 }
                         }
                 }
                 // 单曲曲库：任意模式下自然播完或切歌均持续重播
                 if (list.size == 1) {
+                        resumePath = ""
                         currentPath = list[0].path
                         return list[0]
                 }
-                val curIdx = list.indexOfFirst { it.path == currentPath }
+                val rawCurIdx = list.indexOfFirst { it.path == currentPath }
+                val curIdx = if (rawCurIdx >= 0) {
+                        rawCurIdx
+                } else if (resumePath.isNotEmpty()) {
+                        list.indexOfFirst { it.path == resumePath }
+                } else {
+                        -1
+                }
+                resumePath = ""
                 return when (mode) {
                         PlayMode.REPEAT_ONE ->
                                 nextRepeatOneLocked(list, curIdx, naturalEnd)

@@ -109,6 +109,7 @@ struct app_state {
 	int			last_lyric_idx;
 	int			last_bot_lyric_idx;
 	int64_t			lyric_manual_until_us;
+	guint			lyric_resume_timer_id;
 	bool			show_lyrics;
 	bool			fetching_lyrics;
 
@@ -761,6 +762,10 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	app.last_lyric_idx = -2;
 	app.last_bot_lyric_idx = -2;
 	app.lyric_manual_until_us = 0;
+	if (app.lyric_resume_timer_id) {
+		g_source_remove(app.lyric_resume_timer_id);
+		app.lyric_resume_timer_id = 0;
+	}
 	rebuild_lyrics_clickable();
 	apply_track_audio_fx(app.playing, fn);
 	sync_float_lyrics_now(start_ns);
@@ -883,6 +888,43 @@ static void on_scrubber_seek(double frac, void *unused)
 	sync_progress_timer();
 }
 
+static void scroll_lyrics_to_idx(int idx)
+{
+	GtkAdjustment *adj;
+	double upper;
+	double page;
+	double ratio;
+	double target;
+
+	if (idx < 0 || app.lyrics.count <= 0 || !app.np_open)
+		return;
+	adj = gtk_scrolled_window_get_vadjustment(
+		GTK_SCROLLED_WINDOW(app.np_lyrics_scr));
+	if (!adj)
+		return;
+	upper = gtk_adjustment_get_upper(adj);
+	page = gtk_adjustment_get_page_size(adj);
+	ratio = (double)idx / (double)app.lyrics.count;
+	target = ratio * upper - page * 0.42;
+	if (target < 0.0)
+		target = 0.0;
+	if (upper > page && target > upper - page)
+		target = upper - page;
+	else if (upper <= page)
+		target = 0.0;
+	gtk_adjustment_set_value(adj, target);
+}
+
+static gboolean on_lyric_manual_resume(gpointer unused)
+{
+	(void)unused;
+	app.lyric_resume_timer_id = 0;
+	app.lyric_manual_until_us = 0;
+	if (!app.closing && app.np_open && app.last_lyric_idx >= 0)
+		scroll_lyrics_to_idx(app.last_lyric_idx);
+	return G_SOURCE_REMOVE;
+}
+
 static void highlight_active_lyric(int idx)
 {
 	GtkWidget *child;
@@ -899,21 +941,8 @@ static void highlight_active_lyric(int idx)
 			gtk_widget_remove_css_class(child, "active");
 	}
 	if (idx >= 0 && app.lyrics.count > 0 && app.np_open &&
-	    g_get_monotonic_time() >= app.lyric_manual_until_us) {
-		GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
-			GTK_SCROLLED_WINDOW(app.np_lyrics_scr));
-		double upper = gtk_adjustment_get_upper(adj);
-		double page = gtk_adjustment_get_page_size(adj);
-		double ratio = (double)idx / (double)app.lyrics.count;
-		double target = ratio * upper - page * 0.42;
-
-		if (target < 0.0)
-			target = 0.0;
-		if (target > upper - page)
-			target = upper - page;
-		if (target > 0.0)
-			gtk_adjustment_set_value(adj, target);
-	}
+	    g_get_monotonic_time() >= app.lyric_manual_until_us)
+		scroll_lyrics_to_idx(idx);
 }
 
 static void sync_progress_timer(void)
@@ -1636,12 +1665,23 @@ static void on_opt_prog(const struct opt_progress_ev *ev, void *unused)
 	app.opt_bytes_saved = ev->bytes_saved;
 	if (ev->old_fname && ev->new_fname &&
 	    strcmp(ev->old_fname, ev->new_fname) != 0) {
+		char *adir = audio_dir();
+		char *old_p = g_build_filename(adir, ev->old_fname, NULL);
+		char *new_p = g_build_filename(adir, ev->new_fname, NULL);
+
+		audio_opt_rename_record(ev->old_fname, ev->new_fname);
+		audio_fx_on_rename(ev->old_fname, ev->new_fname);
+		meta_on_rename(ev->old_fname, ev->new_fname);
 		covers_on_rename(ev->old_fname, ev->new_fname);
 		lyrics_on_rename(ev->old_fname, ev->new_fname);
 		playlists_on_track_rename(&app.playlists, ev->old_fname,
 					  ev->new_fname);
 		favorites_on_track_rename(&app.favorites, ev->old_fname,
 					  ev->new_fname);
+		queue_on_rename(&app.queue, old_p, new_p);
+		g_free(old_p);
+		g_free(new_p);
+		g_free(adir);
 		scan_library();
 		rebuild_current_view();
 	}
@@ -1716,6 +1756,7 @@ static void do_rename_track_cb(const char *raw, void *p)
 							  old_fn, new_fn);
 				favorites_on_track_rename(&app.favorites,
 							  old_fn, new_fn);
+				queue_on_rename(&app.queue, old_path, new_path);
 				scan_library();
 				rebuild_current_view();
 				set_status("已重命名（封面、歌词与歌单已同步）");
@@ -1753,6 +1794,7 @@ static void do_delete_track_cb(void *p)
 		lyrics_on_delete(fn);
 		playlists_on_track_delete(&app.playlists, fn);
 		favorites_on_track_delete(&app.favorites, fn);
+		queue_on_delete(&app.queue, path);
 		scan_library();
 		rebuild_current_view();
 		set_status("已删除曲目");
@@ -3639,8 +3681,11 @@ static void cb_bitrate_changed(int kbps, void *u)
 
 static void cb_opt_toggle(bool enabled, void *u)
 {
+	(void)u;
 	if (enabled)
 		trigger_library_opt();
+	else
+		audio_opt_request_stop();
 }
 
 static int import_dropped_path(const char *src, int depth);
@@ -4089,6 +4134,7 @@ static void on_sync_pull_done(bool ok, int na, int nc, int nl,
 		return;
 	if (ok) {
 		meta_reload_cache();
+		covers_reload_cache();
 		playlists_free(&app.playlists);
 		playlists_load(&app.playlists);
 		favorites_free(&app.favorites);
@@ -4162,11 +4208,109 @@ static void cb_open_lan_sync(GtkWindow *parent, void *u)
 	}
 }
 
+struct linux_bak_job {
+	char	*path;
+	bool	is_export;
+	bool	include_audio;
+	bool	ok;
+	int	count;
+	char	err[256];
+};
+
+static gboolean g_bak_inflight;
+
+static gboolean linux_bak_done_idle(gpointer p)
+{
+	struct linux_bak_job *job = p;
+
+	g_bak_inflight = FALSE;
+	if (!app.closing && app.window) {
+		if (job->ok && job->is_export) {
+			char m[128];
+
+			g_snprintf(m, sizeof(m),
+				   "迁移包导出成功（共打包 %d 个文件）",
+				   job->count);
+			set_status(m);
+		} else if (job->ok && !job->is_export) {
+			char m[128];
+
+			meta_reload_cache();
+			covers_reload_cache();
+			audio_fx_reload_cache();
+			settings_free(&app.cfg);
+			settings_load(&app.cfg);
+			player_set_eq(app.cfg.eq_enabled, app.cfg.eq_bands);
+			playlists_free(&app.playlists);
+			playlists_load(&app.playlists);
+			favorites_free(&app.favorites);
+			favorites_load(&app.favorites);
+			lumi_avatar_cache_clear();
+			scan_library();
+			apply_theme_and_backdrop();
+			rebuild_current_view();
+			g_snprintf(m, sizeof(m),
+				   "迁移包恢复成功（共恢复 %d 个文件）",
+				   job->count);
+			set_status(m);
+		} else {
+			set_status(job->err[0] ? job->err
+					       : (job->is_export
+							  ? "导出迁移包失败"
+							  : "恢复迁移包失败"));
+		}
+	}
+	g_free(job->path);
+	g_free(job);
+	return G_SOURCE_REMOVE;
+}
+
+static gpointer linux_bak_worker(gpointer p)
+{
+	struct linux_bak_job *job = p;
+
+	if (job->is_export)
+		job->ok = backup_export(job->path, job->include_audio,
+					&job->count, job->err,
+					sizeof(job->err));
+	else
+		job->ok = backup_import(job->path, &job->count,
+					job->err, sizeof(job->err));
+	g_idle_add(linux_bak_done_idle, job);
+	return NULL;
+}
+
+static void start_linux_bak_job(const char *path, bool is_export,
+				bool include_audio)
+{
+	struct linux_bak_job *job;
+	GThread *th;
+
+	if (g_bak_inflight) {
+		set_status("已有备份任务正在进行中，请稍候…");
+		return;
+	}
+	job = g_new0(struct linux_bak_job, 1);
+	job->path = g_strdup(path);
+	job->is_export = is_export;
+	job->include_audio = include_audio;
+	g_bak_inflight = TRUE;
+	th = g_thread_try_new("lumi-backup", linux_bak_worker, job, NULL);
+	if (!th) {
+		g_bak_inflight = FALSE;
+		g_free(job->path);
+		g_free(job);
+		set_status("无法启动备份工作线程");
+		return;
+	}
+	g_thread_unref(th);
+	set_status(is_export ? "正在后台打包导出迁移包…"
+			     : "正在后台校验并恢复迁移包…");
+}
+
 static void on_export_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
 {
 	GFile *f = gtk_file_dialog_save_finish(GTK_FILE_DIALOG(src), res, NULL);
-	char err[256] = { 0 };
-	int cnt = 0;
 
 	(void)u;
 	g_object_unref(src);
@@ -4178,16 +4322,10 @@ static void on_export_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
 	{
 		char *p = g_file_get_path(f);
 
-		flush_listen_stats();
-		settings_save(&app.cfg);
-		if (p && backup_export(p, true, &cnt, err, sizeof(err))) {
-			char m[128];
-
-			g_snprintf(m, sizeof(m),
-				   "迁移包导出成功（共打包 %d 个文件）", cnt);
-			set_status(m);
-		} else {
-			set_status(err[0] ? err : "导出迁移包失败");
+		if (p) {
+			flush_listen_stats();
+			settings_save(&app.cfg);
+			start_linux_bak_job(p, true, true);
 		}
 		g_free(p);
 	}
@@ -4208,8 +4346,6 @@ static void cb_export_backup(GtkWindow *parent, void *u)
 static void on_import_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
 {
 	GFile *f = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(src), res, NULL);
-	char err[256] = { 0 };
-	int cnt = 0;
 
 	(void)u;
 	g_object_unref(src);
@@ -4221,28 +4357,8 @@ static void on_import_bak_chosen(GObject *src, GAsyncResult *res, gpointer u)
 	{
 		char *p = g_file_get_path(f);
 
-		if (p && backup_import(p, &cnt, err, sizeof(err))) {
-			char m[128];
-
-			meta_reload_cache();
-			audio_fx_reload_cache();
-			settings_free(&app.cfg);
-			settings_load(&app.cfg);
-			player_set_eq(app.cfg.eq_enabled, app.cfg.eq_bands);
-			playlists_free(&app.playlists);
-			playlists_load(&app.playlists);
-			favorites_free(&app.favorites);
-			favorites_load(&app.favorites);
-			lumi_avatar_cache_clear();
-			scan_library();
-			apply_theme_and_backdrop();
-			rebuild_current_view();
-			g_snprintf(m, sizeof(m),
-				   "迁移包恢复成功（共恢复 %d 个文件）", cnt);
-			set_status(m);
-		} else {
-			set_status(err[0] ? err : "恢复迁移包失败");
-		}
+		if (p)
+			start_linux_bak_job(p, false, false);
 		g_free(p);
 	}
 	g_object_unref(f);
@@ -4746,6 +4862,10 @@ static gboolean on_np_lyrics_scroll(GtkEventControllerScroll *ctrl,
 	(void)dy;
 	(void)unused;
 	app.lyric_manual_until_us = g_get_monotonic_time() + 4000000LL;
+	if (app.lyric_resume_timer_id)
+		g_source_remove(app.lyric_resume_timer_id);
+	app.lyric_resume_timer_id = g_timeout_add(4050, on_lyric_manual_resume,
+						  NULL);
 	return FALSE;
 }
 
@@ -5415,6 +5535,10 @@ static void on_window_destroy(GtkWidget *w, gpointer u)
 	if (app.sleep_timer_id) {
 		g_source_remove(app.sleep_timer_id);
 		app.sleep_timer_id = 0;
+	}
+	if (app.lyric_resume_timer_id) {
+		g_source_remove(app.lyric_resume_timer_id);
+		app.lyric_resume_timer_id = 0;
 	}
 	if (pos > 0)
 		persist_last_playback((double)pos / 1e9);

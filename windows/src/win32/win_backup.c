@@ -19,9 +19,15 @@
 
 #define BAK_MAGIC		"LUMIBAK1"
 #define BAK_EOF			"LUMIEOF1"
+#ifndef BAK_MAX_FILE
 #define BAK_MAX_FILE		(256ULL * 1024ULL * 1024ULL)
+#endif
+#ifndef BAK_MAX_TOTAL
 #define BAK_MAX_TOTAL		(4ULL * 1024ULL * 1024ULL * 1024ULL)
+#endif
+#ifndef BAK_MAX_ENTRIES
 #define BAK_MAX_ENTRIES		20000U
+#endif
 
 #define UPDATE_FAST_URL		L"https://lumigtk.mikutrive.us.ci/api/update-check?platform=windows"
 #define UPDATE_API_URL		L"https://lumigtk.mikutrive.us.ci/api/overview"
@@ -41,6 +47,9 @@ struct bak_list {
 	struct bak_entry	*items;
 	int			count;
 	int			cap;
+	uint64_t		total_bytes;
+	bool			overflow;
+	wchar_t			overflow_msg[256];
 };
 
 static wchar_t g_upd_verified_path[WIN_PATH_CAP];
@@ -184,24 +193,45 @@ static void bak_add(struct bak_list *l, const wchar_t *src, const char *rel)
 	uint64_t sz;
 	struct bak_entry *e;
 
-	if (!src || !rel || !*rel || strlen(rel) >= 500)
-		return;
-	if ((uint32_t)l->count >= BAK_MAX_ENTRIES)
+	if (!src || !rel || !*rel || strlen(rel) >= 500 || l->overflow)
 		return;
 	if (!GetFileAttributesExW(src, GetFileExInfoStandard, &fad))
 		return;
-	if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+	if (fad.dwFileAttributes &
+	    (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
 		return;
+	if ((uint32_t)l->count >= BAK_MAX_ENTRIES) {
+		l->overflow = true;
+		win_swprintf(l->overflow_msg, 256,
+			     L"导出失败：文件数量超过上限（%u 个）",
+			     (unsigned)BAK_MAX_ENTRIES);
+		return;
+	}
 	sz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-	if (sz > BAK_MAX_FILE)
+	if (sz > BAK_MAX_FILE) {
+		l->overflow = true;
+		win_swprintf(l->overflow_msg, 256,
+			     L"导出失败：存在超过单文件上限（%llu MiB）的文件",
+			     (unsigned long long)(BAK_MAX_FILE / (1024ULL * 1024ULL)));
 		return;
+	}
+	if (sz > BAK_MAX_TOTAL || l->total_bytes > BAK_MAX_TOTAL - sz) {
+		l->overflow = true;
+		win_swprintf(l->overflow_msg, 256,
+			     L"导出失败：总大小超过安全上限（%llu MiB），请改用轻量备份",
+			     (unsigned long long)(BAK_MAX_TOTAL / (1024ULL * 1024ULL)));
+		return;
+	}
 	if (l->count >= l->cap) {
 		int ncap = l->cap ? l->cap * 2 : 64;
 		struct bak_entry *ni = realloc(l->items,
 					       (size_t)ncap * sizeof(*ni));
 
-		if (!ni)
+		if (!ni) {
+			l->overflow = true;
+			win_swprintf(l->overflow_msg, 256, L"导出失败：内存不足");
 			return;
+		}
 		l->items = ni;
 		l->cap = ncap;
 	}
@@ -210,6 +240,7 @@ static void bak_add(struct bak_list *l, const wchar_t *src, const char *rel)
 	win_swprintf(e->src_path, WIN_PATH_CAP, L"%ls", src);
 	snprintf(e->rel_path, sizeof(e->rel_path), "%s", rel);
 	e->size = sz;
+	l->total_bytes += sz;
 }
 
 static void bak_collect_dir(struct bak_list *l, const wchar_t *dir,
@@ -254,7 +285,7 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 	static const wchar_t *const meta_files[] = {
 		L"settings.ini", L"track_order.txt", L"playlists.tsv",
 		L"home_covers.tsv", L"favorites.tsv", L"sources.tsv",
-		L"tags.tsv", L"stats.tsv", L"replaygain.tsv",
+		L"tags.tsv", L"stats.tsv", L"replaygain.tsv", L"covers.tsv",
 	};
 	struct bak_list list;
 	wchar_t cfg_dir[WIN_PATH_CAP];
@@ -294,6 +325,12 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 		bak_collect_dir(&list, dir, "lyrics");
 	if (include_audio && win_audio_dir(dir, WIN_PATH_CAP))
 		bak_collect_dir(&list, dir, "audio");
+	if (list.overflow) {
+		if (err_msg)
+			win_swprintf(err_msg, err_cap, L"%ls",
+				     list.overflow_msg);
+		goto cleanup;
+	}
 
 	io_buf = malloc(65536);
 	if (!io_buf)
@@ -314,18 +351,15 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 		uint16_t plen = (uint16_t)strlen(list.items[i].rel_path);
 		uint64_t rem = list.items[i].size;
 
-		if (!write_be16(fp, plen) ||
-		    fwrite(list.items[i].rel_path, 1, plen, fp) != plen) {
-			if (sf)
-				fclose(sf);
-			goto write_fail;
-		}
 		if (!sf) {
-			if (!write_be64(fp, 0))
-				goto write_fail;
-			continue;
+			if (err_msg)
+				win_swprintf(err_msg, err_cap,
+					     L"导出失败：源文件无法读取或已被占用");
+			goto cleanup;
 		}
-		if (!write_be64(fp, rem)) {
+		if (!write_be16(fp, plen) ||
+		    fwrite(list.items[i].rel_path, 1, plen, fp) != plen ||
+		    !write_be64(fp, rem)) {
 			fclose(sf);
 			goto write_fail;
 		}
@@ -335,13 +369,31 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 
 			if (nr == 0) {
 				fclose(sf);
-				goto write_fail;
+				if (err_msg)
+					win_swprintf(err_msg, err_cap,
+						     L"导出失败：读取源文件提前结束");
+				goto cleanup;
 			}
 			if (fwrite(io_buf, 1, nr, fp) != nr) {
 				fclose(sf);
 				goto write_fail;
 			}
 			rem -= nr;
+		}
+		if (rem != 0) {
+			fclose(sf);
+			goto write_fail;
+		}
+		{
+			uint8_t extra;
+
+			if (fread(&extra, 1, 1, sf) != 0) {
+				fclose(sf);
+				if (err_msg)
+					win_swprintf(err_msg, err_cap,
+						     L"导出失败：源文件在打包期间发生变化，请重试");
+				goto cleanup;
+			}
 		}
 		fclose(sf);
 	}
@@ -390,6 +442,7 @@ static bool resolve_restore_target(const char *rel, wchar_t *out, size_t cap)
 		if (_wcsicmp(wname, L"playlists.tsv") == 0 ||
 		    _wcsicmp(wname, L"home_covers.tsv") == 0 ||
 		    _wcsicmp(wname, L"favorites.tsv") == 0 ||
+		    _wcsicmp(wname, L"covers.tsv") == 0 ||
 		    _wcsicmp(wname, L"track_order.txt") == 0 ||
 		    _wcsicmp(wname, L"sources.tsv") == 0 ||
 		    _wcsicmp(wname, L"tags.tsv") == 0 ||
@@ -421,19 +474,444 @@ static bool resolve_restore_target(const char *rel, wchar_t *out, size_t cap)
 	return ok;
 }
 
+static char *parse_json_string_at(const char *quote_start, size_t max_bytes);
+
+static const char *bak_skip_ws(const char *p)
+{
+	while (p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+		++p;
+	return p;
+}
+
+static bool bak_is_safe_utf8_base(const char *s)
+{
+	wchar_t *w;
+	bool ok;
+
+	if (!s || !*s)
+		return false;
+	w = win_utf8_to_wide(s);
+	ok = w && win_is_safe_basename(w);
+	free(w);
+	return ok;
+}
+
+static void bak_sanitize_tsv(char *s)
+{
+	for (; s && *s; ++s) {
+		if (*s == '\t' || *s == '\r' || *s == '\n')
+			*s = ' ';
+	}
+}
+
+/* 兼容转换 Android meta/favorites.json -> favorites.tsv */
+static bool convert_android_favorites_json(const char *json,
+					   const wchar_t *out_tsv)
+{
+	const char *p = bak_skip_ws(json);
+	FILE *fp;
+	wchar_t tmp[WIN_PATH_CAP];
+
+	if (!p || *p != '[')
+		return false;
+	++p;
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", out_tsv);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fprintf(fp, "# lumigtk-favorites v1\n");
+	while (*(p = bak_skip_ws(p)) && *p != ']') {
+		if (*p == ',') {
+			++p;
+			continue;
+		}
+		if (*p == '"') {
+			char *val = parse_json_string_at(p, 512);
+			const char *q = p + 1;
+
+			while (*q && *q != '"') {
+				if (*q == '\\' && q[1])
+					q += 2;
+				else
+					++q;
+			}
+			p = (*q == '"') ? q + 1 : q;
+			if (val && bak_is_safe_utf8_base(val))
+				fprintf(fp, "%s\n", val);
+			free(val);
+			continue;
+		}
+		++p;
+	}
+	return win_atomic_fclose_replace(fp, tmp, out_tsv);
+}
+
+static const char *bak_advance_json_str(const char *p)
+{
+	if (!p || *p != '"')
+		return p;
+	++p;
+	while (*p && *p != '"') {
+		if (*p == '\\' && p[1])
+			p += 2;
+		else
+			++p;
+	}
+	return (*p == '"') ? p + 1 : p;
+}
+
+static const char *bak_skip_json_value(const char *p)
+{
+	int depth = 0;
+
+	p = bak_skip_ws(p);
+	if (!p || !*p)
+		return p;
+	if (*p == '"')
+		return bak_advance_json_str(p);
+	if (*p == '{' || *p == '[') {
+		char open = *p++;
+		char close = (open == '{') ? '}' : ']';
+
+		depth = 1;
+		while (*p && depth > 0) {
+			if (*p == '"') {
+				p = bak_advance_json_str(p);
+				continue;
+			}
+			if (*p == open)
+				++depth;
+			else if (*p == close)
+				--depth;
+			++p;
+		}
+		return p;
+	}
+	while (*p && *p != ',' && *p != '}' && *p != ']' &&
+	       *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+		++p;
+	return p;
+}
+
+/* 兼容转换 Android meta/playlists.json -> playlists.tsv */
+static bool convert_android_playlists_json(const char *json,
+					   const wchar_t *out_tsv)
+{
+	const char *p = bak_skip_ws(json);
+	FILE *fp;
+	wchar_t tmp[WIN_PATH_CAP];
+	int seq = 0;
+
+	if (!p || *p != '[')
+		return false;
+	++p;
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", out_tsv);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fprintf(fp, "# lumigtk-playlists v1\n");
+	while (*(p = bak_skip_ws(p)) && *p != ']') {
+		char id[64] = { 0 };
+		char name[256] = { 0 };
+		char cover[256] = { 0 };
+		char **tracks = NULL;
+		int tcnt = 0;
+		int tcap = 0;
+		int j;
+
+		if (*p == ',') {
+			++p;
+			continue;
+		}
+		if (*p != '{') {
+			++p;
+			continue;
+		}
+		++p;
+		while (*(p = bak_skip_ws(p)) && *p != '}') {
+			char *key;
+
+			if (*p == ',') {
+				++p;
+				continue;
+			}
+			if (*p != '"') {
+				++p;
+				continue;
+			}
+			key = parse_json_string_at(p, 64);
+			p = bak_skip_ws(bak_advance_json_str(p));
+			if (*p == ':')
+				p = bak_skip_ws(p + 1);
+			if (key && strcmp(key, "id") == 0 && *p == '"') {
+				char *v = parse_json_string_at(p, 60);
+
+				if (v) {
+					bak_sanitize_tsv(v);
+					snprintf(id, sizeof(id), "%s", v);
+				}
+				free(v);
+				p = bak_advance_json_str(p);
+			} else if (key && strcmp(key, "name") == 0 &&
+				   *p == '"') {
+				char *v = parse_json_string_at(p, 250);
+
+				if (v) {
+					bak_sanitize_tsv(v);
+					snprintf(name, sizeof(name), "%s", v);
+				}
+				free(v);
+				p = bak_advance_json_str(p);
+			} else if (key && strcmp(key, "cover") == 0 &&
+				   *p == '"') {
+				char *v = parse_json_string_at(p, 250);
+
+				if (v && (strcmp(v, ":none") == 0 ||
+					  bak_is_safe_utf8_base(v)))
+					snprintf(cover, sizeof(cover), "%s", v);
+				free(v);
+				p = bak_advance_json_str(p);
+			} else if (key && strcmp(key, "tracks") == 0 &&
+				   *p == '[') {
+				++p;
+				while (*(p = bak_skip_ws(p)) && *p != ']') {
+					if (*p == ',') {
+						++p;
+						continue;
+					}
+					if (*p == '"') {
+						char *tv = parse_json_string_at(
+							p, 512);
+
+						p = bak_advance_json_str(p);
+						if (tv &&
+						    bak_is_safe_utf8_base(tv)) {
+							if (tcnt >= tcap) {
+								int nc = tcap ? tcap * 2 : 16;
+								char **nt = realloc(tracks, (size_t)nc * sizeof(*nt));
+
+								if (nt) {
+									tracks = nt;
+									tcap = nc;
+								}
+							}
+							if (tcnt < tcap)
+								tracks[tcnt++] = tv;
+							else
+								free(tv);
+						} else {
+							free(tv);
+						}
+						continue;
+					}
+					p = bak_skip_json_value(p);
+				}
+				if (*p == ']')
+					++p;
+			} else {
+				p = bak_skip_json_value(p);
+			}
+			free(key);
+		}
+		if (*p == '}')
+			++p;
+		if (!id[0])
+			snprintf(id, sizeof(id), "and_%04d", ++seq);
+		if (name[0]) {
+			fprintf(fp, "P\t%s\t%s\t%s\n", id, name, cover);
+			for (j = 0; j < tcnt; ++j) {
+				fprintf(fp, "T\t%s\t%s\n", id, tracks[j]);
+				free(tracks[j]);
+			}
+		} else {
+			for (j = 0; j < tcnt; ++j)
+				free(tracks[j]);
+		}
+		free(tracks);
+	}
+	return win_atomic_fclose_replace(fp, tmp, out_tsv);
+}
+
+/* 兼容转换 Android meta/covers_index.json -> covers.tsv */
+static bool convert_android_covers_json(const char *json,
+					const wchar_t *out_tsv)
+{
+	const char *p = bak_skip_ws(json);
+	FILE *fp;
+	wchar_t tmp[WIN_PATH_CAP];
+
+	if (!p || *p != '{')
+		return false;
+	++p;
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", out_tsv);
+	fp = _wfopen(tmp, L"wb");
+	if (!fp)
+		return false;
+	fprintf(fp, "# lumigtk-covers v1\n");
+	while (*(p = bak_skip_ws(p)) && *p != '}') {
+		char *track;
+		char auto_f[256] = { 0 };
+		char cus_f[256] = { 0 };
+
+		if (*p == ',') {
+			++p;
+			continue;
+		}
+		if (*p != '"') {
+			++p;
+			continue;
+		}
+		track = parse_json_string_at(p, 512);
+		p = bak_skip_ws(bak_advance_json_str(p));
+		if (*p == ':')
+			p = bak_skip_ws(p + 1);
+		if (*p == '{') {
+			++p;
+			while (*(p = bak_skip_ws(p)) && *p != '}') {
+				char *k;
+
+				if (*p == ',') {
+					++p;
+					continue;
+				}
+				if (*p != '"') {
+					++p;
+					continue;
+				}
+				k = parse_json_string_at(p, 32);
+				p = bak_skip_ws(bak_advance_json_str(p));
+				if (*p == ':')
+					p = bak_skip_ws(p + 1);
+				if (k && strcmp(k, "auto") == 0 && *p == '"') {
+					char *v = parse_json_string_at(p, 250);
+
+					if (v && bak_is_safe_utf8_base(v))
+						snprintf(auto_f, sizeof(auto_f),
+							 "%s", v);
+					free(v);
+					p = bak_advance_json_str(p);
+				} else if (k && strcmp(k, "custom") == 0 &&
+					   *p == '"') {
+					char *v = parse_json_string_at(p, 250);
+
+					if (v && bak_is_safe_utf8_base(v))
+						snprintf(cus_f, sizeof(cus_f),
+							 "%s", v);
+					free(v);
+					p = bak_advance_json_str(p);
+				} else {
+					p = bak_skip_json_value(p);
+				}
+				free(k);
+			}
+			if (*p == '}')
+				++p;
+		} else {
+			p = bak_skip_json_value(p);
+		}
+		if (track && bak_is_safe_utf8_base(track) &&
+		    (auto_f[0] || cus_f[0]))
+			fprintf(fp, "%s\t%s\t%s\n", track, auto_f, cus_f);
+		free(track);
+	}
+	return win_atomic_fclose_replace(fp, tmp, out_tsv);
+}
+
+struct staged_bak_item {
+	wchar_t	stage_path[WIN_PATH_CAP];
+	wchar_t	dst_path[WIN_PATH_CAP];
+	wchar_t	undo_path[WIN_PATH_CAP];
+	bool	had_prev;
+	bool	committed;
+};
+
+static bool bak_read_stream_to_buf(FILE *fp, uint64_t len, uint64_t cap,
+				   char **out_buf)
+{
+	char *buf;
+
+	*out_buf = NULL;
+	if (len > cap)
+		return false;
+	buf = malloc((size_t)len + 1);
+	if (!buf)
+		return false;
+	if (len > 0 && fread(buf, 1, (size_t)len, fp) != (size_t)len) {
+		free(buf);
+		return false;
+	}
+	buf[len] = '\0';
+	*out_buf = buf;
+	return true;
+}
+
+static bool bak_copy_file_simple(const wchar_t *src, const wchar_t *dst)
+{
+	FILE *sf = _wfopen(src, L"rb");
+	FILE *df;
+	uint8_t *buf;
+	size_t n;
+	bool ok = false;
+
+	if (!sf)
+		return false;
+	df = _wfopen(dst, L"wb");
+	if (!df) {
+		fclose(sf);
+		return false;
+	}
+	buf = malloc(65536);
+	if (!buf) {
+		fclose(sf);
+		fclose(df);
+		DeleteFileW(dst);
+		return false;
+	}
+	while ((n = fread(buf, 1, 65536, sf)) > 0) {
+		if (fwrite(buf, 1, n, df) != n)
+			break;
+	}
+	ok = !ferror(sf) && !ferror(df) && fflush(df) == 0;
+	free(buf);
+	fclose(sf);
+	if (fclose(df) != 0)
+		ok = false;
+	if (!ok)
+		DeleteFileW(dst);
+	return ok;
+}
+
+static bool bak_move_or_copy(const wchar_t *src, const wchar_t *dst)
+{
+	if (MoveFileExW(src, dst,
+			MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		return true;
+	if (bak_copy_file_simple(src, dst)) {
+		DeleteFileW(src);
+		return true;
+	}
+	return false;
+}
+
 bool win_backup_import(const wchar_t *src_path, int *out_files,
 		       wchar_t *err_msg, size_t err_cap)
 {
+	static volatile LONG stage_seq;
 	FILE *fp = NULL;
 	uint8_t *io_buf = NULL;
+	struct staged_bak_item *items = NULL;
+	int icount = 0;
+	int icap = 0;
+	wchar_t cfg_dir[WIN_PATH_CAP];
+	wchar_t stage_dir[WIN_PATH_CAP] = { 0 };
 	char magic[8];
 	uint32_t count = 0;
 	uint64_t total_bytes = 0;
 	uint32_t i;
-	int restored = 0;
+	int k;
 	bool ok = false;
 
-	if (!src_path || !*src_path)
+	if (!src_path || !*src_path || !win_config_dir(cfg_dir, WIN_PATH_CAP))
 		return false;
 	fp = _wfopen(src_path, L"rb");
 	if (!fp) {
@@ -451,18 +929,32 @@ bool win_backup_import(const wchar_t *src_path, int *out_files,
 			win_swprintf(err_msg, err_cap, L"备份文件条目数量异常");
 		goto cleanup;
 	}
+	win_swprintf(stage_dir, WIN_PATH_CAP, L"%ls\\bak_stage_%lu_%lu_%ld",
+		     cfg_dir, (unsigned long)GetCurrentProcessId(),
+		     (unsigned long)GetTickCount(),
+		     (long)InterlockedIncrement(&stage_seq));
+	if (!CreateDirectoryW(stage_dir, NULL)) {
+		if (err_msg)
+			win_swprintf(err_msg, err_cap, L"无法创建临时校验目录");
+		stage_dir[0] = L'\0';
+		goto cleanup;
+	}
 	io_buf = malloc(65536);
 	if (!io_buf)
 		goto cleanup;
 
+	/* 阶段 1：全部条目解包至独立暂存目录并完成校验，绝不碰正式曲库 */
 	for (i = 0; i < count; ++i) {
 		uint16_t plen = 0;
 		uint64_t dlen = 0;
 		char rel[512];
-		wchar_t dst[WIN_PATH_CAP];
-		wchar_t tmp[WIN_PATH_CAP];
+		wchar_t dst[WIN_PATH_CAP] = { 0 };
+		wchar_t stg[WIN_PATH_CAP] = { 0 };
+		bool is_android_fav = false;
+		bool is_android_pl = false;
+		bool is_android_cov = false;
+		bool is_img;
 		bool valid;
-		FILE *df = NULL;
 		uint64_t rem;
 
 		if (!read_be16(fp, &plen) || plen == 0 || plen >= sizeof(rel)) {
@@ -475,7 +967,8 @@ bool win_backup_import(const wchar_t *src_path, int *out_files,
 			goto cleanup;
 		rel[plen] = '\0';
 		if (!read_be64(fp, &dlen) || dlen > BAK_MAX_FILE ||
-		    total_bytes + dlen > BAK_MAX_TOTAL) {
+		    dlen > BAK_MAX_TOTAL ||
+		    total_bytes > BAK_MAX_TOTAL - dlen) {
 			if (err_msg)
 				win_swprintf(err_msg, err_cap,
 					     L"备份文件总大小超出安全上限");
@@ -483,62 +976,228 @@ bool win_backup_import(const wchar_t *src_path, int *out_files,
 		}
 		total_bytes += dlen;
 
-		valid = resolve_restore_target(rel, dst, WIN_PATH_CAP);
-		if (valid) {
-			win_swprintf(tmp, WIN_PATH_CAP, L"%ls.bak_tmp", dst);
-			df = _wfopen(tmp, L"wb");
+		/* 拒绝零字节音频，防止历史坏包清空本地曲目 */
+		if (strncmp(rel, "audio/", 6) == 0 && dlen == 0) {
+			if (err_msg)
+				win_swprintf(err_msg, err_cap,
+					     L"备份包含零字节音频文件，已拒绝恢复");
+			goto cleanup;
 		}
-		rem = dlen;
-		while (rem > 0) {
-			size_t want = rem > 65536 ? 65536 : (size_t)rem;
-			size_t nr = fread(io_buf, 1, want, fp);
+		if (strcmp(rel, "meta/favorites.json") == 0)
+			is_android_fav = true;
+		else if (strcmp(rel, "meta/playlists.json") == 0)
+			is_android_pl = true;
+		else if (strcmp(rel, "meta/covers_index.json") == 0)
+			is_android_cov = true;
 
-			if (nr != want) {
-				if (df) {
-					fclose(df);
-					DeleteFileW(tmp);
-				}
+		if (is_android_fav || is_android_pl || is_android_cov) {
+			char *json_buf = NULL;
+			bool conv_ok = false;
+
+			if (!bak_read_stream_to_buf(fp, dlen, 4ULL * 1024ULL * 1024ULL,
+						    &json_buf)) {
 				if (err_msg)
 					win_swprintf(err_msg, err_cap,
-						     L"备份文件提前截断");
+						     L"备份元数据损坏或过大");
 				goto cleanup;
 			}
-			if (df && fwrite(io_buf, 1, nr, df) != nr) {
-				fclose(df);
-				DeleteFileW(tmp);
-				if (err_msg)
-					win_swprintf(err_msg, err_cap,
-						     L"磁盘空间不足，恢复中断");
-				goto cleanup;
-			}
-			rem -= nr;
-		}
-		if (df) {
-			bool is_img = strncmp(rel, "covers/", 7) == 0 ||
-				      strncmp(rel, "playlists/", 10) == 0;
-
-			if (ferror(df) || fflush(df) != 0 || fclose(df) != 0) {
-				DeleteFileW(tmp);
-			} else if (is_img && !win_is_safe_image_file(tmp)) {
-				DeleteFileW(tmp);
-			} else if (MoveFileExW(tmp, dst,
-					       MOVEFILE_REPLACE_EXISTING)) {
-				++restored;
+			win_swprintf(stg, WIN_PATH_CAP, L"%ls\\item_%u.dat",
+				     stage_dir, i);
+			if (is_android_fav) {
+				conv_ok = convert_android_favorites_json(json_buf, stg);
+				win_swprintf(dst, WIN_PATH_CAP,
+					     L"%ls\\favorites.tsv", cfg_dir);
+			} else if (is_android_pl) {
+				conv_ok = convert_android_playlists_json(json_buf, stg);
+				win_swprintf(dst, WIN_PATH_CAP,
+					     L"%ls\\playlists.tsv", cfg_dir);
 			} else {
-				DeleteFileW(tmp);
+				conv_ok = convert_android_covers_json(json_buf, stg);
+				win_swprintf(dst, WIN_PATH_CAP,
+					     L"%ls\\covers.tsv", cfg_dir);
+			}
+			free(json_buf);
+			if (!conv_ok) {
+				if (err_msg)
+					win_swprintf(err_msg, err_cap,
+						     L"暂存元数据转换失败");
+				goto cleanup;
+			}
+			valid = true;
+			is_img = false;
+		} else {
+			valid = resolve_restore_target(rel, dst, WIN_PATH_CAP);
+			is_img = strncmp(rel, "covers/", 7) == 0 ||
+				 strncmp(rel, "playlists/", 10) == 0;
+			rem = dlen;
+			if (valid) {
+				FILE *df;
+
+				win_swprintf(stg, WIN_PATH_CAP,
+					     L"%ls\\item_%u.dat", stage_dir, i);
+				df = _wfopen(stg, L"wb");
+				if (!df) {
+					if (err_msg)
+						win_swprintf(err_msg, err_cap,
+							     L"无法写入暂存文件");
+					goto cleanup;
+				}
+				while (rem > 0) {
+					size_t want = rem > 65536 ? 65536 : (size_t)rem;
+					size_t nr = fread(io_buf, 1, want, fp);
+
+					if (nr != want) {
+						fclose(df);
+						if (err_msg)
+							win_swprintf(err_msg, err_cap,
+								     L"备份文件提前截断");
+						goto cleanup;
+					}
+					if (fwrite(io_buf, 1, nr, df) != nr) {
+						fclose(df);
+						if (err_msg)
+							win_swprintf(err_msg, err_cap,
+								     L"磁盘空间不足，恢复中断");
+						goto cleanup;
+					}
+					rem -= nr;
+				}
+				if (ferror(df) || fflush(df) != 0 ||
+				    fclose(df) != 0) {
+					if (err_msg)
+						win_swprintf(err_msg, err_cap,
+							     L"暂存文件落盘失败");
+					goto cleanup;
+				}
+				if (is_img && !win_is_safe_image_file(stg)) {
+					DeleteFileW(stg);
+					valid = false;
+				}
+			} else {
+				/* 不支持的条目仅安全跳过载荷 */
+				while (rem > 0) {
+					size_t want = rem > 65536 ? 65536 : (size_t)rem;
+					size_t nr = fread(io_buf, 1, want, fp);
+
+					if (nr != want) {
+						if (err_msg)
+							win_swprintf(err_msg, err_cap,
+								     L"备份文件提前截断");
+						goto cleanup;
+					}
+					rem -= nr;
+				}
+			}
+		}
+
+		if (valid) {
+			int dup_idx = -1;
+			int new_prio = (is_android_fav || is_android_pl ||
+					is_android_cov) ? 1 : 2;
+
+			for (k = 0; k < icount; ++k) {
+				if (_wcsicmp(items[k].dst_path, dst) == 0) {
+					dup_idx = k;
+					break;
+				}
+			}
+			if (dup_idx >= 0) {
+				int old_prio = items[dup_idx].committed ? 2 : 1;
+
+				/* 同目标路径去重：原生格式（TSV）优先于兼容转换格式（JSON） */
+				if (new_prio >= old_prio) {
+					DeleteFileW(items[dup_idx].stage_path);
+					win_swprintf(items[dup_idx].stage_path,
+						     WIN_PATH_CAP, L"%ls", stg);
+					items[dup_idx].committed = (new_prio == 2);
+				} else {
+					DeleteFileW(stg);
+				}
+			} else {
+				struct staged_bak_item *it;
+
+				if (icount >= icap) {
+					int nc = icap ? icap * 2 : 64;
+					struct staged_bak_item *ni = realloc(
+						items, (size_t)nc * sizeof(*ni));
+
+					if (!ni) {
+						if (err_msg)
+							win_swprintf(err_msg, err_cap,
+								     L"内存不足，恢复中止");
+						goto cleanup;
+					}
+					items = ni;
+					icap = nc;
+				}
+				it = &items[icount++];
+				memset(it, 0, sizeof(*it));
+				win_swprintf(it->stage_path, WIN_PATH_CAP, L"%ls", stg);
+				win_swprintf(it->dst_path, WIN_PATH_CAP, L"%ls", dst);
+				it->committed = (new_prio == 2);
 			}
 		}
 	}
+
+	/* 阶段 2：严格校验 LUMIEOF1 尾标后才开始提交 */
 	if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, BAK_EOF, 8) != 0) {
 		if (err_msg)
 			win_swprintf(err_msg, err_cap, L"备份尾部校验失败");
 		goto cleanup;
 	}
+
+	/* 阶段 3：提交前备份原有文件，任何替换失败立即完整回滚 */
+	for (k = 0; k < icount; ++k) {
+		items[k].committed = false;
+		if (win_is_regular_file(items[k].dst_path)) {
+			win_swprintf(items[k].undo_path, WIN_PATH_CAP,
+				     L"%ls\\undo_%d.dat", stage_dir, k);
+			if (!bak_copy_file_simple(items[k].dst_path,
+						  items[k].undo_path)) {
+				if (err_msg)
+					win_swprintf(err_msg, err_cap,
+						     L"无法备份现有文件，恢复已取消");
+				goto cleanup;
+			}
+			items[k].had_prev = true;
+		}
+	}
+	for (k = 0; k < icount; ++k) {
+		if (!bak_move_or_copy(items[k].stage_path,
+				      items[k].dst_path)) {
+			int r;
+
+			for (r = k - 1; r >= 0; --r) {
+				if (items[r].had_prev)
+					bak_move_or_copy(items[r].undo_path,
+							 items[r].dst_path);
+				else
+					DeleteFileW(items[r].dst_path);
+			}
+			if (err_msg)
+				win_swprintf(err_msg, err_cap,
+					     L"恢复写入失败（文件被占用或无权限），已回滚");
+			goto cleanup;
+		}
+		items[k].committed = true;
+	}
+
 	ok = true;
 	if (out_files)
-		*out_files = restored;
+		*out_files = icount;
 
 cleanup:
+	if (items) {
+		for (k = 0; k < icount; ++k) {
+			if (items[k].stage_path[0])
+				DeleteFileW(items[k].stage_path);
+			if (items[k].undo_path[0])
+				DeleteFileW(items[k].undo_path);
+		}
+		free(items);
+	}
+	if (stage_dir[0])
+		RemoveDirectoryW(stage_dir);
 	free(io_buf);
 	if (fp)
 		fclose(fp);
@@ -642,7 +1301,9 @@ static char *parse_json_string_at(const char *quote_start, size_t max_bytes)
 							p += 6;
 						}
 					}
-					if (cp < 0x80U) {
+					if (cp == 0) {
+						/* 过滤 NUL 字符防止截断 C 字符串 */
+					} else if (cp < 0x80U) {
 						out[o++] = (char)cp;
 					} else if (cp < 0x800U) {
 						out[o++] = (char)(0xC0U |

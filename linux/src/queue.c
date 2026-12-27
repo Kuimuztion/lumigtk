@@ -110,6 +110,72 @@ void queue_free(struct play_queue *q)
 	g_clear_pointer(&q->history, g_ptr_array_unref);
 	g_clear_pointer(&q->up_next, g_ptr_array_unref);
 	g_clear_pointer(&q->current, g_free);
+	g_clear_pointer(&q->resume_path, g_free);
+}
+
+static void replace_path_in_array(GPtrArray *arr, const char *old_path,
+				  const char *new_path)
+{
+	guint i;
+
+	if (!arr)
+		return;
+	for (i = 0; i < arr->len; ++i) {
+		const char *p = g_ptr_array_index(arr, i);
+
+		if (p && strcmp(p, old_path) == 0) {
+			g_free(g_ptr_array_index(arr, i));
+			arr->pdata[i] = g_strdup(new_path);
+		}
+	}
+}
+
+static void remove_path_in_array(GPtrArray *arr, const char *path)
+{
+	guint k;
+
+	if (!arr)
+		return;
+	for (k = arr->len; k > 0; --k) {
+		const char *p = g_ptr_array_index(arr, k - 1);
+
+		if (p && strcmp(p, path) == 0)
+			g_ptr_array_remove_index(arr, k - 1);
+	}
+}
+
+void queue_on_rename(struct play_queue *q, const char *old_path,
+		     const char *new_path)
+{
+	if (!q || !old_path || !*old_path || !new_path || !*new_path ||
+	    strcmp(old_path, new_path) == 0)
+		return;
+	replace_path_in_array(q->tracks, old_path, new_path);
+	replace_path_in_array(q->shuffle_bag, old_path, new_path);
+	replace_path_in_array(q->history, old_path, new_path);
+	replace_path_in_array(q->up_next, old_path, new_path);
+	if (q->current && strcmp(q->current, old_path) == 0) {
+		g_free(q->current);
+		q->current = g_strdup(new_path);
+	}
+	if (q->resume_path && strcmp(q->resume_path, old_path) == 0) {
+		g_free(q->resume_path);
+		q->resume_path = g_strdup(new_path);
+	}
+}
+
+void queue_on_delete(struct play_queue *q, const char *path)
+{
+	if (!q || !path || !*path)
+		return;
+	remove_path_in_array(q->tracks, path);
+	remove_path_in_array(q->shuffle_bag, path);
+	remove_path_in_array(q->history, path);
+	remove_path_in_array(q->up_next, path);
+	if (q->current && strcmp(q->current, path) == 0)
+		g_clear_pointer(&q->current, g_free);
+	if (q->resume_path && strcmp(q->resume_path, path) == 0)
+		g_clear_pointer(&q->resume_path, g_free);
 }
 
 void queue_set_tracks(struct play_queue *q, const char *const *paths, int n)
@@ -137,11 +203,14 @@ void queue_set_tracks(struct play_queue *q, const char *const *paths, int n)
 	for (k = q->up_next->len; k > 0; --k) {
 		const char *p = g_ptr_array_index(q->up_next, k - 1);
 
-		if (!contains_path(q->tracks, p))
+		if (!contains_path(q->tracks, p) &&
+		    !g_file_test(p, G_FILE_TEST_IS_REGULAR))
 			g_ptr_array_remove_index(q->up_next, k - 1);
 	}
 	if (q->current && !contains_path(q->tracks, q->current))
 		g_clear_pointer(&q->current, g_free);
+	if (q->resume_path && !contains_path(q->tracks, q->resume_path))
+		g_clear_pointer(&q->resume_path, g_free);
 }
 
 void queue_set_mode(struct play_queue *q, enum play_mode mode)
@@ -211,6 +280,17 @@ const char *queue_next(struct play_queue *q, bool natural_end)
 			if (contains_path(q->tracks, head)) {
 				const char *res = move_to(q, head);
 
+				g_clear_pointer(&q->resume_path, g_free);
+				g_free(head);
+				return res;
+			}
+			if (g_file_test(head, G_FILE_TEST_IS_REGULAR)) {
+				const char *res;
+
+				if (!q->resume_path && q->current &&
+				    contains_path(q->tracks, q->current))
+					q->resume_path = g_strdup(q->current);
+				res = move_to(q, head);
 				g_free(head);
 				return res;
 			}
@@ -218,9 +298,14 @@ const char *queue_next(struct play_queue *q, bool natural_end)
 		}
 	}
 	/* 单曲曲库特例：任何模式下自然播完或切歌均持续重播 */
-	if (n == 1)
+	if (n == 1) {
+		g_clear_pointer(&q->resume_path, g_free);
 		return move_to(q, g_ptr_array_index(q->tracks, 0));
+	}
 	cur = index_of(q->tracks, q->current);
+	if (cur < 0 && q->resume_path)
+		cur = index_of(q->tracks, q->resume_path);
+	g_clear_pointer(&q->resume_path, g_free);
 	switch (q->mode) {
 	case MODE_REPEAT_ONE:
 		if (natural_end && cur >= 0)

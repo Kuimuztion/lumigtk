@@ -789,6 +789,105 @@ static void ensure_cache_locked(void)
 	}
 }
 
+void win_covers_reload_cache(void)
+{
+	lock_cov();
+	free(g_cov_cache.items);
+	memset(&g_cov_cache, 0, sizeof(g_cov_cache));
+	g_cov_cache_loaded = false;
+	unlock_cov();
+}
+
+int win_covers_merge_tsv(const char *tsv_utf8)
+{
+	wchar_t cdir[WIN_PATH_CAP];
+	const char *p = tsv_utf8;
+	int added = 0;
+	bool dirty = false;
+
+	if (!p || !*p || !win_covers_dir(cdir, WIN_PATH_CAP))
+		return 0;
+	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+	    (unsigned char)p[2] == 0xBF)
+		p += 3;
+	lock_cov();
+	ensure_cache_locked();
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t)(nl - p) : strlen(p);
+		char line[WIN_PATH_CAP * 4 + 512];
+
+		if (len >= sizeof(line))
+			len = sizeof(line) - 1;
+		memcpy(line, p, len);
+		line[len] = '\0';
+		p = nl ? nl + 1 : p + len;
+		while (len > 0 && (line[len - 1] == '\r' ||
+				   line[len - 1] == '\n'))
+			line[--len] = '\0';
+		if (!line[0] || line[0] == '#')
+			continue;
+		{
+			char *t1 = strchr(line, '\t');
+			char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+			wchar_t *wtr;
+			wchar_t *wauto;
+			wchar_t *wcus;
+
+			if (!t1 || !t2)
+				continue;
+			*t1++ = '\0';
+			*t2++ = '\0';
+			wtr = win_utf8_to_wide(line);
+			wauto = *t1 ? win_utf8_to_wide(t1) : NULL;
+			wcus = *t2 ? win_utf8_to_wide(t2) : NULL;
+			if (wtr && win_is_safe_basename(wtr)) {
+				struct cover_rec *r = table_upsert(&g_cov_cache,
+								   wtr);
+				bool row_changed = false;
+
+				if (r && win_is_safe_basename(wauto) &&
+				    !r->auto_file[0]) {
+					wchar_t fp[WIN_PATH_CAP];
+
+					if (win_swprintf(fp, WIN_PATH_CAP,
+							 L"%ls\\%ls", cdir,
+							 wauto) > 0 &&
+					    win_is_regular_file(fp)) {
+						win_swprintf(r->auto_file, 256,
+							     L"%ls", wauto);
+						row_changed = true;
+					}
+				}
+				if (r && win_is_safe_basename(wcus) &&
+				    !r->custom_file[0]) {
+					wchar_t fp[WIN_PATH_CAP];
+
+					if (win_swprintf(fp, WIN_PATH_CAP,
+							 L"%ls\\%ls", cdir,
+							 wcus) > 0 &&
+					    win_is_regular_file(fp)) {
+						win_swprintf(r->custom_file,
+							     256, L"%ls", wcus);
+						row_changed = true;
+					}
+				}
+				if (row_changed) {
+					dirty = true;
+					++added;
+				}
+			}
+			free(wtr);
+			free(wauto);
+			free(wcus);
+		}
+	}
+	if (dirty)
+		table_save_locked(&g_cov_cache);
+	unlock_cov();
+	return added;
+}
+
 bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 			 size_t cap, bool *out_is_custom)
 {

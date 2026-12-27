@@ -896,6 +896,7 @@ class VideoImporter(
                 startSec: Double,
                 endSec: Double,
         ): File? {
+                val wantsTrim = startSec > 0.0 || endSec > 0.0
                 audioDir.mkdirs()
                 val dstM4a = TrackLibrary.uniqueAudioFile(audioDir, title, "m4a")
                 val tmpM4a = File(workDir, "opt_out.m4a")
@@ -904,6 +905,9 @@ class VideoImporter(
                                 dstM4a = tmpM4a,
                                 startSec = startSec,
                                 endSec = endSec,
+                                isCancelled = {
+                                        cancelled.get() || Thread.currentThread().isInterrupted
+                                },
                         )
                 ) {
                         checkCancelled()
@@ -914,7 +918,9 @@ class VideoImporter(
                 }
                 tmpM4a.delete()
                 dstM4a.delete()
-                if (!TrackLibrary.isSupportedAudio(produced.name)) {
+                checkCancelled()
+                // 指定了裁剪区间时，严禁静默回退未裁剪的完整原文件
+                if (wantsTrim || !TrackLibrary.isSupportedAudio(produced.name)) {
                         return null
                 }
                 val ext = produced.extension.lowercase().ifEmpty { "m4a" }

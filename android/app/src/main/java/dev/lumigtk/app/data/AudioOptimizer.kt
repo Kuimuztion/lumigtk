@@ -384,8 +384,10 @@ class AudioOptimizer(private val context: Context) {
                                 TrackOutcome.FAILED -> failed++
                                 TrackOutcome.KEPT_ORIGINAL -> Unit
                         }
-                        val added = enqueueNewPending(audioDir, queue, seen)
-                        totalCount += added
+                        if (queue.isEmpty() && !isCancelled()) {
+                                val added = enqueueNewPending(audioDir, queue, seen)
+                                totalCount += added
+                        }
                 }
                 return OptSummary(optimized, skippedBusy, failed, savedTotal)
         }
@@ -437,6 +439,23 @@ class AudioOptimizer(private val context: Context) {
                         return TrackOptResult(TrackOutcome.SKIPPED_BUSY)
                 }
                 val title = src.nameWithoutExtension
+                val chCount = probeChannelCount(src)
+                if (chCount > 2) {
+                        markOptimized(src)
+                        onProgress(
+                                OptProgress(
+                                        doneCount = index + 1,
+                                        totalCount = total,
+                                        currentTitle = title,
+                                        currentFraction = 1f,
+                                        bytesSaved = savedBefore,
+                                        oldName = src.name,
+                                        newName = src.name,
+                                        libraryChanged = false,
+                                ),
+                        )
+                        return TrackOptResult(TrackOutcome.KEPT_ORIGINAL)
+                }
                 val oldSize = src.length()
                 val oldMtime = src.lastModified()
                 val tmpM4a = newTempM4aFile()
@@ -584,6 +603,27 @@ class AudioOptimizer(private val context: Context) {
                         }
                         map[dst.name] = buildRecord(dst)
                         saveRecordsLocked(map)
+                }
+        }
+
+        private fun probeChannelCount(src: File): Int {
+                val extractor = MediaExtractor()
+                return try {
+                        extractor.setDataSource(src.absolutePath)
+                        for (i in 0 until extractor.trackCount) {
+                                val fmt = extractor.getTrackFormat(i)
+                                if (fmt.getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")) {
+                                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                                return fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                        }
+                                        break
+                                }
+                        }
+                        0
+                } catch (_: Exception) {
+                        0
+                } finally {
+                        runCatching { extractor.release() }
                 }
         }
 
@@ -745,6 +785,11 @@ private class TranscodeSession(
                         MediaFormat.KEY_PCM_ENCODING,
                         AudioFormat.ENCODING_PCM_16BIT,
                 )
+                if (srcChannels > 2) {
+                        throw IllegalArgumentException(
+                                "Unsupported multichannel audio ($srcChannels ch): preserving original",
+                        )
+                }
                 outChannels = srcChannels.coerceIn(1, 2)
 
                 // 先赋值给成员变量再 configure/start，确保抛异常时 finally 可稳定释放原生编解码器
@@ -785,6 +830,11 @@ private class TranscodeSession(
                 if (!isSupportedPcmEncoding(pcmEncoding)) {
                         throw IllegalArgumentException(
                                 "Unsupported PCM encoding: $pcmEncoding",
+                        )
+                }
+                if (srcChannels > 2) {
+                        throw IllegalArgumentException(
+                                "Unsupported multichannel audio ($srcChannels ch): preserving original",
                         )
                 }
                 outChannels = srcChannels.coerceIn(1, 2)

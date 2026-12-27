@@ -1963,10 +1963,18 @@ static void do_next_track(void)
 {
 	int nxt = win_queue_next(&g_app.queue, false);
 
-	if (nxt < 0)
+	if (nxt == WIN_QUEUE_EXTERNAL) {
+		int ti = find_track(g_app.queue.current);
+
+		if (ti >= 0)
+			play_track(ti);
+		else
+			set_status(L"已经是最后一首");
+	} else if (nxt < 0) {
 		set_status(L"已经是最后一首");
-	else
+	} else {
 		play_queue_index(nxt);
+	}
 }
 
 static void handle_eos(uintptr_t gen)
@@ -1988,6 +1996,15 @@ static void handle_eos(uintptr_t gen)
 		return;
 	}
 	idx = win_queue_next(&g_app.queue, true);
+	if (idx == WIN_QUEUE_EXTERNAL) {
+		int ti = find_track(g_app.queue.current);
+
+		if (ti >= 0) {
+			play_track(ti);
+			return;
+		}
+		idx = -1;
+	}
 	if (idx < 0) {
 		win_player_stop();
 		clear_playback_state();
@@ -2621,6 +2638,7 @@ static void do_rename_track(int idx)
 				      b->new_fname);
 	win_favorites_on_track_rename(&g_app.favorites, b->old_fname,
 				      b->new_fname);
+	win_queue_on_rename(&g_app.queue, b->old_path, b->new_path);
 	clear_thumb_cache();
 	save_current_track_order();
 	scan_library();
@@ -2702,6 +2720,7 @@ static void do_delete_track(int idx)
 	win_lyrics_on_delete(fname);
 	win_playlists_on_track_delete(&g_app.playlists, fname);
 	win_favorites_on_track_delete(&g_app.favorites, fname);
+	win_queue_on_delete(&g_app.queue, path);
 	clear_thumb_cache();
 	for (i = idx; i + 1 < g_app.track_count; ++i)
 		g_app.tracks[i] = g_app.tracks[i + 1];
@@ -3436,11 +3455,80 @@ static void do_open_lan_sync_flow(void)
 	}
 }
 
+struct win_bak_job {
+	HWND	hwnd;
+	wchar_t	path[WIN_PATH_CAP];
+	bool	is_export;
+	bool	include_audio;
+};
+
+struct win_bak_done_res {
+	bool	is_export;
+	bool	ok;
+	int	count;
+	wchar_t	err[256];
+};
+
+static volatile LONG g_bak_inflight;
+
+static DWORD WINAPI backup_worker_proc(LPVOID arg)
+{
+	struct win_bak_job *job = arg;
+	struct win_bak_done_res *res = calloc(1, sizeof(*res));
+
+	if (res) {
+		res->is_export = job->is_export;
+		if (job->is_export)
+			res->ok = win_backup_export(job->path,
+						    job->include_audio,
+						    &res->count,
+						    res->err, 256);
+		else
+			res->ok = win_backup_import(job->path, &res->count,
+						    res->err, 256);
+		if (!PostMessageW(job->hwnd, WM_APP_BACKUP_DONE, 0,
+				  (LPARAM)res))
+			free(res);
+	}
+	InterlockedExchange(&g_bak_inflight, 0);
+	free(job);
+	return 0;
+}
+
+static void start_backup_job(bool is_export, const wchar_t *path,
+			     bool include_audio)
+{
+	struct win_bak_job *job;
+	HANDLE th;
+
+	if (InterlockedCompareExchange(&g_bak_inflight, 1, 0) != 0) {
+		set_status(L"已有备份任务正在进行中，请稍候…");
+		return;
+	}
+	job = calloc(1, sizeof(*job));
+	if (!job) {
+		InterlockedExchange(&g_bak_inflight, 0);
+		return;
+	}
+	job->hwnd = g_app.hwnd;
+	win_swprintf(job->path, WIN_PATH_CAP, L"%ls", path);
+	job->is_export = is_export;
+	job->include_audio = include_audio;
+	th = CreateThread(NULL, 0, backup_worker_proc, job, 0, NULL);
+	if (!th) {
+		free(job);
+		InterlockedExchange(&g_bak_inflight, 0);
+		set_status(L"无法启动备份工作线程");
+		return;
+	}
+	CloseHandle(th);
+	set_status(is_export ? L"正在后台打包导出迁移包…"
+			     : L"正在后台校验并恢复迁移包…");
+}
+
 static void do_export_backup_flow(void)
 {
 	wchar_t dst[WIN_PATH_CAP] = { 0 };
-	wchar_t err[256] = { 0 };
-	int cnt = 0;
 	int inc;
 
 	inc = MessageBoxW(
@@ -3455,43 +3543,16 @@ static void do_export_backup_flow(void)
 		return;
 	flush_listen_stats();
 	win_settings_save(&g_app.cfg);
-	if (win_backup_export(dst, inc == IDYES, &cnt, err, 256)) {
-		wchar_t msg[128];
-
-		win_swprintf(msg, 128, L"迁移包导出成功（共打包 %d 个文件）", cnt);
-		set_status(msg);
-	} else {
-		set_status(err[0] ? err : L"导出迁移包失败");
-	}
+	start_backup_job(true, dst, inc == IDYES);
 }
 
 static void do_import_backup_flow(void)
 {
 	wchar_t src[WIN_PATH_CAP] = { 0 };
-	wchar_t err[256] = { 0 };
-	int cnt = 0;
 
 	if (!win_pick_backup_open(g_app.hwnd, src, WIN_PATH_CAP))
 		return;
-	if (win_backup_import(src, &cnt, err, 256)) {
-		wchar_t msg[160];
-
-		win_settings_load(&g_app.cfg);
-		win_meta_reload_cache();
-		win_audio_fx_reload_cache();
-		win_player_set_eq(g_app.cfg.eq_enabled, g_app.cfg.eq_bands);
-		win_playlists_load(&g_app.playlists);
-		win_favorites_load(&g_app.favorites);
-		clear_thumb_cache();
-		scan_library();
-		recompute_active_palette();
-		request_wallpaper_async();
-		win_swprintf(msg, 160, L"迁移包恢复成功（共恢复 %d 个文件）", cnt);
-		set_status(msg);
-		InvalidateRect(g_app.hwnd, NULL, FALSE);
-	} else {
-		set_status(err[0] ? err : L"恢复迁移包失败");
-	}
+	start_backup_job(false, src, false);
 }
 
 static void do_check_update_flow(void)
@@ -4012,6 +4073,8 @@ static void execute_batch_action(int btn_idx)
 				win_favorites_on_track_delete(
 					&g_app.favorites,
 					g_app.tracks[i].fname);
+				win_queue_on_delete(&g_app.queue,
+						    g_app.tracks[i].path);
 				++deleted;
 			}
 		}
@@ -9173,6 +9236,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		if (ev) {
 			if (ev->ok) {
 				win_meta_reload_cache();
+				win_covers_reload_cache();
 				win_playlists_load(&g_app.playlists);
 				win_favorites_load(&g_app.favorites);
 				clear_thumb_cache();
@@ -9182,6 +9246,47 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			MessageBoxW(hwnd, ev->message, L"局域网同步",
 				    MB_OK | (ev->ok ? MB_ICONINFORMATION
 						    : MB_ICONWARNING));
+			free(ev);
+			InvalidateRect(hwnd, NULL, FALSE);
+		}
+		return 0;
+	}
+	case WM_APP_BACKUP_DONE: {
+		struct win_bak_done_res *ev = (struct win_bak_done_res *)lp;
+
+		if (ev) {
+			if (ev->ok && ev->is_export) {
+				wchar_t msg[160];
+
+				win_swprintf(msg, 160,
+					     L"迁移包导出成功（共打包 %d 个文件）",
+					     ev->count);
+				set_status(msg);
+			} else if (ev->ok && !ev->is_export) {
+				wchar_t msg[160];
+
+				win_settings_load(&g_app.cfg);
+				win_meta_reload_cache();
+				win_covers_reload_cache();
+				win_audio_fx_reload_cache();
+				win_player_set_eq(g_app.cfg.eq_enabled,
+						  g_app.cfg.eq_bands);
+				win_playlists_load(&g_app.playlists);
+				win_favorites_load(&g_app.favorites);
+				clear_thumb_cache();
+				scan_library();
+				recompute_active_palette();
+				request_wallpaper_async();
+				win_swprintf(msg, 160,
+					     L"迁移包恢复成功（共恢复 %d 个文件）",
+					     ev->count);
+				set_status(msg);
+			} else {
+				set_status(ev->err[0] ? ev->err
+						      : (ev->is_export
+								 ? L"导出迁移包失败"
+								 : L"恢复迁移包失败"));
+			}
 			free(ev);
 			InvalidateRect(hwnd, NULL, FALSE);
 		}
@@ -9327,8 +9432,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 		if (ev) {
 			if (ev->old_fname[0] && ev->new_fname[0] &&
 			    _wcsicmp(ev->old_fname, ev->new_fname) != 0) {
+				wchar_t adir[WIN_PATH_CAP];
+				wchar_t old_p[WIN_PATH_CAP];
+				wchar_t new_p[WIN_PATH_CAP];
 				int ti;
 
+				win_audio_opt_rename_record(ev->old_fname,
+							    ev->new_fname);
+				win_audio_fx_on_rename(ev->old_fname,
+						       ev->new_fname);
+				win_meta_on_rename(ev->old_fname,
+						   ev->new_fname);
 				win_covers_on_rename(ev->old_fname,
 						     ev->new_fname);
 				win_lyrics_on_rename(ev->old_fname,
@@ -9339,6 +9453,16 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 				win_favorites_on_track_rename(&g_app.favorites,
 							      ev->old_fname,
 							      ev->new_fname);
+				if (win_audio_dir(adir, WIN_PATH_CAP)) {
+					win_swprintf(old_p, WIN_PATH_CAP,
+						     L"%ls\\%ls", adir,
+						     ev->old_fname);
+					win_swprintf(new_p, WIN_PATH_CAP,
+						     L"%ls\\%ls", adir,
+						     ev->new_fname);
+					win_queue_on_rename(&g_app.queue,
+							    old_p, new_p);
+				}
 				clear_thumb_cache();
 				for (ti = 0; ti < g_app.track_count; ++ti) {
 					if (_wcsicmp(g_app.tracks[ti].fname,

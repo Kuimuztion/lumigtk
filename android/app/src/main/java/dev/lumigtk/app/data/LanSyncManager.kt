@@ -339,6 +339,14 @@ class LanSyncManager(
                                 val params = parseQuery(uri.substringAfter('?'))
                                 val cat = params["cat"].orEmpty()
                                 val name = params["name"].orEmpty()
+                                if (cat == "meta" && name == "covers.tsv") {
+                                        sendText(
+                                                out, 200, "OK",
+                                                "text/plain; charset=utf-8",
+                                                coverStore.exportCoversTsv(),
+                                        )
+                                        return
+                                }
                                 if (cat == "meta" && (name == "playlists.tsv" || name == "favorites.tsv") &&
                                         playlistStore != null
                                 ) {
@@ -374,7 +382,7 @@ class LanSyncManager(
                 obj.put("audio", listDirArray(library.audioDir(), true))
                 obj.put("covers", listDirArray(coverStore.coversDir(), false))
                 obj.put("lyrics", listDirArray(lyricsManager.lyricsDir(), false))
-                obj.put("meta", JSONArray(listOf("tags.tsv", "playlists.tsv", "favorites.tsv")))
+                obj.put("meta", JSONArray(listOf("tags.tsv", "playlists.tsv", "favorites.tsv", "covers.tsv")))
                 return obj.toString()
         }
 
@@ -424,6 +432,7 @@ class LanSyncManager(
                 val idToName = HashMap<String, String>()
                 var curName = ""
                 var added = 0
+                var dirty = false
                 tsv.removePrefix("\uFEFF").lineSequence().forEach { raw ->
                         val line = raw.trimEnd('\r', '\n')
                         if (line.isBlank() || line.startsWith("#")) return@forEach
@@ -431,13 +440,19 @@ class LanSyncManager(
                                 val cols = line.substring(2).split('\t')
                                 if (cols.size >= 2 && cols[0].isNotBlank() && cols[1].isNotBlank()) {
                                         val rid = cols[0].trim()
-                                        val rname = cols[1].trim()
+                                        val rname = cols[1].trim().take(64)
                                         curName = rname
                                         idToName[rid] = rname
                                         if (cur.none { it.name.equals(rname, ignoreCase = true) }) {
-                                                val created = ps.createPlaylist(cur, rname)
-                                                cur.clear()
-                                                cur.addAll(created.first)
+                                                val newId = java.util.UUID.randomUUID()
+                                                        .toString().replace("-", "").take(12)
+                                                cur.add(
+                                                        dev.lumigtk.app.model.PlaylistItem(
+                                                                id = newId,
+                                                                name = rname,
+                                                        ),
+                                                )
+                                                dirty = true
                                         }
                                 }
                         } else if (line.startsWith("T\t")) {
@@ -459,11 +474,12 @@ class LanSyncManager(
                                                         trackNames = cur[idx].trackNames + trk,
                                                 )
                                                 added++
+                                                dirty = true
                                         }
                                 }
                         }
                 }
-                if (added > 0) ps.savePlaylists(cur)
+                if (dirty) ps.savePlaylists(cur)
                 return added
         }
 
@@ -542,6 +558,8 @@ class LanSyncManager(
                 val nf = if (!favTsv.isNullOrBlank()) mergeRemoteFavoritesTsv(favTsv) else 0
                 val plTsv = httpGetText(host, port, pin, "/api/file?cat=meta&name=playlists.tsv")
                 val np = if (!plTsv.isNullOrBlank()) mergeRemotePlaylistsTsv(plTsv) else 0
+                val covTsv = httpGetText(host, port, pin, "/api/file?cat=meta&name=covers.tsv")
+                if (!covTsv.isNullOrBlank()) coverStore.mergeCoversTsv(covTsv)
                 return LanSyncPullResult(
                         ok = true,
                         audioAdded = na,

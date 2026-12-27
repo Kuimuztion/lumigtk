@@ -272,10 +272,11 @@ void win_queue_set_tracks(struct win_queue_nav *q, const wchar_t *const *paths,
 	}
 	q->hist_count = dst;
 
-	/* 过滤待播队列中已从曲库删除的曲目 */
+	/* 过滤待播队列中已不存在的曲目，保留跨列表真实存在的插播曲目 */
 	dst = 0;
 	for (i = 0; i < q->up_next_count; ++i) {
-		if (find_in_tracks(q, q->up_next[i]) >= 0)
+		if (find_in_tracks(q, q->up_next[i]) >= 0 ||
+		    win_is_regular_file(q->up_next[i]))
 			q->up_next[dst++] = q->up_next[i];
 		else
 			free(q->up_next[i]);
@@ -284,6 +285,8 @@ void win_queue_set_tracks(struct win_queue_nav *q, const wchar_t *const *paths,
 
 	if (q->current[0] && find_in_tracks(q, q->current) < 0)
 		q->current[0] = L'\0';
+	if (q->resume_path[0] && find_in_tracks(q, q->resume_path) < 0)
+		q->resume_path[0] = L'\0';
 }
 
 void win_queue_set_mode(struct win_queue_nav *q, enum win_play_mode mode)
@@ -309,6 +312,8 @@ void win_queue_on_selected(struct win_queue_nav *q, const wchar_t *path)
 		push_history(q, q->current);
 	win_swprintf(q->current, WIN_PATH_CAP, L"%ls", path);
 	q->current[WIN_PATH_CAP - 1] = L'\0';
+	if (find_in_tracks(q, path) >= 0)
+		q->resume_path[0] = L'\0';
 	bag_remove_path(q, path);
 }
 
@@ -330,18 +335,41 @@ int win_queue_next(struct win_queue_nav *q, bool natural_end)
 					sizeof(q->up_next[0]));
 			--q->up_next_count;
 			hit = find_in_tracks(q, head);
-			free(head);
-			if (hit >= 0)
+			if (hit >= 0) {
+				free(head);
+				q->resume_path[0] = L'\0';
 				return move_to_index(q, hit);
+			}
+			if (win_is_regular_file(head)) {
+				/* 跨列表插播：记录原列表回退点并保留当前作用域 */
+				if (!q->resume_path[0] &&
+				    find_in_tracks(q, q->current) >= 0)
+					win_swprintf(q->resume_path,
+						     WIN_PATH_CAP, L"%ls",
+						     q->current);
+				if (q->current[0] &&
+				    _wcsicmp(q->current, head) != 0)
+					push_history(q, q->current);
+				win_swprintf(q->current, WIN_PATH_CAP, L"%ls",
+					     head);
+				q->current[WIN_PATH_CAP - 1] = L'\0';
+				free(head);
+				return WIN_QUEUE_EXTERNAL;
+			}
+			free(head);
 		}
 	}
 	/* 单曲曲库：任意模式下自然播完或切歌均持续重播 */
 	if (q->count == 1) {
+		q->resume_path[0] = L'\0';
 		win_swprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
 		q->current[WIN_PATH_CAP - 1] = L'\0';
 		return 0;
 	}
 	cur = find_in_tracks(q, q->current);
+	if (cur < 0 && q->resume_path[0])
+		cur = find_in_tracks(q, q->resume_path);
+	q->resume_path[0] = L'\0';
 	switch (q->mode) {
 	case WIN_MODE_REPEAT_ONE:
 		if (natural_end && cur >= 0)
@@ -492,4 +520,71 @@ void win_queue_up_next_clear(struct win_queue_nav *q)
 	for (i = 0; i < q->up_next_count; ++i)
 		free(q->up_next[i]);
 	q->up_next_count = 0;
+}
+
+static void replace_path_in_list(wchar_t **arr, int count,
+				 const wchar_t *old_path,
+				 const wchar_t *new_path)
+{
+	int i;
+
+	for (i = 0; i < count; ++i) {
+		if (arr[i] && _wcsicmp(arr[i], old_path) == 0) {
+			wchar_t *cp = dup_wide(new_path);
+
+			if (cp) {
+				free(arr[i]);
+				arr[i] = cp;
+			}
+		}
+	}
+}
+
+static int remove_path_in_list(wchar_t **arr, int count, const wchar_t *path)
+{
+	int i;
+	int dst = 0;
+
+	for (i = 0; i < count; ++i) {
+		if (arr[i] && _wcsicmp(arr[i], path) == 0)
+			free(arr[i]);
+		else
+			arr[dst++] = arr[i];
+	}
+	return dst;
+}
+
+void win_queue_on_rename(struct win_queue_nav *q, const wchar_t *old_path,
+			 const wchar_t *new_path)
+{
+	if (!q || !old_path || !*old_path || !new_path || !*new_path ||
+	    _wcsicmp(old_path, new_path) == 0)
+		return;
+	replace_path_in_list(q->paths, q->count, old_path, new_path);
+	replace_path_in_list(q->bag, q->bag_count, old_path, new_path);
+	replace_path_in_list(q->history, q->hist_count, old_path, new_path);
+	replace_path_in_list(q->up_next, q->up_next_count, old_path, new_path);
+	if (q->current[0] && _wcsicmp(q->current, old_path) == 0) {
+		win_swprintf(q->current, WIN_PATH_CAP, L"%ls", new_path);
+		q->current[WIN_PATH_CAP - 1] = L'\0';
+	}
+	if (q->resume_path[0] && _wcsicmp(q->resume_path, old_path) == 0) {
+		win_swprintf(q->resume_path, WIN_PATH_CAP, L"%ls", new_path);
+		q->resume_path[WIN_PATH_CAP - 1] = L'\0';
+	}
+}
+
+void win_queue_on_delete(struct win_queue_nav *q, const wchar_t *path)
+{
+	if (!q || !path || !*path)
+		return;
+	q->count = remove_path_in_list(q->paths, q->count, path);
+	q->bag_count = remove_path_in_list(q->bag, q->bag_count, path);
+	q->hist_count = remove_path_in_list(q->history, q->hist_count, path);
+	q->up_next_count =
+		remove_path_in_list(q->up_next, q->up_next_count, path);
+	if (q->current[0] && _wcsicmp(q->current, path) == 0)
+		q->current[0] = L'\0';
+	if (q->resume_path[0] && _wcsicmp(q->resume_path, path) == 0)
+		q->resume_path[0] = L'\0';
 }

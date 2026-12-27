@@ -18,6 +18,7 @@ enum win_play_mode {
 };
 
 #define WIN_QUEUE_MAX_HISTORY	128
+#define WIN_QUEUE_EXTERNAL	(-2)
 
 /*
  * struct win_queue_nav - 纯随机无放回遍历与播放队列导航器
@@ -33,6 +34,7 @@ struct win_queue_nav {
 	int			count;
 	enum win_play_mode	mode;
 	wchar_t			current[WIN_PATH_CAP];
+	wchar_t			resume_path[WIN_PATH_CAP];
 	wchar_t			**bag;
 	int			bag_count;
 	int			bag_cap;
@@ -119,6 +121,17 @@ const wchar_t *win_queue_up_next_get(const struct win_queue_nav *q, int index);
  * win_queue_up_next_remove - 移除待播队列指定下标条目
  */
 void win_queue_up_next_remove(struct win_queue_nav *q, int index);
+
+/*
+ * win_queue_on_rename - 曲目改名或优化换扩展名时同步更新队列/历史/待播与回退路径
+ */
+void win_queue_on_rename(struct win_queue_nav *q, const wchar_t *old_path,
+			 const wchar_t *new_path);
+
+/*
+ * win_queue_on_delete - 曲目删除时从队列/历史/待播与回退路径中移除
+ */
+void win_queue_on_delete(struct win_queue_nav *q, const wchar_t *path);
 
 /*
  * win_queue_up_next_clear - 清空待播队列

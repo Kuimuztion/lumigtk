@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "common.h"
+#include "covers.h"
 #include "meta.h"
 #include "playlists.h"
 #include "sync.h"
@@ -321,7 +322,7 @@ static char *build_manifest_json(void)
 	g_free(dir);
 
 	g_string_append(out,
-		",\"meta\":[\"tags.tsv\",\"playlists.tsv\",\"favorites.tsv\"]}");
+		",\"meta\":[\"tags.tsv\",\"playlists.tsv\",\"favorites.tsv\",\"covers.tsv\"]}");
 	return g_string_free(out, FALSE);
 }
 
@@ -377,7 +378,8 @@ static char *resolve_cat_file(const char *cat, const char *name)
 	} else if (strcmp(cat, "meta") == 0) {
 		if (strcmp(name, "tags.tsv") == 0 ||
 		    strcmp(name, "playlists.tsv") == 0 ||
-		    strcmp(name, "favorites.tsv") == 0)
+		    strcmp(name, "favorites.tsv") == 0 ||
+		    strcmp(name, "covers.tsv") == 0)
 			dir = config_dir();
 	}
 	if (dir) {
@@ -1459,6 +1461,15 @@ static gpointer pull_worker(gpointer p)
 				 "/api/file?cat=meta&name=playlists.tsv",
 				 NULL, false, &pl) && pl)
 			pl_added = merge_remote_playlists_tsv(pl);
+		{
+			char *cov = NULL;
+
+			if (http_get_lan(job->host, job->port, job->pin,
+					 "/api/file?cat=meta&name=covers.tsv",
+					 NULL, false, &cov) && cov)
+				covers_merge_tsv(cov);
+			g_free(cov);
+		}
 		job->ok = true;
 		g_snprintf(job->message, sizeof(job->message),
 			   "局域网同步完成：+%d 曲目、+%d 封面、+%d 歌词、+%d 收藏、+%d 歌单条目",

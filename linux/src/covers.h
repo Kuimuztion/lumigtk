@@ -39,6 +39,8 @@ bool covers_clear_custom(const char *track_fname);
  */
 bool covers_extract_embedded(const char *audio_path, const char *track_fname);
 
+void covers_reload_cache(void);
+int covers_merge_tsv(const char *tsv_utf8);
 void covers_on_rename(const char *old_fname, const char *new_fname);
 void covers_on_delete(const char *track_fname);
 

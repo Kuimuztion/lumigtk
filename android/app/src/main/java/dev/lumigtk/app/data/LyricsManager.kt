@@ -846,7 +846,7 @@ class LyricsManager(private val context: Context) {
                         val parsed = parseLrcText(lyric)
                         if (parsed.size < 3) continue
                         val (mergedText, transCount) = if (tlyric.isNotBlank()) {
-                                mergeTlyric(parsed, tlyric)
+                                mergeTlyric(lyric, parsed, tlyric)
                         } else {
                                 Pair(lyric, 0)
                         }
@@ -858,11 +858,12 @@ class LyricsManager(private val context: Context) {
         }
 
         private fun mergeTlyric(
+                rawOrig: String,
                 orig: List<LyricLine>,
                 tlyricText: String,
         ): Pair<String, Int> {
                 val tLines = parseLrcText(tlyricText)
-                if (tLines.isEmpty()) return Pair(serializeBilingual(orig), 0)
+                if (tLines.isEmpty()) return Pair(rawOrig, 0)
                 var merged = 0
                 val out = orig.map { ln ->
                         if (ln.trans.isNotEmpty() || ln.text.isBlank()) return@map ln
@@ -884,7 +885,10 @@ class LyricsManager(private val context: Context) {
                                 ln
                         }
                 }
-                return Pair(serializeBilingual(out), merged)
+                return Pair(
+                        if (merged > 0) injectTranslationsIntoRawLrc(rawOrig, out) else rawOrig,
+                        merged,
+                )
         }
 
         private fun serializeBilingual(lines: List<LyricLine>): String {
@@ -927,7 +931,6 @@ class LyricsManager(private val context: Context) {
                         val txt = ln.text
                         if (isMetaLyricLine(txt)) continue
                         total++
-                        if (ln.trans.isNotEmpty()) continue
                         val hasCjk = hasCjkHanzi(txt)
                         val hasJa = txt.any { it in '\u3040'..'\u30FF' }
                         val hasKo = txt.any {
@@ -965,12 +968,134 @@ class LyricsManager(private val context: Context) {
                 }.getOrNull()
         }
 
+        private fun shouldTranslateLine(txt: String, lang: String): Boolean {
+                if (txt.isBlank() || isMetaLyricLine(txt)) return false
+                val hasCjk = hasCjkHanzi(txt)
+                val hasJa = txt.any { it in '\u3040'..'\u30FF' }
+                val hasKo = txt.any {
+                        it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF'
+                }
+                val hasEn = txt.any { it in 'a'..'z' || it in 'A'..'Z' }
+                return when (lang) {
+                        "ja" -> hasJa
+                        "ko" -> hasKo && !hasJa
+                        else -> hasEn && !hasCjk && !hasJa && !hasKo
+                }
+        }
+
+        private fun stripInlineElrc(raw: String): String {
+                val sb = StringBuilder(raw.length)
+                var inTag = false
+                for (ch in raw) {
+                        if (ch == '<') {
+                                inTag = true
+                                continue
+                        }
+                        if (inTag) {
+                                if (ch == '>') inTag = false
+                                continue
+                        }
+                        sb.append(ch)
+                }
+                return sb.toString().trim()
+        }
+
+        private fun parseRawLrcTsMs(tag: String): Long? {
+                val inner = tag.trim()
+                val colon = inner.indexOf(':')
+                if (colon <= 0) return null
+                val mins = inner.substring(0, colon).toLongOrNull() ?: return null
+                val rest = inner.substring(colon + 1)
+                val dot = rest.indexOfFirst { it == '.' || it == ':' }
+                val secs = (if (dot >= 0) rest.substring(0, dot) else rest).toLongOrNull() ?: return null
+                var ms = 0L
+                if (dot >= 0) {
+                        val f = rest.substring(dot + 1).take(3).filter { it.isDigit() }
+                        if (f.isNotEmpty()) {
+                                ms = when (f.length) {
+                                        1 -> f.toLong() * 100L
+                                        2 -> f.toLong() * 10L
+                                        else -> f.toLong()
+                                }
+                        }
+                }
+                return mins * 60_000L + secs * 1000L + ms
+        }
+
+        private fun injectTranslationsIntoRawLrc(
+                rawLrc: String,
+                lines: List<LyricLine>,
+        ): String {
+                if (lines.none { it.trans.isNotEmpty() && it.text.isNotEmpty() }) return rawLrc
+                val used = BooleanArray(lines.size)
+                val sb = StringBuilder(rawLrc.length + 1024)
+                val parts = rawLrc.split('\n')
+                for (idx in parts.indices) {
+                        val rawLine = parts[idx]
+                        val hadCr = rawLine.endsWith('\r')
+                        val line = if (hadCr) rawLine.dropLast(1) else rawLine
+                        var tr: String? = null
+                        if (line.startsWith('[')) {
+                                var pos = 0
+                                var hasTs = false
+                                var rawTs: Long? = null
+                                while (pos < line.length && line[pos] == '[') {
+                                        val rb = line.indexOf(']', pos)
+                                        if (rb <= pos + 1 || !line[pos + 1].isDigit()) break
+                                        if (rawTs == null) {
+                                                rawTs = parseRawLrcTsMs(line.substring(pos + 1, rb))
+                                        }
+                                        hasTs = true
+                                        pos = rb + 1
+                                }
+                                if (hasTs && pos < line.length) {
+                                        val body = line.substring(pos)
+                                        if (!body.contains(" // ")) {
+                                                val clean = stripInlineElrc(body)
+                                                var best = -1
+                                                var bestDiff = Long.MAX_VALUE
+                                                for (k in lines.indices) {
+                                                        val ln = lines[k]
+                                                        if (used[k] || ln.trans.isEmpty() || ln.text != clean) {
+                                                                continue
+                                                        }
+                                                        if (rawTs != null) {
+                                                                val d = kotlin.math.abs(ln.timeMs - rawTs)
+                                                                if (d < bestDiff) {
+                                                                        bestDiff = d
+                                                                        best = k
+                                                                }
+                                                        } else {
+                                                                best = k
+                                                                break
+                                                        }
+                                                }
+                                                if (best >= 0) {
+                                                        used[best] = true
+                                                        tr = lines[best].trans
+                                                }
+                                        }
+                                }
+                        }
+                        sb.append(line)
+                        if (!tr.isNullOrEmpty()) {
+                                sb.append(" // ").append(tr)
+                        }
+                        if (hadCr) sb.append('\r')
+                        if (idx < parts.lastIndex) sb.append('\n')
+                }
+                return sb.toString()
+        }
+
         private fun ensureBilingualFile(dst: File): Int {
                 if (!dst.isFile) return 0
                 val raw = runCatching { dst.readText(Charsets.UTF_8) }.getOrNull() ?: return 0
                 val lines = parseLrcText(raw).toMutableList()
-                if (lines.isEmpty() || lines.any { it.trans.isNotEmpty() }) return 0
+                if (lines.isEmpty()) return 0
                 val lang = detectForeignLang(lines) ?: return 0
+                if (lines.none { it.trans.isEmpty() && shouldTranslateLine(it.text, lang) }) {
+                        return 0
+                }
                 var i = 0
                 var chunksDone = 0
                 var totalTr = 0
@@ -981,7 +1106,7 @@ class LyricsManager(private val context: Context) {
                         while (i < lines.size && idxs.size < 10) {
                                 val txt = lines[i].text
                                 if (txt.isBlank() || lines[i].trans.isNotEmpty() ||
-                                        hasCjkHanzi(txt) || isMetaLyricLine(txt)
+                                        !shouldTranslateLine(txt, lang)
                                 ) {
                                         i++
                                         continue
@@ -1011,8 +1136,9 @@ class LyricsManager(private val context: Context) {
                                 }
                         }
                 }
-                if (totalTr > 0 && writeLrcAtomic(dst, serializeBilingual(lines))) {
-                        return totalTr
+                if (totalTr > 0) {
+                        val merged = injectTranslationsIntoRawLrc(raw, lines)
+                        if (writeLrcAtomic(dst, merged)) return totalTr
                 }
                 return 0
         }

@@ -21,12 +21,16 @@ struct play_queue {
 	GPtrArray	*history;	/* char * 历史栈 */
 	GPtrArray	*up_next;	/* char * 临时待播队列 */
 	char		*current;	/* 当前曲目路径 */
+	char		*resume_path;	/* 跨列表插播前的原列表回退路径 */
 	enum play_mode	mode;
 };
 
 void queue_init(struct play_queue *q);
 void queue_free(struct play_queue *q);
 void queue_set_tracks(struct play_queue *q, const char *const *paths, int n);
+void queue_on_rename(struct play_queue *q, const char *old_path,
+		     const char *new_path);
+void queue_on_delete(struct play_queue *q, const char *path);
 void queue_set_mode(struct play_queue *q, enum play_mode mode);
 void queue_on_selected(struct play_queue *q, const char *path);
 

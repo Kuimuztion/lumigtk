@@ -2003,15 +2003,6 @@ static bool json_extract_nested_lyric(const char *json, const char *section,
 	return false;
 }
 
-static bool has_cjk_hanzi_w(const wchar_t *s)
-{
-	for (; s && *s; ++s) {
-		if (*s >= 0x4E00 && *s <= 0x9FFF)
-			return true;
-	}
-	return false;
-}
-
 static bool is_meta_lyric_line_w(const wchar_t *s)
 {
 	if (!s || !*s)
@@ -2048,8 +2039,6 @@ static const char *detect_foreign_lang(const struct win_lyrics_doc *doc)
 		if (!txt || !*txt || is_meta_lyric_line_w(txt))
 			continue;
 		++total;
-		if (doc->lines[i].trans[0] != L'\0')
-			continue;
 		for (p = txt; *p; ++p) {
 			if (*p >= 0x4E00 && *p <= 0x9FFF)
 				has_cjk = true;
@@ -2084,15 +2073,271 @@ static const char *detect_foreign_lang(const struct win_lyrics_doc *doc)
 	return "en";
 }
 
-static bool doc_has_any_trans(const struct win_lyrics_doc *doc)
+static bool append_lrc_buf(char **buf, size_t *len, size_t *cap,
+			   const char *s, size_t slen);
+
+static bool should_translate_line_w(const wchar_t *txt, const char *lang)
+{
+	const wchar_t *p;
+	bool has_cjk = false;
+	bool has_ja = false;
+	bool has_ko = false;
+	bool has_en = false;
+
+	if (!txt || !*txt || !lang || is_meta_lyric_line_w(txt))
+		return false;
+	for (p = txt; *p; ++p) {
+		if (*p >= 0x4E00 && *p <= 0x9FFF)
+			has_cjk = true;
+		else if (*p >= 0x3040 && *p <= 0x30FF)
+			has_ja = true;
+		else if ((*p >= 0xAC00 && *p <= 0xD7AF) ||
+			 (*p >= 0x1100 && *p <= 0x11FF))
+			has_ko = true;
+		else if ((*p >= L'a' && *p <= L'z') ||
+			 (*p >= L'A' && *p <= L'Z'))
+			has_en = true;
+	}
+	if (strcmp(lang, "ja") == 0)
+		return has_ja;
+	if (strcmp(lang, "ko") == 0)
+		return has_ko && !has_ja;
+	return has_en && !has_cjk && !has_ja && !has_ko;
+}
+
+static bool has_untranslated_foreign_w(const struct win_lyrics_doc *doc,
+				       const char *lang)
 {
 	int i;
 
 	for (i = 0; doc && i < doc->count; ++i) {
-		if (doc->lines[i].trans[0] != L'\0')
+		if (doc->lines[i].trans[0] == L'\0' &&
+		    should_translate_line_w(doc->lines[i].text, lang))
 			return true;
 	}
 	return false;
+}
+
+static void strip_inline_elrc_u8(const char *src, char *dst, size_t cap)
+{
+	size_t o = 0;
+	bool in_tag = false;
+	const char *p = src;
+
+	while (p && *p && o + 1 < cap) {
+		if (*p == '<') {
+			in_tag = true;
+			++p;
+			continue;
+		}
+		if (in_tag) {
+			if (*p == '>')
+				in_tag = false;
+			++p;
+			continue;
+		}
+		dst[o++] = *p++;
+	}
+	while (o > 0 && (dst[o - 1] == ' ' || dst[o - 1] == '\t'))
+		--o;
+	dst[o] = '\0';
+}
+
+static bool parse_raw_lrc_ts_ms(const char *s, const char *rb, int64_t *out_ms)
+{
+	int mins = 0;
+	int secs = 0;
+	int frac = 0;
+	int fdiv = 1;
+	const char *p = s + 1;
+
+	if (!s || !rb || p >= rb || !isdigit((unsigned char)*p))
+		return false;
+	while (p < rb && isdigit((unsigned char)*p))
+		mins = mins * 10 + (*p++ - '0');
+	if (p >= rb || *p != ':')
+		return false;
+	++p;
+	if (p >= rb || !isdigit((unsigned char)*p))
+		return false;
+	while (p < rb && isdigit((unsigned char)*p))
+		secs = secs * 10 + (*p++ - '0');
+	if (p < rb && (*p == '.' || *p == ':')) {
+		++p;
+		while (p < rb && isdigit((unsigned char)*p) && fdiv < 1000) {
+			frac = frac * 10 + (*p++ - '0');
+			fdiv *= 10;
+		}
+	}
+	*out_ms = (int64_t)mins * 60000LL + (int64_t)secs * 1000LL +
+		  (int64_t)frac * (1000 / fdiv);
+	return true;
+}
+
+/*
+ * inject_trans_into_raw_lrc - 原样保留元数据、offset、多时间戳与 ELRC 逐字标记，
+ * 按时间戳与顺序游标匹配，仅在尚无 " // " 译文的对应歌词行尾追加译文。
+ */
+static bool inject_trans_into_raw_lrc(const char *raw_lrc,
+				      const struct win_lyrics_doc *doc,
+				      char **out_lrc)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	size_t cap = 0;
+	const char *p = raw_lrc;
+	char *t_cache = NULL;
+	uint8_t *used;
+	int i;
+
+	if (!raw_lrc || !doc || doc->count <= 0 || !out_lrc)
+		return false;
+	*out_lrc = NULL;
+	used = calloc((size_t)doc->count, 1);
+	if (!used)
+		return false;
+	if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+	    (unsigned char)p[2] == 0xBF) {
+		if (!append_lrc_buf(&buf, &len, &cap, p, 3)) {
+			free(used);
+			return false;
+		}
+		p += 3;
+	}
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+		size_t line_len = raw_len;
+		bool had_cr = false;
+		bool appended_tr = false;
+		bool has_raw_ts = false;
+		int64_t raw_ts = 0;
+
+		if (line_len > 0 && p[line_len - 1] == '\r') {
+			--line_len;
+			had_cr = true;
+		}
+		if (line_len > 0 && p[0] == '[') {
+			const char *cur = p;
+			const char *end = p + line_len;
+			bool has_ts = false;
+
+			while (cur < end && *cur == '[') {
+				const char *rb = memchr(cur, ']',
+							(size_t)(end - cur));
+
+				if (!rb || cur + 1 >= rb ||
+				    !isdigit((unsigned char)cur[1]))
+					break;
+				if (!has_raw_ts &&
+				    parse_raw_lrc_ts_ms(cur, rb, &raw_ts))
+					has_raw_ts = true;
+				has_ts = true;
+				cur = rb + 1;
+			}
+			if (has_ts && cur < end) {
+				size_t body_len = (size_t)(end - cur);
+				char *body = malloc(body_len + 1);
+				char clean[1024];
+
+				if (body) {
+					memcpy(body, cur, body_len);
+					body[body_len] = '\0';
+					if (!strstr(body, " // ")) {
+						const char *b = body;
+
+						while (*b == ' ' || *b == '\t')
+							++b;
+						strip_inline_elrc_u8(
+							b, clean,
+							sizeof(clean));
+						if (clean[0]) {
+							wchar_t *wc =
+								win_utf8_to_wide(
+									clean);
+
+							if (wc) {
+								int best = -1;
+								int64_t adj_ts =
+									raw_ts +
+									doc->offset_ms;
+								int64_t best_diff =
+									0x7FFFFFFFFFFFFFFFLL;
+
+								if (adj_ts < 0)
+									adj_ts = 0;
+								for (i = 0; i < doc->count; ++i) {
+									if (used[i] ||
+									    !doc->lines[i].trans[0] ||
+									    wcscmp(doc->lines[i].text, wc) != 0)
+										continue;
+									if (has_raw_ts) {
+										int64_t d = doc->lines[i].time_ms - adj_ts;
+
+										if (d < 0)
+											d = -d;
+										if (d < best_diff) {
+											best_diff = d;
+											best = i;
+										}
+									} else {
+										best = i;
+										break;
+									}
+								}
+								if (best >= 0) {
+									used[best] = 1;
+									t_cache = win_wide_to_utf8(doc->lines[best].trans);
+								}
+								free(wc);
+							}
+						}
+					}
+					free(body);
+				}
+			}
+		}
+		if (!append_lrc_buf(&buf, &len, &cap, p, line_len)) {
+			free(t_cache);
+			free(used);
+			free(buf);
+			return false;
+		}
+		if (t_cache && *t_cache) {
+			appended_tr =
+				append_lrc_buf(&buf, &len, &cap, " // ", 4) &&
+				append_lrc_buf(&buf, &len, &cap, t_cache,
+					       strlen(t_cache));
+			free(t_cache);
+			t_cache = NULL;
+			if (!appended_tr) {
+				free(used);
+				free(buf);
+				return false;
+			}
+		} else {
+			free(t_cache);
+			t_cache = NULL;
+		}
+		if (had_cr && !append_lrc_buf(&buf, &len, &cap, "\r", 1)) {
+			free(used);
+			free(buf);
+			return false;
+		}
+		if (nl) {
+			if (!append_lrc_buf(&buf, &len, &cap, "\n", 1)) {
+				free(used);
+				free(buf);
+				return false;
+			}
+			p = nl + 1;
+		} else {
+			break;
+		}
+	}
+	free(used);
+	*out_lrc = buf;
+	return buf != NULL;
 }
 
 static bool append_lrc_buf(char **buf, size_t *len, size_t *cap,
@@ -2114,69 +2359,6 @@ static bool append_lrc_buf(char **buf, size_t *len, size_t *cap,
 	*len += slen;
 	(*buf)[*len] = '\0';
 	return true;
-}
-
-static bool serialize_bilingual_doc(const struct win_lyrics_doc *doc,
-				    char **out_lrc)
-{
-	char *buf = NULL;
-	size_t len = 0;
-	size_t cap = 0;
-	int i;
-
-	if (!doc || doc->count <= 0 || !out_lrc)
-		return false;
-	*out_lrc = NULL;
-	for (i = 0; i < doc->count; ++i) {
-		int64_t ms = doc->lines[i].time_ms;
-		int64_t mins = ms / 60000;
-		int64_t secs = (ms / 1000) % 60;
-		int64_t rem = ms % 1000;
-		char hdr[48];
-		char *t_u8 = win_wide_to_utf8(doc->lines[i].text);
-		char *tr_u8 = doc->lines[i].trans[0]
-				      ? win_wide_to_utf8(doc->lines[i].trans)
-				      : NULL;
-		int hlen;
-
-		if (ms < 0)
-			ms = 0;
-		hlen = snprintf(hdr, sizeof(hdr), "[%02lld:%02lld.%03lld]",
-				(long long)mins, (long long)secs,
-				(long long)rem);
-		if (hlen <= 0 || !append_lrc_buf(&buf, &len, &cap,
-						 hdr, (size_t)hlen)) {
-			free(t_u8);
-			free(tr_u8);
-			free(buf);
-			return false;
-		}
-		if (t_u8 && *t_u8 &&
-		    !append_lrc_buf(&buf, &len, &cap, t_u8, strlen(t_u8))) {
-			free(t_u8);
-			free(tr_u8);
-			free(buf);
-			return false;
-		}
-		if (tr_u8 && *tr_u8) {
-			if (!append_lrc_buf(&buf, &len, &cap, " // ", 4) ||
-			    !append_lrc_buf(&buf, &len, &cap,
-					    tr_u8, strlen(tr_u8))) {
-				free(t_u8);
-				free(tr_u8);
-				free(buf);
-				return false;
-			}
-		}
-		free(t_u8);
-		free(tr_u8);
-		if (!append_lrc_buf(&buf, &len, &cap, "\n", 1)) {
-			free(buf);
-			return false;
-		}
-	}
-	*out_lrc = buf;
-	return buf != NULL && *buf != '\0';
 }
 
 static int merge_tlyric_into_doc(struct win_lyrics_doc *orig,
@@ -2313,7 +2495,7 @@ static int translate_doc_mymemory(struct win_lyrics_doc *doc, const char *lang)
 			size_t ulen;
 
 			if (!txt || !*txt || doc->lines[i].trans[0] != L'\0' ||
-			    has_cjk_hanzi_w(txt) || is_meta_lyric_line_w(txt)) {
+			    !should_translate_line_w(txt, lang)) {
 				++i;
 				continue;
 			}
@@ -2449,31 +2631,62 @@ static bool is_instrumental_name(const char *obj, const char *oend)
 	       strstr(name, "\xE7\xBA\xAF\xE9\x9F\xB3\xE4\xB9\x90");
 }
 
+static bool read_file_utf8_raw(const wchar_t *path, char **out_buf)
+{
+	FILE *fp = _wfopen(path, L"rb");
+	long sz;
+	char *buf;
+
+	*out_buf = NULL;
+	if (!fp)
+		return false;
+	if (fseek(fp, 0, SEEK_END) != 0 || (sz = ftell(fp)) <= 0 ||
+	    sz > 4 * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0) {
+		fclose(fp);
+		return false;
+	}
+	buf = malloc((size_t)sz + 1);
+	if (!buf) {
+		fclose(fp);
+		return false;
+	}
+	if (fread(buf, 1, (size_t)sz, fp) != (size_t)sz) {
+		free(buf);
+		fclose(fp);
+		return false;
+	}
+	buf[sz] = '\0';
+	fclose(fp);
+	*out_buf = buf;
+	return true;
+}
+
 static int ensure_managed_lrc_bilingual(const wchar_t *track_fname)
 {
 	wchar_t path[WIN_PATH_CAP];
 	struct win_lyrics_doc doc = { 0 };
 	const char *lang;
 	int added;
+	char *raw = NULL;
 	char *merged = NULL;
 
 	if (!managed_lrc_path(track_fname, path, WIN_PATH_CAP) ||
 	    !win_is_regular_file(path) || !parse_lrc_file(path, &doc))
 		return 0;
-	if (doc_has_any_trans(&doc)) {
-		win_lyrics_free(&doc);
-		return 0;
-	}
 	lang = detect_foreign_lang(&doc);
-	if (!lang) {
+	if (!lang || !has_untranslated_foreign_w(&doc, lang)) {
 		win_lyrics_free(&doc);
 		return 0;
 	}
 	added = translate_doc_mymemory(&doc, lang);
-	if (added > 0 && serialize_bilingual_doc(&doc, &merged) && merged) {
+	if (added > 0 && read_file_utf8_raw(path, &raw) &&
+	    inject_trans_into_raw_lrc(raw, &doc, &merged) && merged) {
 		if (!write_managed_lrc_atomic(track_fname, merged, true))
 			added = 0;
+	} else {
+		added = 0;
 	}
+	free(raw);
 	free(merged);
 	win_lyrics_free(&doc);
 	return added;
@@ -2609,8 +2822,9 @@ static bool try_fetch_netease(const wchar_t *query, const wchar_t *track_fname,
 						tcnt = merge_tlyric_into_doc(
 							&check, tlrc);
 						if (tcnt > 0 &&
-						    serialize_bilingual_doc(
-							    &check, &merged) &&
+						    inject_trans_into_raw_lrc(
+							    lrc, &check,
+							    &merged) &&
 						    merged)
 							save_txt = merged;
 					}

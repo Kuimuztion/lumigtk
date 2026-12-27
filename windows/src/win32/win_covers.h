@@ -81,6 +81,16 @@ bool win_covers_set_auto(const wchar_t *track_fname, const wchar_t *src_image);
 bool win_covers_clear_custom(const wchar_t *track_fname);
 
 /*
+ * win_covers_reload_cache - 丢弃内存封面索引缓存，下次读取时从 covers.tsv 重载
+ */
+void win_covers_reload_cache(void);
+
+/*
+ * win_covers_merge_tsv - 安全并集合并远端 covers.tsv（不覆盖已有自定义封面）
+ */
+int win_covers_merge_tsv(const char *tsv_utf8);
+
+/*
  * win_covers_on_rename - 曲目重命名或音频优化换扩展名时同步迁移封面记录
  */
 void win_covers_on_rename(const wchar_t *old_fname, const wchar_t *new_fname);

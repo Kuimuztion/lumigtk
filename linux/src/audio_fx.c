@@ -545,7 +545,10 @@ static gpointer trim_worker(gpointer p)
 {
 	struct trim_job *job = p;
 	const char *ext = strrchr(job->audio_path, '.');
-	char *tmp;
+	char *parent;
+	char *tmpl;
+	char *stage_dir;
+	char *tmp = NULL;
 	char ss[32];
 	char to[32];
 	char *out = NULL;
@@ -553,7 +556,18 @@ static gpointer trim_worker(gpointer p)
 
 	if (!ext || strlen(ext) > 12)
 		ext = ".m4a";
-	tmp = g_strdup_printf("%s.trim_tmp%s", job->audio_path, ext);
+	parent = g_path_get_dirname(job->audio_path);
+	tmpl = g_build_filename(parent, ".lumi_trim_XXXXXX", NULL);
+	g_free(parent);
+	stage_dir = g_mkdtemp(tmpl);
+	tmpl = NULL;
+	if (!stage_dir) {
+		job->ok = false;
+		job->message = g_strdup("无损裁剪失败（无法创建临时目录）");
+		g_idle_add(trim_done_idle, job);
+		return NULL;
+	}
+	tmp = g_strdup_printf("%s/out%s", stage_dir, ext);
 	g_ascii_formatd(ss, sizeof(ss), "%.3f", job->start_sec);
 	g_ascii_formatd(to, sizeof(to), "%.3f", job->end_sec);
 	{
@@ -576,11 +590,13 @@ static gpointer trim_worker(gpointer p)
 				"已完成无损裁剪 (%.1fs - %.1fs)",
 				job->start_sec, job->end_sec);
 		} else {
-			g_unlink(tmp);
 			job->ok = false;
 			job->message = error_message("无损裁剪失败", err);
 		}
 	}
+	g_unlink(tmp);
+	g_rmdir(stage_dir);
+	g_free(stage_dir);
 	g_free(tmp);
 	g_free(out);
 	g_free(err);

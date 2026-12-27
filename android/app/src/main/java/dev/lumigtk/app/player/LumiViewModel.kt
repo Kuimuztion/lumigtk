@@ -89,6 +89,7 @@ data class LumiUiState(
         val waveformBars: List<Float> = emptyList(),
         val abAMs: Long = -1L,
         val abBMs: Long = -1L,
+        val abTrackPath: String = "",
         val smartFilter: SmartPlaylistFilter = SmartPlaylistFilter.ALL,
         val multiSelectMode: Boolean = false,
         val selectedTrackPaths: Set<String> = emptySet(),
@@ -330,12 +331,17 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val mc = controller
                 val dur = mc?.duration?.coerceAtLeast(0L) ?: 0L
                 val curPos = mc?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                val prevPath = _uiState.value.currentTrackPath
+                val trackChanged = path != prevPath
                 if (suppressingTransitionPersist) {
                         _uiState.update {
                                 it.copy(
                                         currentTrackPath = path,
                                         durationMs = dur,
                                         upNextPaths = nav.upNextSnapshot(),
+                                        abAMs = if (trackChanged) -1L else it.abAMs,
+                                        abBMs = if (trackChanged) -1L else it.abBMs,
+                                        abTrackPath = if (trackChanged) "" else it.abTrackPath,
                                 )
                         }
                         refreshCurrentTrackVisualsAndLyrics(path)
@@ -348,6 +354,9 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 positionMs = curPos,
                                 durationMs = dur,
                                 upNextPaths = nav.upNextSnapshot(),
+                                abAMs = if (trackChanged) -1L else it.abAMs,
+                                abBMs = if (trackChanged) -1L else it.abBMs,
+                                abTrackPath = if (trackChanged) "" else it.abTrackPath,
                         )
                 }
                 refreshCurrentTrackVisualsAndLyrics(path)
@@ -614,7 +623,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 prog.newName,
                         )
                         val refreshed = library.scanTracks(order)
-                        nav.updateTracks(refreshed)
+                        syncNavigatorPreservingScope(refreshed)
                         val snap = coverStore.snapshotMap()
                         _uiState.update {
                                 it.copy(
@@ -688,7 +697,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val refreshed = withContext(Dispatchers.IO) {
                         library.scanTracks(store.loadTrackOrder())
                 }
-                nav.updateTracks(refreshed)
+                syncNavigatorPreservingScope(refreshed)
                 val mb = "%.1f".format(summary.bytesSaved / (1024.0 * 1024.0))
                 val msg = "曲库体积优化完成：优化 ${summary.optimizedCount} 首，释放 $mb MB"
                 _uiState.update {
@@ -909,23 +918,24 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val fname = File(trackPath).name
                 fxJob = viewModelScope.launch {
-                        val (gainDb, wf) = withContext(Dispatchers.IO) {
-                                var loadedEnv = audioFx.loadEnvelope(fname)
+                        val (gainDb, envSnap) = withContext(Dispatchers.IO) {
+                                var env = audioFx.readEnvelopeSnapshot(fname)
                                 var cachedDb = audioFx.getGainDb(fname)
-                                if (cachedDb == null || !loadedEnv) {
+                                if (cachedDb == null || env == null) {
                                         val measured = audioFx.analyzeTrack(trackPath, fname)
                                         if (measured != null) cachedDb = measured
-                                        loadedEnv = audioFx.loadEnvelope(fname)
+                                        env = audioFx.readEnvelopeSnapshot(fname)
                                 }
-                                val bars = if (loadedEnv) {
-                                        audioFx.sampleWaveform(64).toList()
-                                } else {
-                                        emptyList()
-                                }
-                                Pair(cachedDb, bars)
+                                Pair(cachedDb, env)
                         }
                         if (_uiState.value.currentTrackPath != trackPath) {
                                 return@launch
+                        }
+                        audioFx.commitActiveEnvelope(fname, envSnap)
+                        val wf = if (envSnap != null) {
+                                audioFx.sampleWaveform(64).toList()
+                        } else {
+                                emptyList()
                         }
                         if (gainDb != null) {
                                 currentGainLinear = AudioFxEngine.dbToLinear(gainDb)
@@ -996,6 +1006,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 positionMs = 0L,
                                 abAMs = -1L,
                                 abBMs = -1L,
+                                abTrackPath = "",
                                 upNextPaths = nav.upNextSnapshot(),
                                 statusText = "正在播放",
                         )
@@ -1017,6 +1028,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 favorites: List<String> = _uiState.value.favorites,
         ) {
                 val byName = allTracks.associateBy { File(it.path).name }
+                nav.updateLibraryLookup(allTracks)
                 val scoped: List<TrackItem> = when {
                         activeQueueScope == "favorites" -> {
                                 favorites.mapNotNull { byName[it] }
@@ -1386,6 +1398,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 it.copy(
                                         abAMs = pos,
                                         abBMs = keepB,
+                                        abTrackPath = it.currentTrackPath,
                                         statusText = "已设定 A 点：%02d:%02d".format(m, s),
                                 )
                         }
@@ -1405,6 +1418,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         it.copy(
                                 abAMs = a,
                                 abBMs = pos,
+                                abTrackPath = it.currentTrackPath,
                                 statusText = "A-B 区间循环复读已生效",
                         )
                 }
@@ -1417,9 +1431,14 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         setStatus("请先设定有效的 A/B 区间后再一键裁剪")
                         return
                 }
+                if (st.abTrackPath.isNotEmpty() && st.abTrackPath != st.currentTrackPath) {
+                        _uiState.update { it.copy(abAMs = -1L, abBMs = -1L, abTrackPath = "") }
+                        setStatus("曲目已切换，请重新设置 A-B 区间")
+                        return
+                }
                 val startSec = st.abAMs / 1000.0
                 val endSec = st.abBMs / 1000.0
-                _uiState.update { it.copy(abAMs = -1L, abBMs = -1L) }
+                _uiState.update { it.copy(abAMs = -1L, abBMs = -1L, abTrackPath = "") }
                 trimTrackLossless(trk, startSec, endSec)
         }
 
@@ -2610,6 +2629,12 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 updateSettings { it.copy(optimizeAudio = enabled) }
                 if (enabled) {
                         scheduleLibraryOptimization()
+                } else {
+                        optRescanRequested = false
+                        retryOptAfterPlay = false
+                        optJob?.cancel()
+                        optJob = null
+                        _uiState.update { it.copy(optState = OptimizationUiState()) }
                 }
         }
 
