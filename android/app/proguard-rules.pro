@@ -9,9 +9,14 @@
 -keep class com.fasterxml.jackson.** { *; }
 -dontwarn com.fasterxml.jackson.**
 
-# Media3 / ExoPlayer 服务与组件保护
+# Media3 / ExoPlayer 服务与组件保护（精准保留反射入口，提升 R8 裁剪率）
 -keep class dev.lumigtk.app.player.PlaybackService { *; }
--keep class androidx.media3.** { *; }
+-keep class androidx.media3.exoplayer.ExoPlayerImpl { *; }
+-keep class androidx.media3.session.MediaSessionService { *; }
+-keep class androidx.media3.session.MediaSessionStub { *; }
+-keep class androidx.media3.session.MediaControllerImplBase { *; }
+-keep class * extends androidx.media3.exoplayer.audio.AudioProcessor { <init>(...); }
+-keep class * implements androidx.media3.extractor.Extractor { <init>(...); }
 -dontwarn androidx.media3.**
 
 # 避免 R8 针对可选运行时类误报

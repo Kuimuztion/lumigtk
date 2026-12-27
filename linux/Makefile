@@ -8,7 +8,8 @@ TARGET := lumigtk
 SRCS := src/main.c src/common.c src/settings.c src/player.c src/importer.c \
 	src/monet.c src/queue.c src/audio_opt.c src/covers.c src/lyrics.c \
 	src/playlists.c src/widgets.c src/dialogs_gtk.c src/audio_fx.c \
-	src/meta.c src/backup.c src/sync.c src/desktop_ext.c
+	src/meta.c src/backup.c src/sync.c src/desktop_ext.c \
+	src/mpris.c src/poster.c
 OBJS := $(SRCS:.c=.o)
 PKGS := gtk4 gstreamer-1.0 gdk-pixbuf-2.0
 

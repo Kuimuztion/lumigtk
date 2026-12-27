@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "audio_fx.h"
 #include "common.h"
@@ -40,6 +41,7 @@ struct trim_job {
 };
 
 static GMutex fx_lock;
+static GHashTable *rg_cache;
 static uint8_t *active_env;
 static uint32_t active_env_len;
 static char *active_env_track;
@@ -158,22 +160,33 @@ static void rg_save_locked(GHashTable *map)
 	g_free(p);
 }
 
+static void rg_ensure_loaded_locked(void)
+{
+	if (!rg_cache)
+		rg_cache = rg_load_locked();
+}
+
+void audio_fx_reload_cache(void)
+{
+	g_mutex_lock(&fx_lock);
+	g_clear_pointer(&rg_cache, g_hash_table_unref);
+	g_mutex_unlock(&fx_lock);
+}
+
 bool audio_fx_get_gain_db(const char *track_fname, float *out_db)
 {
-	GHashTable *map;
 	const char *val;
 	bool ok = false;
 
 	if (!track_fname || !*track_fname || !out_db)
 		return false;
 	g_mutex_lock(&fx_lock);
-	map = rg_load_locked();
-	val = g_hash_table_lookup(map, track_fname);
+	rg_ensure_loaded_locked();
+	val = g_hash_table_lookup(rg_cache, track_fname);
 	if (val) {
 		*out_db = clamp_db((float)g_ascii_strtod(val, NULL));
 		ok = true;
 	}
-	g_hash_table_unref(map);
 	g_mutex_unlock(&fx_lock);
 	return ok;
 }
@@ -330,18 +343,16 @@ static gpointer fx_worker(gpointer p)
 		if (need) {
 			if (analyze_pcm_file(job->audio_path, env_path,
 					     &gain_db)) {
-				GHashTable *map;
 				char db_s[32];
 
 				g_ascii_formatd(db_s, sizeof(db_s), "%.2f",
 						(double)gain_db);
 				g_mutex_lock(&fx_lock);
-				map = rg_load_locked();
+				rg_ensure_loaded_locked();
 				g_hash_table_replace(
-					map, g_strdup(job->track_fname),
+					rg_cache, g_strdup(job->track_fname),
 					g_strdup(db_s));
-				rg_save_locked(map);
-				g_hash_table_unref(map);
+				rg_save_locked(rg_cache);
 				g_mutex_unlock(&fx_lock);
 				job->gain_db = gain_db;
 				job->has_gain = true;
@@ -453,6 +464,42 @@ double audio_fx_sample_energy(int64_t pos_ms)
 	return res;
 }
 
+bool audio_fx_sample_waveform(double *out_bars, int bar_count)
+{
+	bool ok = false;
+	int i;
+
+	if (!out_bars || bar_count <= 0)
+		return false;
+	g_mutex_lock(&fx_lock);
+	if (active_env && active_env_len > 0) {
+		for (i = 0; i < bar_count; ++i) {
+			uint32_t s0 = (uint32_t)(((uint64_t)i * active_env_len) /
+						 (uint64_t)bar_count);
+			uint32_t s1 = (uint32_t)(((uint64_t)(i + 1) *
+						  active_env_len) /
+						 (uint64_t)bar_count);
+			uint8_t peak = 0;
+			uint32_t k;
+
+			if (s0 >= active_env_len)
+				s0 = active_env_len - 1;
+			if (s1 <= s0)
+				s1 = s0 + 1;
+			if (s1 > active_env_len)
+				s1 = active_env_len;
+			for (k = s0; k < s1; ++k) {
+				if (active_env[k] > peak)
+					peak = active_env[k];
+			}
+			out_bars[i] = (double)peak / 255.0;
+		}
+		ok = true;
+	}
+	g_mutex_unlock(&fx_lock);
+	return ok;
+}
+
 static gboolean trim_done_idle(gpointer p)
 {
 	struct trim_job *job = p;
@@ -486,11 +533,14 @@ static gpointer trim_worker(gpointer p)
 			"ffmpeg", "-nostdin", "-protocol_whitelist", "file",
 			"-y", "-v", "error", "-ss", ss, "-to", to,
 			"-i", job->audio_path, "-map", "0:a:0",
-			"-c", "copy", tmp, NULL,
+			"-map", "0:v?", "-c", "copy", tmp, NULL,
 		};
+		struct stat st;
 
+		/* 强制校验输出文件 >= 1024 字节，杜绝 0 字节或空壳覆盖原音频 */
 		if (run_command(argv, &out, &err) &&
-		    g_file_test(tmp, G_FILE_TEST_IS_REGULAR) &&
+		    stat(tmp, &st) == 0 && S_ISREG(st.st_mode) &&
+		    st.st_size >= 1024 &&
 		    move_or_copy_replace(tmp, job->audio_path)) {
 			audio_fx_on_delete(job->track_fname);
 			job->ok = true;
@@ -542,7 +592,6 @@ bool audio_fx_trim_async(const char *audio_path, const char *track_fname,
 void audio_fx_on_rename(const char *old_fname, const char *new_fname)
 {
 	char *old_env;
-	GHashTable *map;
 	const char *val;
 
 	if (!old_fname || !*old_fname || !new_fname || !*new_fname)
@@ -553,23 +602,21 @@ void audio_fx_on_rename(const char *old_fname, const char *new_fname)
 		g_free(old_env);
 	}
 	g_mutex_lock(&fx_lock);
-	map = rg_load_locked();
-	val = g_hash_table_lookup(map, old_fname);
+	rg_ensure_loaded_locked();
+	val = g_hash_table_lookup(rg_cache, old_fname);
 	if (val) {
 		char *cp = g_strdup(val);
 
-		g_hash_table_remove(map, old_fname);
-		g_hash_table_replace(map, g_strdup(new_fname), cp);
-		rg_save_locked(map);
+		g_hash_table_remove(rg_cache, old_fname);
+		g_hash_table_replace(rg_cache, g_strdup(new_fname), cp);
+		rg_save_locked(rg_cache);
 	}
-	g_hash_table_unref(map);
 	g_mutex_unlock(&fx_lock);
 }
 
 void audio_fx_on_delete(const char *track_fname)
 {
 	char *env;
-	GHashTable *map;
 
 	if (!track_fname || !*track_fname)
 		return;
@@ -584,14 +631,16 @@ void audio_fx_on_delete(const char *track_fname)
 		active_env_len = 0;
 		g_clear_pointer(&active_env_track, g_free);
 	}
-	map = rg_load_locked();
-	if (g_hash_table_remove(map, track_fname))
-		rg_save_locked(map);
-	g_hash_table_unref(map);
+	rg_ensure_loaded_locked();
+	if (g_hash_table_remove(rg_cache, track_fname))
+		rg_save_locked(rg_cache);
 	g_mutex_unlock(&fx_lock);
 }
 
 void audio_fx_shutdown(void)
 {
 	audio_fx_clear_active_envelope();
+	g_mutex_lock(&fx_lock);
+	g_clear_pointer(&rg_cache, g_hash_table_unref);
+	g_mutex_unlock(&fx_lock);
 }

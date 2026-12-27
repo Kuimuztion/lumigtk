@@ -71,10 +71,13 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -117,6 +120,11 @@ fun NowPlayingOverlay(
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
+        onSetAbA: () -> Unit,
+        onSetAbB: () -> Unit,
+        onTrimAb: () -> Unit,
+        onExportLyricsPoster: (MonetPalette) -> Unit,
+        onOpenLyricsEditor: () -> Unit,
 ) {
         val npPal = remember(
                 state.settings.darkMode,
@@ -170,6 +178,11 @@ fun NowPlayingOverlay(
                         onFetchOnlineLyrics = onFetchOnlineLyrics,
                         onClearLyrics = onClearLyrics,
                         onShiftLyricsOffset = onShiftLyricsOffset,
+                        onSetAbA = onSetAbA,
+                        onSetAbB = onSetAbB,
+                        onTrimAb = onTrimAb,
+                        onExportLyricsPoster = { onExportLyricsPoster(npPal) },
+                        onOpenLyricsEditor = onOpenLyricsEditor,
                 )
         }
 }
@@ -194,6 +207,11 @@ private fun NowPlayingBody(
         onFetchOnlineLyrics: (TrackItem) -> Unit,
         onClearLyrics: (TrackItem) -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
+        onSetAbA: () -> Unit,
+        onSetAbB: () -> Unit,
+        onTrimAb: () -> Unit,
+        onExportLyricsPoster: () -> Unit,
+        onOpenLyricsEditor: () -> Unit,
 ) {
         val curTrack = state.tracks.firstOrNull {
                 it.path == state.currentTrackPath
@@ -366,6 +384,15 @@ private fun NowPlayingBody(
                                 frac = frac,
                                 posMs = pos,
                                 durMs = dur,
+                                waveformBars = remember(state.waveformBars) {
+                                        if (state.waveformBars.isNotEmpty()) {
+                                                state.waveformBars.toFloatArray()
+                                        } else {
+                                                null
+                                        }
+                                },
+                                abAMs = state.abAMs,
+                                abBMs = state.abBMs,
                                 isPlaying = state.isPlaying,
                                 playMode = state.settings.playMode,
                                 pal = pal,
@@ -385,6 +412,11 @@ private fun NowPlayingBody(
                                         curTrack?.let(onClearLyrics)
                                 },
                                 onShiftLyricsOffset = onShiftLyricsOffset,
+                                onSetAbA = onSetAbA,
+                                onSetAbB = onSetAbB,
+                                onTrimAb = onTrimAb,
+                                onExportLyricsPoster = onExportLyricsPoster,
+                                onOpenLyricsEditor = onOpenLyricsEditor,
                                 onSeekMute = onSeekMute,
                                 onDragFraction = { dragPreviewFrac = it },
                                 onSeekCommit = { f ->
@@ -419,7 +451,6 @@ private fun NowPlayingBackdrop(
         val wpFile = remember(wallpaperPath) {
                 wallpaperPath.takeIf { it.isNotEmpty() }
                         ?.let(::File)
-                        ?.takeIf { it.isFile }
         }
         if (useCoverBlur && imageBmp != null) {
                 Image(
@@ -541,22 +572,47 @@ private fun CenteredLyricsView(
                                         .clickable { onSeekTo(line.timeMs) }
                                         .padding(vertical = 3.dp, horizontal = 8.dp),
                         ) {
-                                Text(
-                                        text = line.text,
-                                        color = if (active) {
-                                                pal.primary
-                                        } else {
-                                                pal.onSurface.copy(alpha = 0.66f)
-                                        },
-                                        fontSize = if (active) 18.sp else 15.sp,
-                                        fontWeight = if (active) {
-                                                FontWeight.Bold
-                                        } else {
-                                                FontWeight.Normal
-                                        },
-                                        textAlign = TextAlign.Center,
-                                        lineHeight = if (active) 26.sp else 22.sp,
-                                )
+                                if (active && line.words.isNotEmpty() && line.text.isNotEmpty()) {
+                                        val prog = LyricsManager.lineProgress(lines, idx, positionMs)
+                                        val split = (prog * line.text.length).toInt()
+                                                .coerceIn(0, line.text.length)
+                                        val annotated = buildAnnotatedString {
+                                                withStyle(SpanStyle(color = pal.primary)) {
+                                                        append(line.text.substring(0, split))
+                                                }
+                                                withStyle(
+                                                        SpanStyle(
+                                                                color = pal.primary.copy(alpha = 0.45f),
+                                                        ),
+                                                ) {
+                                                        append(line.text.substring(split))
+                                                }
+                                        }
+                                        Text(
+                                                text = annotated,
+                                                fontSize = 18.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                textAlign = TextAlign.Center,
+                                                lineHeight = 26.sp,
+                                        )
+                                } else {
+                                        Text(
+                                                text = line.text,
+                                                color = if (active) {
+                                                        pal.primary
+                                                } else {
+                                                        pal.onSurface.copy(alpha = 0.66f)
+                                                },
+                                                fontSize = if (active) 18.sp else 15.sp,
+                                                fontWeight = if (active) {
+                                                        FontWeight.Bold
+                                                } else {
+                                                        FontWeight.Normal
+                                                },
+                                                textAlign = TextAlign.Center,
+                                                lineHeight = if (active) 26.sp else 22.sp,
+                                        )
+                                }
                                 if (line.trans.isNotEmpty()) {
                                         Text(
                                                 text = line.trans,
@@ -589,6 +645,9 @@ private fun NowPlayingBottomDeck(
         frac: Float,
         posMs: Long,
         durMs: Long,
+        waveformBars: FloatArray?,
+        abAMs: Long,
+        abBMs: Long,
         isPlaying: Boolean,
         playMode: PlayMode,
         pal: MonetPalette,
@@ -600,6 +659,11 @@ private fun NowPlayingBottomDeck(
         onFetchOnlineLyrics: () -> Unit,
         onClearLyrics: () -> Unit,
         onShiftLyricsOffset: (Int) -> Unit,
+        onSetAbA: () -> Unit,
+        onSetAbB: () -> Unit,
+        onTrimAb: () -> Unit,
+        onExportLyricsPoster: () -> Unit,
+        onOpenLyricsEditor: () -> Unit,
         onSeekMute: (Boolean) -> Unit,
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
@@ -699,17 +763,45 @@ private fun NowPlayingBottomDeck(
                         }
                 }
 
+                val hasAbA = abAMs >= 0L
+                val hasAbB = hasAbA && abBMs > abAMs
+                val abAFrac = if (hasAbA && durMs > 0L) (abAMs.toFloat() / durMs.toFloat()) else -1f
+                val abBFrac = if (hasAbB && durMs > 0L) (abBMs.toFloat() / durMs.toFloat()) else -1f
+
                 WavyScrubber(
                         fraction = frac,
                         isPlaying = isPlaying,
                         enabled = hasTrack && durMs > 0L,
                         activeColor = pal.primary,
                         inactiveColor = pal.onSurface.copy(alpha = 0.24f),
+                        waveformBars = waveformBars,
+                        abAFraction = abAFrac,
+                        abBFraction = abBFrac,
+                        abAccentColor = pal.tertiary,
                         onDragStart = { onSeekMute(true) },
                         onDragFraction = onDragFraction,
                         onSeekCommit = onSeekCommit,
                         onSeekCancel = onSeekCancel,
                 )
+
+                // v1.5.0 快捷工具胶囊行：设A / 设B / 裁剪AB / 歌词海报 / 编辑歌词
+                if (hasTrack) {
+                        Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                        ) {
+                                val aLbl = if (hasAbA) "A ${formatMmSsText(abAMs)}" else "设 A 点"
+                                val bLbl = if (hasAbB) "B ${formatMmSsText(abBMs)}" else "设 B 点"
+                                CompactUtilityPill(aLbl, hasAbA, pal, onSetAbA)
+                                CompactUtilityPill(bLbl, hasAbB, pal, onSetAbB)
+                                CompactUtilityPill("裁剪 AB", hasAbB, pal, onTrimAb, enabled = hasAbB)
+                                CompactUtilityPill("歌词海报", false, pal, onExportLyricsPoster)
+                                CompactUtilityPill("编辑歌词", false, pal, onOpenLyricsEditor)
+                        }
+                }
 
                 Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -790,6 +882,40 @@ private fun NowPlayingBottomDeck(
                                 }
                         }
                 }
+        }
+}
+
+@Composable
+private fun CompactUtilityPill(
+        label: String,
+        active: Boolean,
+        pal: MonetPalette,
+        onClick: () -> Unit,
+        enabled: Boolean = true,
+) {
+        Surface(
+                onClick = onClick,
+                enabled = enabled,
+                shape = CircleShape,
+                color = if (active) {
+                        pal.secondaryContainer.copy(alpha = 0.88f)
+                } else {
+                        pal.surfaceContainer.copy(alpha = 0.52f)
+                },
+                contentColor = if (active) pal.onSecondaryContainer else pal.onSurface,
+                border = BorderStroke(
+                        1.dp,
+                        if (active) pal.primary else pal.outlineVariant.copy(alpha = 0.5f),
+                ),
+        ) {
+                Text(
+                        text = label,
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                )
         }
 }
 

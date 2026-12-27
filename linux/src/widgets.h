@@ -19,6 +19,10 @@ void lumi_wavy_scrubber_set_state(GtkWidget *w, double frac, bool playing,
 				  bool enabled);
 void lumi_wavy_scrubber_set_palette(GtkWidget *w,
 				    const struct monet_palette *pal);
+void lumi_wavy_scrubber_set_waveform(GtkWidget *w, const float *bars,
+				     int count);
+void lumi_wavy_scrubber_set_ab(GtkWidget *w, double ab_a_frac,
+			       double ab_b_frac);
 
 /* ---------- 2. 全屏播放页大圆形封面 + 唱片旋转 + M3 极坐标波浪进度环 ---------- */
 

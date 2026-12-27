@@ -77,7 +77,7 @@ bool win_covers_dir(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(base, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\covers", base);
+	n = win_swprintf(out, cap, L"%ls\\covers", base);
 	if (n <= 0 || (size_t)n >= cap)
 		return false;
 	return win_ensure_dir(out);
@@ -90,7 +90,7 @@ static bool index_file_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(base, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\covers.tsv", base);
+	n = win_swprintf(out, cap, L"%ls\\covers.tsv", base);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -125,7 +125,7 @@ static struct cover_rec *table_upsert(struct cover_table *t,
 	}
 	r = &t->items[t->count++];
 	memset(r, 0, sizeof(*r));
-	_snwprintf(r->track_fname, WIN_PATH_CAP, L"%ls", fname);
+	win_swprintf(r->track_fname, WIN_PATH_CAP, L"%ls", fname);
 	r->track_fname[WIN_PATH_CAP - 1] = L'\0';
 	return r;
 }
@@ -172,7 +172,7 @@ static void delete_cover_file_if_unused(const struct cover_table *t,
 		return;
 	if (!win_covers_dir(cdir, WIN_PATH_CAP))
 		return;
-	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", cdir, cfile);
+	win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", cdir, cfile);
 	full[WIN_PATH_CAP - 1] = L'\0';
 	DeleteFileW(full);
 }
@@ -242,7 +242,7 @@ static void table_save_locked(const struct cover_table *t)
 
 	if (!index_file_path(path, WIN_PATH_CAP))
 		return;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
@@ -704,15 +704,15 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 		if (has_adir) {
 			wchar_t afull[WIN_PATH_CAP];
 
-			_snwprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
+			win_swprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
 				   adir, r->track_fname);
 			afull[WIN_PATH_CAP - 1] = L'\0';
 			if (!win_is_regular_file(afull)) {
 				wchar_t oa[256];
 				wchar_t oc[256];
 
-				_snwprintf(oa, 256, L"%ls", r->auto_file);
-				_snwprintf(oc, 256, L"%ls", r->custom_file);
+				win_swprintf(oa, 256, L"%ls", r->auto_file);
+				win_swprintf(oc, 256, L"%ls", r->custom_file);
 				table_remove_idx(&g_cov_cache, i);
 				delete_cover_file_if_unused(&g_cov_cache,
 							    oa, -1);
@@ -726,7 +726,7 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 		if (r->custom_file[0] && r->auto_file[0]) {
 			wchar_t oa[256];
 
-			_snwprintf(oa, 256, L"%ls", r->auto_file);
+			win_swprintf(oa, 256, L"%ls", r->auto_file);
 			r->auto_file[0] = L'\0';
 			delete_cover_file_if_unused(&g_cov_cache, oa, -1);
 			dirty = true;
@@ -738,13 +738,13 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 		if (_wcsnicmp(slot, L"img_", 4) == 0 && wcslen(slot) == 40)
 			continue;
 
-		_snwprintf(old_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, slot);
+		win_swprintf(old_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, slot);
 		old_full[WIN_PATH_CAP - 1] = L'\0';
 		if (!win_covers_sha256_file_hex(old_full, hex))
 			continue;
-		_snwprintf(canon, 256, L"img_%ls.jpg", hex);
+		win_swprintf(canon, 256, L"img_%ls.jpg", hex);
 		canon[255] = L'\0';
-		_snwprintf(canon_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, canon);
+		win_swprintf(canon_full, WIN_PATH_CAP, L"%ls\\%ls", cdir, canon);
 		canon_full[WIN_PATH_CAP - 1] = L'\0';
 
 		if (!win_is_regular_file(canon_full)) {
@@ -754,9 +754,9 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 					continue;
 			}
 		}
-		_snwprintf(old_name, 256, L"%ls", slot);
+		win_swprintf(old_name, 256, L"%ls", slot);
 		old_name[255] = L'\0';
-		_snwprintf(slot, 256, L"%ls", canon);
+		win_swprintf(slot, 256, L"%ls", canon);
 		dirty = true;
 		if (_wcsicmp(old_name, canon) != 0) {
 			int j;
@@ -764,12 +764,12 @@ static void dedup_and_prune_locked(bool prune_missing_audio)
 			for (j = 0; j < g_cov_cache.count; ++j) {
 				if (_wcsicmp(g_cov_cache.items[j].custom_file,
 					     old_name) == 0)
-					_snwprintf(g_cov_cache.items[j]
+					win_swprintf(g_cov_cache.items[j]
 							   .custom_file,
 						   256, L"%ls", canon);
 				if (_wcsicmp(g_cov_cache.items[j].auto_file,
 					     old_name) == 0)
-					_snwprintf(g_cov_cache.items[j]
+					win_swprintf(g_cov_cache.items[j]
 							   .auto_file,
 						   256, L"%ls", canon);
 			}
@@ -810,11 +810,11 @@ bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 	idx = table_find(&g_cov_cache, track_fname);
 	if (idx >= 0) {
 		if (win_is_safe_basename(g_cov_cache.items[idx].custom_file)) {
-			_snwprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
+			win_swprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
 				   g_cov_cache.items[idx].custom_file);
 			cand[WIN_PATH_CAP - 1] = L'\0';
 			if (win_is_regular_file(cand)) {
-				_snwprintf(out_path, cap, L"%ls", cand);
+				win_swprintf(out_path, cap, L"%ls", cand);
 				out_path[cap - 1] = L'\0';
 				if (out_is_custom)
 					*out_is_custom = true;
@@ -823,11 +823,11 @@ bool win_covers_get_path(const wchar_t *track_fname, wchar_t *out_path,
 		}
 		if (!found &&
 		    win_is_safe_basename(g_cov_cache.items[idx].auto_file)) {
-			_snwprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
+			win_swprintf(cand, WIN_PATH_CAP, L"%ls\\%ls", cdir,
 				   g_cov_cache.items[idx].auto_file);
 			cand[WIN_PATH_CAP - 1] = L'\0';
 			if (win_is_regular_file(cand)) {
-				_snwprintf(out_path, cap, L"%ls", cand);
+				win_swprintf(out_path, cap, L"%ls", cand);
 				out_path[cap - 1] = L'\0';
 				found = true;
 			}
@@ -865,7 +865,7 @@ static bool store_cover_cropped(const wchar_t *track_fname,
 			return true;
 	}
 
-	_snwprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.cov_%08lx_%ld.tmp",
+	win_swprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.cov_%08lx_%ld.tmp",
 		   cdir, (unsigned long)GetCurrentProcessId(),
 		   (long)InterlockedIncrement(&cov_seq));
 	tmp_path[WIN_PATH_CAP - 1] = L'\0';
@@ -947,7 +947,7 @@ bool win_covers_clear_custom(const wchar_t *track_fname)
 	ensure_cache_locked();
 	idx = table_find(&g_cov_cache, track_fname);
 	if (idx >= 0 && g_cov_cache.items[idx].custom_file[0]) {
-		_snwprintf(old_custom, 256, L"%ls",
+		win_swprintf(old_custom, 256, L"%ls",
 			   g_cov_cache.items[idx].custom_file);
 		g_cov_cache.items[idx].custom_file[0] = L'\0';
 		if (!g_cov_cache.items[idx].auto_file[0])
@@ -972,7 +972,7 @@ void win_covers_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 	ensure_cache_locked();
 	idx = table_find(&g_cov_cache, old_fname);
 	if (idx >= 0) {
-		_snwprintf(g_cov_cache.items[idx].track_fname, WIN_PATH_CAP,
+		win_swprintf(g_cov_cache.items[idx].track_fname, WIN_PATH_CAP,
 			   L"%ls", new_fname);
 		g_cov_cache.items[idx].track_fname[WIN_PATH_CAP - 1] = L'\0';
 		table_save_locked(&g_cov_cache);
@@ -992,9 +992,9 @@ void win_covers_on_delete(const wchar_t *track_fname)
 	ensure_cache_locked();
 	idx = table_find(&g_cov_cache, track_fname);
 	if (idx >= 0) {
-		_snwprintf(old_auto, 256, L"%ls",
+		win_swprintf(old_auto, 256, L"%ls",
 			   g_cov_cache.items[idx].auto_file);
-		_snwprintf(old_custom, 256, L"%ls",
+		win_swprintf(old_custom, 256, L"%ls",
 			   g_cov_cache.items[idx].custom_file);
 		table_remove_idx(&g_cov_cache, idx);
 		table_save_locked(&g_cov_cache);
@@ -1023,7 +1023,7 @@ static bool file_is_active_cover_locked(const struct cover_table *t,
 		if (adir && *adir) {
 			wchar_t afull[WIN_PATH_CAP];
 
-			_snwprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
+			win_swprintf(afull, WIN_PATH_CAP, L"%ls\\%ls",
 				   adir, t->items[i].track_fname);
 			afull[WIN_PATH_CAP - 1] = L'\0';
 			if (!win_is_regular_file(afull))
@@ -1046,7 +1046,7 @@ static uint64_t scan_orphan_covers(bool remove_files)
 	if (!win_covers_dir(cdir, WIN_PATH_CAP))
 		return 0;
 	win_audio_dir(adir, WIN_PATH_CAP);
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", cdir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", cdir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 
 	lock_cov();
@@ -1078,7 +1078,7 @@ static uint64_t scan_orphan_covers(bool remove_files)
 				bytes += fsz;
 				continue;
 			}
-			_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", cdir,
+			win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", cdir,
 				   fd.cFileName);
 			full[WIN_PATH_CAP - 1] = L'\0';
 			if (DeleteFileW(full))
@@ -1117,7 +1117,7 @@ bool win_covers_extract_embedded(const wchar_t *audio_path,
 	if (!win_tmp_work_dir(wdir, WIN_PATH_CAP))
 		return false;
 
-	_snwprintf(tmp_jpg, WIN_PATH_CAP, L"%ls\\emb_%08lx_%08lx.jpg", wdir,
+	win_swprintf(tmp_jpg, WIN_PATH_CAP, L"%ls\\emb_%08lx_%08lx.jpg", wdir,
 		   (unsigned long)GetCurrentProcessId(),
 		   (unsigned long)GetTickCount());
 	tmp_jpg[WIN_PATH_CAP - 1] = L'\0';
@@ -1455,7 +1455,7 @@ static DWORD WINAPI cover_worker(LPVOID arg)
 	if (cpath[0]) {
 		struct win_image_buf bg_src = { 0 };
 
-		_snwprintf(res->cover_path, WIN_PATH_CAP, L"%ls", cpath);
+		win_swprintf(res->cover_path, WIN_PATH_CAP, L"%ls", cpath);
 		res->cover_path[WIN_PATH_CAP - 1] = L'\0';
 		if (win_decode_square_cover(cpath, COVER_DISPLAY_DIM,
 					    &res->cover_img)) {
@@ -1500,10 +1500,10 @@ void win_cover_request_async(HWND hwnd, uintptr_t req_id,
 	req->hwnd = hwnd;
 	req->req_id = req_id;
 	if (audio_path) {
-		_snwprintf(req->audio_path, WIN_PATH_CAP, L"%ls", audio_path);
+		win_swprintf(req->audio_path, WIN_PATH_CAP, L"%ls", audio_path);
 		req->audio_path[WIN_PATH_CAP - 1] = L'\0';
 	}
-	_snwprintf(req->track_fname, WIN_PATH_CAP, L"%ls", track_fname);
+	win_swprintf(req->track_fname, WIN_PATH_CAP, L"%ls", track_fname);
 	req->track_fname[WIN_PATH_CAP - 1] = L'\0';
 
 	th = CreateThread(NULL, 0, cover_worker, req, 0, NULL);

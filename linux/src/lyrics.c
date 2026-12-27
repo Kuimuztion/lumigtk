@@ -212,9 +212,84 @@ void lyrics_free(struct lyrics_doc *doc)
 	doc->offset_ms = 0;
 }
 
+static bool parse_angle_tag(const char *s, int64_t *out_ms,
+			    const char **out_end)
+{
+	int min = 0, sec = 0, frac = 0, fd = 0;
+	const char *p = s;
+
+	if (*p != '<')
+		return false;
+	++p;
+	if (!isdigit((unsigned char)*p))
+		return false;
+	while (isdigit((unsigned char)*p)) {
+		if (min > 99999)
+			return false;
+		min = min * 10 + (*p++ - '0');
+	}
+	if (*p != ':')
+		return false;
+	++p;
+	if (!isdigit((unsigned char)*p))
+		return false;
+	while (isdigit((unsigned char)*p)) {
+		if (sec > 999)
+			return false;
+		sec = sec * 10 + (*p++ - '0');
+	}
+	if (*p == '.' || *p == ':') {
+		++p;
+		while (isdigit((unsigned char)*p)) {
+			if (fd < 3) {
+				frac = frac * 10 + (*p - '0');
+				++fd;
+			}
+			++p;
+		}
+	}
+	if (*p != '>')
+		return false;
+	++p;
+	if (fd == 1)
+		frac *= 100;
+	else if (fd == 2)
+		frac *= 10;
+	*out_ms = (int64_t)min * 60000LL + (int64_t)sec * 1000LL + frac;
+	*out_end = p;
+	return true;
+}
+
+static char *strip_elrc_tags(const char *raw, int *out_cnt, int64_t *w_ms,
+			     int *w_pos)
+{
+	GString *clean = g_string_new(NULL);
+	const char *p = raw;
+	int cnt = 0;
+
+	while (*p) {
+		int64_t ms = 0;
+		const char *next = NULL;
+
+		if (*p == '<' && parse_angle_tag(p, &ms, &next)) {
+			if (cnt < LYRIC_MAX_WORDS) {
+				w_ms[cnt] = ms;
+				w_pos[cnt] = (int)clean->len;
+				++cnt;
+			}
+			p = next;
+			continue;
+		}
+		g_string_append_c(clean, *p++);
+	}
+	*out_cnt = cnt;
+	return g_string_free(clean, FALSE);
+}
+
 static void doc_push(struct lyrics_doc *doc, int64_t ms, const char *text)
 {
 	const char *sep;
+	struct lyric_line *ln;
 
 	if (!text || !*text)
 		return;
@@ -226,15 +301,21 @@ static void doc_push(struct lyrics_doc *doc, int64_t ms, const char *text)
 		doc->lines = nl;
 		doc->cap = ncap;
 	}
-	doc->lines[doc->count].time_ms = ms;
+	ln = &doc->lines[doc->count];
+	memset(ln, 0, sizeof(*ln));
+	ln->time_ms = ms;
 	sep = strstr(text, " // ");
 	if (sep && sep > text && sep[4]) {
-		doc->lines[doc->count].text = g_strndup(text,
-							(gsize)(sep - text));
-		doc->lines[doc->count].trans = g_strdup(sep + 4);
+		char *main_raw = g_strndup(text, (gsize)(sep - text));
+
+		ln->text = strip_elrc_tags(main_raw, &ln->word_count,
+					   ln->word_ms, ln->word_pos);
+		g_free(main_raw);
+		ln->trans = g_strdup(sep + 4);
 	} else {
-		doc->lines[doc->count].text = g_strdup(text);
-		doc->lines[doc->count].trans = NULL;
+		ln->text = strip_elrc_tags(text, &ln->word_count,
+					   ln->word_ms, ln->word_pos);
+		ln->trans = NULL;
 	}
 	++doc->count;
 }
@@ -353,8 +434,15 @@ static bool parse_lrc_text(const char *content, struct lyrics_doc *out)
 	out->offset_ms = offset_ms;
 	for (k = 0; k < out->count; ++k) {
 		int64_t adj = out->lines[k].time_ms - (int64_t)offset_ms;
+		int w;
 
 		out->lines[k].time_ms = adj < 0 ? 0 : adj;
+		for (w = 0; w < out->lines[k].word_count; ++w) {
+			int64_t wadj = out->lines[k].word_ms[w] -
+				       (int64_t)offset_ms;
+
+			out->lines[k].word_ms[w] = wadj < 0 ? 0 : wadj;
+		}
 	}
 	/* 稳定插入排序保留同时间戳原文在前、译文在后的顺序 */
 	for (k = 1; k < out->count; ++k) {
@@ -541,6 +629,107 @@ int lyrics_active_index(const struct lyrics_doc *doc, int64_t pos_ms)
 		}
 	}
 	return ans;
+}
+
+double lyrics_line_progress(const struct lyrics_doc *doc, int idx,
+			    int64_t pos_ms)
+{
+	const struct lyric_line *ln;
+	int64_t end_ms;
+
+	if (!doc || idx < 0 || idx >= doc->count)
+		return 0.0;
+	ln = &doc->lines[idx];
+	end_ms = (idx + 1 < doc->count) ? doc->lines[idx + 1].time_ms
+					: (ln->time_ms + 4000LL);
+	if (end_ms <= ln->time_ms + 100LL)
+		end_ms = ln->time_ms + 3000LL;
+	if (pos_ms <= ln->time_ms)
+		return 0.0;
+	if (pos_ms >= end_ms)
+		return 1.0;
+
+	if (ln->word_count > 0 && ln->text && ln->text[0]) {
+		size_t tlen = strlen(ln->text);
+		int k;
+
+		if (tlen == 0)
+			return 0.0;
+		for (k = 0; k < ln->word_count; ++k) {
+			int64_t t0 = ln->word_ms[k];
+			int64_t t1 = (k + 1 < ln->word_count)
+				     ? ln->word_ms[k + 1] : end_ms;
+			int p0 = ln->word_pos[k];
+			int p1 = (k + 1 < ln->word_count)
+				 ? ln->word_pos[k + 1] : (int)tlen;
+
+			if (pos_ms < t0)
+				return (double)p0 / (double)tlen;
+			if (pos_ms <= t1) {
+				double frac = t1 > t0
+					      ? (double)(pos_ms - t0) /
+						(double)(t1 - t0)
+					      : 1.0;
+				double pos = (double)p0 +
+					     (double)(p1 - p0) * frac;
+
+				return pos / (double)tlen;
+			}
+		}
+		return 1.0;
+	}
+	return (double)(pos_ms - ln->time_ms) / (double)(end_ms - ln->time_ms);
+}
+
+char *lyrics_read_raw(const char *audio_path, const char *track_fname)
+{
+	char *p = managed_lrc_path(track_fname);
+	char *content = NULL;
+
+	if (p && g_file_test(p, G_FILE_TEST_IS_REGULAR) &&
+	    read_file_bounded(p, MAX_LYRICS_FILE_BYTES, &content, NULL)) {
+		g_free(p);
+		return content;
+	}
+	g_free(p);
+	if (audio_path && *audio_path) {
+		const char *dot = strrchr(audio_path, '.');
+
+		if (dot && dot > audio_path) {
+			char *stem = g_strndup(audio_path,
+					       (gsize)(dot - audio_path));
+			char *side = g_strdup_printf("%s.lrc", stem);
+
+			g_free(stem);
+			if (g_file_test(side, G_FILE_TEST_IS_REGULAR) &&
+			    read_file_bounded(side, MAX_LYRICS_FILE_BYTES,
+					      &content, NULL)) {
+				g_free(side);
+				return content;
+			}
+			g_free(side);
+		}
+	}
+	return g_strdup("");
+}
+
+bool lyrics_save_raw(const char *track_fname, const char *raw_lrc)
+{
+	char *dst;
+	size_t len;
+	bool ok;
+
+	if (!is_safe_basename(track_fname))
+		return false;
+	len = raw_lrc ? strlen(raw_lrc) : 0;
+	if (len > MAX_LYRICS_FILE_BYTES)
+		return false;
+	dst = managed_lrc_path(track_fname);
+	if (!dst)
+		return false;
+	ok = atomic_write_file(dst, raw_lrc ? raw_lrc : "", len);
+	g_free(dst);
+	return ok;
 }
 
 bool lyrics_import_lrc(const char *track_fname, const char *src_lrc_path)

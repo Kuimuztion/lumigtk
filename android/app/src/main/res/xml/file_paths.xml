@@ -4,4 +4,5 @@
   <external-files-path name="audio" path="audio/" />
   <files-path name="internal_audio" path="audio/" />
   <cache-path name="updates" path="updates/" />
+  <cache-path name="posters" path="posters/" />
 </paths>

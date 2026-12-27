@@ -144,7 +144,7 @@ static void bak_add_file(GPtrArray *list, const char *src, const char *rel)
 	struct stat st;
 	struct bak_entry *e;
 
-	if (!src || !rel || strlen(rel) >= 500)
+	if (!src || !rel || strlen(rel) >= 500 || list->len >= BAK_MAX_ENTRIES)
 		return;
 	if (lstat(src, &st) != 0 || !S_ISREG(st.st_mode))
 		return;
@@ -264,8 +264,10 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 			size_t want = rem > 65536 ? 65536 : (size_t)rem;
 			size_t nr = fread(io_buf, 1, want, sf);
 
-			if (nr == 0)
-				break;
+			if (nr == 0) {
+				fclose(sf);
+				goto write_fail;
+			}
 			if (fwrite(io_buf, 1, nr, fp) != nr) {
 				fclose(sf);
 				goto write_fail;
@@ -273,13 +275,6 @@ bool backup_export(const char *dst_path, bool include_audio, int *out_files,
 			rem -= nr;
 		}
 		fclose(sf);
-		while (rem > 0) {
-			uint8_t zero = 0;
-
-			if (fwrite(&zero, 1, 1, fp) != 1)
-				goto write_fail;
-			--rem;
-		}
 	}
 	if (fwrite(BAK_EOF, 1, 8, fp) != 8)
 		goto write_fail;
@@ -440,7 +435,11 @@ bool backup_import(const char *src_path, int *out_files,
 			rem -= nr;
 		}
 		if (df) {
+			bool is_img = strncmp(rel, "covers/", 7) == 0 ||
+				      strncmp(rel, "playlists/", 10) == 0;
+
 			if (!ferror(df) && fflush(df) == 0 && fclose(df) == 0 &&
+			    (!is_img || is_safe_image_file(tmp)) &&
 			    move_or_copy_replace(tmp, dst))
 				++restored;
 			else
@@ -527,8 +526,32 @@ static char *parse_json_str_at(const char *q, size_t max_bytes)
 					gunichar cp = (gunichar)strtoul(
 						hx, NULL, 16);
 
-					g_string_append_unichar(out, cp);
 					p += 5;
+					/* 合并 UTF-16 代理对，保留 Emoji 与扩展汉字 */
+					if (cp >= 0xD800U && cp <= 0xDBFFU &&
+					    p[0] == '\\' && p[1] == 'u' &&
+					    isxdigit((unsigned char)p[2]) &&
+					    isxdigit((unsigned char)p[3]) &&
+					    isxdigit((unsigned char)p[4]) &&
+					    isxdigit((unsigned char)p[5])) {
+						char lx[5] = { p[2], p[3],
+							       p[4], p[5],
+							       '\0' };
+						gunichar lo = (gunichar)strtoul(
+							lx, NULL, 16);
+
+						if (lo >= 0xDC00U &&
+						    lo <= 0xDFFFU) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+					if (cp < 0xD800U || cp > 0xDFFFU)
+						g_string_append_unichar(out,
+									cp);
 				} else {
 					++p;
 				}

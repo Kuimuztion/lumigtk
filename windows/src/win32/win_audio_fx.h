@@ -77,6 +77,20 @@ void win_audio_fx_clear_active_envelope(void);
 float win_audio_fx_sample_energy(int64_t pos_ms);
 
 /*
+ * win_audio_fx_sample_waveform - 将当前活跃能量包络重采样为固定条数波形柱 [0.0, 1.0]
+ * @out_bars: 输出浮点数组，长度 >= @bar_count
+ * @bar_count: 目标波形柱数量（例如 48..120）
+ *
+ * 返回值: true 存在有效包络并已填充；false 无活跃包络。
+ */
+bool win_audio_fx_sample_waveform(float *out_bars, int bar_count);
+
+/*
+ * win_audio_fx_reload_cache - 备份恢复后强制失效内存中的响度表缓存
+ */
+void win_audio_fx_reload_cache(void);
+
+/*
  * win_audio_fx_trim_async - 后台执行毫秒级无损裁剪（ffmpeg -c copy）并原子替换原文件
  * @hwnd:        接收 WM_APP_TRIM_DONE 的主窗口句柄
  * @audio_path:  原音频完整路径

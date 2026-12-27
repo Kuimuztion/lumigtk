@@ -576,7 +576,7 @@ struct settings_win_state {
 	GtkWidget *sw_autoplay;
 	GtkWidget *sw_remember;
 	GtkWidget *sleep_lbl;
-	GtkWidget *sleep_btns[4];
+	GtkWidget *sleep_btns[5];
 
 	GtkWidget *stats_lbl;
 	GtkWidget *sw_opt_audio;
@@ -592,6 +592,8 @@ struct settings_win_state {
 	GtkWidget *sw_audio_reactive;
 	GtkWidget *sw_desktop_lyrics;
 	GtkWidget *sw_replay_gain;
+	GtkWidget *sw_eq;
+	GtkWidget *eq_btns[6];
 	GtkWidget *cf_btns[4];
 };
 
@@ -734,7 +736,7 @@ static void swin_refresh_dynamic_info(void)
 	struct settings_view_info info = { 0 };
 	char buf[192];
 	char csz[48];
-	static const int mins[4] = { 0, 15, 30, 60 };
+	static const int mins[5] = { 0, -1, 15, 30, 60 };
 	static const int brs[3] = { 128, 192, 256 };
 	int i;
 
@@ -750,7 +752,9 @@ static void swin_refresh_dynamic_info(void)
 	g_snprintf(buf, sizeof(buf), "清缓存 (%s)", csz);
 	gtk_button_set_label(GTK_BUTTON(g_swin->btn_clear_cache), buf);
 
-	if (info.sleep_remaining_sec > 0) {
+	if (info.sleep_selected_min == -1) {
+		gtk_label_set_text(GTK_LABEL(g_swin->sleep_lbl), "播完本首");
+	} else if (info.sleep_remaining_sec > 0) {
 		g_snprintf(buf, sizeof(buf), "剩余 %02d:%02d",
 			   info.sleep_remaining_sec / 60,
 			   info.sleep_remaining_sec % 60);
@@ -758,11 +762,14 @@ static void swin_refresh_dynamic_info(void)
 	} else {
 		gtk_label_set_text(GTK_LABEL(g_swin->sleep_lbl), "");
 	}
-	for (i = 0; i < 4; ++i) {
+	for (i = 0; i < 5; ++i) {
 		bool act = (mins[i] == 0)
-			   ? (info.sleep_remaining_sec == 0)
-			   : (info.sleep_remaining_sec > 0 &&
-			      info.sleep_selected_min == mins[i]);
+			   ? (info.sleep_remaining_sec == 0 &&
+			      info.sleep_selected_min == 0)
+			   : (mins[i] == -1
+				? (info.sleep_selected_min == -1)
+				: (info.sleep_remaining_sec > 0 &&
+				   info.sleep_selected_min == mins[i]));
 
 		set_active_class(g_swin->sleep_btns[i], act);
 	}
@@ -859,6 +866,15 @@ void lumi_settings_window_refresh(const struct app_settings *cfg,
 	if (g_swin->sw_replay_gain)
 		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_replay_gain),
 				      cfg->replay_gain);
+	if (g_swin->sw_eq)
+		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_eq),
+				      cfg->eq_enabled);
+	for (i = 0; i < 6; ++i) {
+		if (g_swin->eq_btns[i])
+			set_active_class(g_swin->eq_btns[i],
+					 cfg->eq_enabled &&
+					 cfg->eq_preset == i);
+	}
 	{
 		static const int cfs[4] = { 0, 600, 1500, 3000 };
 
@@ -910,6 +926,62 @@ static gboolean on_sw_replay_gain(GtkSwitch *sw, gboolean state, gpointer u)
 				state != FALSE, g_swin->user_data);
 	}
 	return FALSE;
+}
+
+static gboolean on_sw_eq(GtkSwitch *sw, gboolean state, gpointer u)
+{
+	int i;
+
+	if (g_swin && !g_swin->refreshing) {
+		g_swin->cfg->eq_enabled = state != FALSE;
+		for (i = 0; i < 6; ++i)
+			if (g_swin->eq_btns[i])
+				set_active_class(g_swin->eq_btns[i],
+						 g_swin->cfg->eq_enabled &&
+						 g_swin->cfg->eq_preset == i);
+		if (g_swin->cbs.on_eq_changed)
+			g_swin->cbs.on_eq_changed(g_swin->cfg->eq_enabled,
+						  g_swin->cfg->eq_preset,
+						  g_swin->cfg->eq_bands,
+						  g_swin->user_data);
+	}
+	return FALSE;
+}
+
+static void on_eq_preset_btn(GtkWidget *b, gpointer p)
+{
+	int pr = GPOINTER_TO_INT(p);
+	int i;
+
+	if (!g_swin)
+		return;
+	g_swin->cfg->eq_enabled = true;
+	g_swin->cfg->eq_preset = pr;
+	settings_eq_preset_gains(pr, g_swin->cfg->eq_bands);
+	g_swin->refreshing = true;
+	if (g_swin->sw_eq)
+		gtk_switch_set_active(GTK_SWITCH(g_swin->sw_eq), TRUE);
+	g_swin->refreshing = false;
+	for (i = 0; i < 6; ++i)
+		if (g_swin->eq_btns[i])
+			set_active_class(g_swin->eq_btns[i], i == pr);
+	if (g_swin->cbs.on_eq_changed)
+		g_swin->cbs.on_eq_changed(true, pr, g_swin->cfg->eq_bands,
+					  g_swin->user_data);
+}
+
+static void on_eco_poster_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_export_stats_poster)
+		g_swin->cbs.on_export_stats_poster(GTK_WINDOW(g_swin->win),
+						   g_swin->user_data);
+}
+
+static void on_imp_folder_btn(GtkWidget *b, gpointer u)
+{
+	if (g_swin && g_swin->cbs.on_import_folder)
+		g_swin->cbs.on_import_folder(GTK_WINDOW(g_swin->win),
+					     g_swin->user_data);
 }
 
 static void on_cf_btn(GtkWidget *b, gpointer p)
@@ -1176,8 +1248,10 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 			       const struct settings_callbacks *cbs,
 			       void *data)
 {
-	static const int sleep_mins[4] = { 0, 15, 30, 60 };
-	static const char *const sleep_lbls[4] = { "关闭", "15分", "30分", "60分" };
+	static const int sleep_mins[5] = { 0, -1, 15, 30, 60 };
+	static const char *const sleep_lbls[5] = {
+		"关闭", "播完本首", "15分", "30分", "60分"
+	};
 	static const int br_vals[3] = { 128, 192, 256 };
 	static const char *const br_lbls[3] = {
 		"128k 省空间", "192k 均衡", "256k 高音质",
@@ -1350,6 +1424,31 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 				       &g_swin->sw_replay_gain));
 	g_signal_connect(g_swin->sw_replay_gain, "state-set",
 			 G_CALLBACK(on_sw_replay_gain), NULL);
+	gtk_box_append(GTK_BOX(card),
+		       make_switch_row("原生 5 段均衡器 (EQ)",
+				       "基于 GStreamer 音频滤镜链，预设切换即时生效",
+				       &g_swin->sw_eq));
+	g_signal_connect(g_swin->sw_eq, "state-set",
+			 G_CALLBACK(on_sw_eq), NULL);
+	{
+		static const char *const eq_lbls[6] = {
+			"原声", "流行", "人声", "重低音", "ACG", "深夜"
+		};
+
+		row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+		for (i = 0; i < 6; ++i) {
+			GtkWidget *b = gtk_button_new_with_label(eq_lbls[i]);
+
+			gtk_widget_add_css_class(b, "m3-pill-outlined");
+			gtk_widget_set_hexpand(b, TRUE);
+			g_signal_connect(b, "clicked",
+					 G_CALLBACK(on_eq_preset_btn),
+					 GINT_TO_POINTER(i));
+			g_swin->eq_btns[i] = b;
+			gtk_box_append(GTK_BOX(row), b);
+		}
+		gtk_box_append(GTK_BOX(card), row);
+	}
 	{
 		static const char *const cf_lbls[4] = {
 			"淡入关闭", "0.6秒", "1.5秒", "3.0秒"
@@ -1384,7 +1483,7 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 	gtk_box_append(GTK_BOX(card), row);
 
 	row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-	for (i = 0; i < 4; ++i) {
+	for (i = 0; i < 5; ++i) {
 		GtkWidget *b = gtk_button_new_with_label(sleep_lbls[i]);
 
 		gtk_widget_add_css_class(b, "m3-pill-outlined");
@@ -1449,10 +1548,23 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 	gtk_widget_set_visible(g_swin->opt_box, FALSE);
 	gtk_box_append(GTK_BOX(card), g_swin->opt_box);
 
+	row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	imp_loc = gtk_button_new_with_label("导入本地音频");
-	gtk_widget_add_css_class(imp_loc, "m3-pill-tonal");
-	g_signal_connect(imp_loc, "clicked", G_CALLBACK(on_imp_local_btn), NULL);
-	gtk_box_append(GTK_BOX(card), imp_loc);
+	{
+		GtkWidget *imp_dir = gtk_button_new_with_label("整夹扫描导入");
+
+		gtk_widget_add_css_class(imp_loc, "m3-pill-tonal");
+		gtk_widget_add_css_class(imp_dir, "m3-pill-tonal");
+		gtk_widget_set_hexpand(imp_loc, TRUE);
+		gtk_widget_set_hexpand(imp_dir, TRUE);
+		g_signal_connect(imp_loc, "clicked",
+				 G_CALLBACK(on_imp_local_btn), NULL);
+		g_signal_connect(imp_dir, "clicked",
+				 G_CALLBACK(on_imp_folder_btn), NULL);
+		gtk_box_append(GTK_BOX(row), imp_loc);
+		gtk_box_append(GTK_BOX(row), imp_dir);
+	}
+	gtk_box_append(GTK_BOX(card), row);
 
 	row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 	open_dir = gtk_button_new_with_label("打开目录");
@@ -1497,6 +1609,7 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 		GtkWidget *r1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 		GtkWidget *r2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
 		GtkWidget *b_st = gtk_button_new_with_label("听歌足迹");
+		GtkWidget *b_po = gtk_button_new_with_label("足迹海报");
 		GtkWidget *b_mi = gtk_button_new_with_label("迷你模式");
 		GtkWidget *b_sy = gtk_button_new_with_label("局域网同步");
 		GtkWidget *b_ex = gtk_button_new_with_label("导出备份");
@@ -1504,18 +1617,22 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 		GtkWidget *b_up = gtk_button_new_with_label("检查更新");
 
 		gtk_widget_add_css_class(b_st, "m3-pill-tonal");
+		gtk_widget_add_css_class(b_po, "m3-pill-tonal");
 		gtk_widget_add_css_class(b_mi, "m3-pill-outlined");
 		gtk_widget_add_css_class(b_sy, "m3-pill-tonal");
 		gtk_widget_add_css_class(b_ex, "m3-pill-outlined");
 		gtk_widget_add_css_class(b_im, "m3-pill-outlined");
 		gtk_widget_add_css_class(b_up, "m3-pill-tonal");
 		gtk_widget_set_hexpand(b_st, TRUE);
+		gtk_widget_set_hexpand(b_po, TRUE);
 		gtk_widget_set_hexpand(b_mi, TRUE);
 		gtk_widget_set_hexpand(b_sy, TRUE);
 		gtk_widget_set_hexpand(b_ex, TRUE);
 		gtk_widget_set_hexpand(b_im, TRUE);
 		gtk_widget_set_hexpand(b_up, TRUE);
 		g_signal_connect(b_st, "clicked", G_CALLBACK(on_eco_stats_btn),
+				 NULL);
+		g_signal_connect(b_po, "clicked", G_CALLBACK(on_eco_poster_btn),
 				 NULL);
 		g_signal_connect(b_mi, "clicked", G_CALLBACK(on_eco_mini_btn),
 				 NULL);
@@ -1528,6 +1645,7 @@ void lumi_settings_window_open(GtkWindow *parent, struct app_settings *cfg,
 		g_signal_connect(b_up, "clicked", G_CALLBACK(on_eco_upd_btn),
 				 NULL);
 		gtk_box_append(GTK_BOX(r1), b_st);
+		gtk_box_append(GTK_BOX(r1), b_po);
 		gtk_box_append(GTK_BOX(r1), b_mi);
 		gtk_box_append(GTK_BOX(r1), b_sy);
 		gtk_box_append(GTK_BOX(r2), b_ex);
@@ -2078,4 +2196,105 @@ void lumi_open_update_dialog(GtkWindow *parent, bool has_update,
 
 	gtk_window_set_child(GTK_WINDOW(win), root);
 	gtk_window_present(GTK_WINDOW(win));
+}
+
+/* ---------- 应用内多行 .lrc 歌词编辑器 ---------- */
+
+struct lrc_editor_ctx {
+	GtkWidget	*win;
+	GtkWidget	*tv;
+	name_dialog_cb	cb;
+	void		*user_data;
+	GDestroyNotify	destroy_data;
+};
+
+static void on_lrc_ed_destroy(GtkWidget *w, gpointer p)
+{
+	struct lrc_editor_ctx *c = p;
+
+	if (c->destroy_data && c->user_data)
+		c->destroy_data(c->user_data);
+	g_free(c);
+}
+
+static void on_lrc_ed_save(GtkWidget *b, gpointer p)
+{
+	struct lrc_editor_ctx *c = p;
+	GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(c->tv));
+	GtkTextIter s, e;
+	char *text;
+
+	gtk_text_buffer_get_bounds(buf, &s, &e);
+	text = gtk_text_buffer_get_text(buf, &s, &e, FALSE);
+	if (c->cb)
+		c->cb(text ? text : "", c->user_data);
+	g_free(text);
+	gtk_window_destroy(GTK_WINDOW(c->win));
+}
+
+void lumi_open_lyrics_editor(GtkWindow *parent, const char *track_title,
+			     const char *init_text, name_dialog_cb on_save,
+			     void *data, GDestroyNotify destroy_data)
+{
+	struct lrc_editor_ctx *c = g_new0(struct lrc_editor_ctx, 1);
+	GtkWidget *root, *hdr, *scr, *brow, *b_cancel, *b_save;
+	GtkTextBuffer *buf;
+	char *title;
+
+	c->cb = on_save;
+	c->user_data = data;
+	c->destroy_data = destroy_data;
+
+	c->win = gtk_window_new();
+	title = g_strdup_printf("编辑同步歌词 - %s",
+				(track_title && *track_title) ? track_title
+							      : "当前曲目");
+	gtk_window_set_title(GTK_WINDOW(c->win), title);
+	g_free(title);
+	gtk_window_set_transient_for(GTK_WINDOW(c->win), parent);
+	gtk_window_set_modal(GTK_WINDOW(c->win), TRUE);
+	gtk_window_set_default_size(GTK_WINDOW(c->win), 580, 480);
+	gtk_widget_add_css_class(c->win, "lumigtk-dlg");
+	g_signal_connect(c->win, "destroy", G_CALLBACK(on_lrc_ed_destroy), c);
+
+	root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+	gtk_widget_set_margin_top(root, 16);
+	gtk_widget_set_margin_bottom(root, 16);
+	gtk_widget_set_margin_start(root, 16);
+	gtk_widget_set_margin_end(root, 16);
+
+	hdr = gtk_label_new("支持标准 [mm:ss.xx] 与 ELRC <mm:ss.xx> 逐字时间戳");
+	gtk_label_set_xalign(GTK_LABEL(hdr), 0.0);
+	gtk_widget_add_css_class(hdr, "muted");
+	gtk_box_append(GTK_BOX(root), hdr);
+
+	scr = gtk_scrolled_window_new();
+	gtk_widget_set_vexpand(scr, TRUE);
+	c->tv = gtk_text_view_new();
+	gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(c->tv), GTK_WRAP_WORD_CHAR);
+	gtk_text_view_set_monospace(GTK_TEXT_VIEW(c->tv), TRUE);
+	gtk_text_view_set_top_margin(GTK_TEXT_VIEW(c->tv), 10);
+	gtk_text_view_set_bottom_margin(GTK_TEXT_VIEW(c->tv), 10);
+	gtk_text_view_set_left_margin(GTK_TEXT_VIEW(c->tv), 12);
+	gtk_text_view_set_right_margin(GTK_TEXT_VIEW(c->tv), 12);
+	buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(c->tv));
+	gtk_text_buffer_set_text(buf, init_text ? init_text : "", -1);
+	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scr), c->tv);
+	gtk_box_append(GTK_BOX(root), scr);
+
+	brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+	gtk_widget_set_halign(brow, GTK_ALIGN_END);
+	b_cancel = gtk_button_new_with_label("取消");
+	b_save = gtk_button_new_with_label("保存歌词");
+	gtk_widget_add_css_class(b_cancel, "m3-pill-outlined");
+	gtk_widget_add_css_class(b_save, "m3-pill-primary");
+	g_signal_connect_swapped(b_cancel, "clicked",
+				 G_CALLBACK(gtk_window_destroy), c->win);
+	g_signal_connect(b_save, "clicked", G_CALLBACK(on_lrc_ed_save), c);
+	gtk_box_append(GTK_BOX(brow), b_cancel);
+	gtk_box_append(GTK_BOX(brow), b_save);
+	gtk_box_append(GTK_BOX(root), brow);
+
+	gtk_window_set_child(GTK_WINDOW(c->win), root);
+	gtk_window_present(GTK_WINDOW(c->win));
 }

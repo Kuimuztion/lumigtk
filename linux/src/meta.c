@@ -12,6 +12,8 @@
 #include "meta.h"
 
 static GMutex meta_lock;
+static GHashTable *tags_cache;
+static GHashTable *stats_cache;
 
 static char *meta_path(const char *name)
 {
@@ -148,26 +150,29 @@ static bool save_tags_locked(GHashTable *map)
 	return ok;
 }
 
+static void tags_ensure_loaded_locked(void)
+{
+	if (!tags_cache)
+		tags_cache = load_tags_locked();
+}
+
 char *meta_get_tags(const char *track_fname)
 {
-	GHashTable *map;
 	const char *val;
 	char *res = NULL;
 
 	if (!track_fname || !*track_fname)
 		return g_strdup("");
 	g_mutex_lock(&meta_lock);
-	map = load_tags_locked();
-	val = g_hash_table_lookup(map, track_fname);
+	tags_ensure_loaded_locked();
+	val = g_hash_table_lookup(tags_cache, track_fname);
 	res = g_strdup(val ? val : "");
-	g_hash_table_unref(map);
 	g_mutex_unlock(&meta_lock);
 	return res;
 }
 
 bool meta_set_tags(const char *track_fname, const char *tags_csv)
 {
-	GHashTable *map;
 	char *norm;
 	bool ok;
 
@@ -175,15 +180,14 @@ bool meta_set_tags(const char *track_fname, const char *tags_csv)
 		return false;
 	norm = normalize_tags(tags_csv);
 	g_mutex_lock(&meta_lock);
-	map = load_tags_locked();
+	tags_ensure_loaded_locked();
 	if (norm[0])
-		g_hash_table_replace(map, g_strdup(track_fname), norm);
+		g_hash_table_replace(tags_cache, g_strdup(track_fname), norm);
 	else {
-		g_hash_table_remove(map, track_fname);
+		g_hash_table_remove(tags_cache, track_fname);
 		g_free(norm);
 	}
-	ok = save_tags_locked(map);
-	g_hash_table_unref(map);
+	ok = save_tags_locked(tags_cache);
 	g_mutex_unlock(&meta_lock);
 	return ok;
 }
@@ -290,27 +294,65 @@ static void save_stats_locked(GHashTable *map)
 	g_free(p);
 }
 
+static void stats_ensure_loaded_locked(void)
+{
+	if (!stats_cache)
+		stats_cache = load_stats_locked();
+}
+
+void meta_reload_cache(void)
+{
+	g_mutex_lock(&meta_lock);
+	g_clear_pointer(&tags_cache, g_hash_table_unref);
+	g_clear_pointer(&stats_cache, g_hash_table_unref);
+	g_mutex_unlock(&meta_lock);
+}
+
+bool meta_get_track_stat(const char *track_fname, uint32_t *out_plays,
+			 int64_t *out_last_epoch)
+{
+	const struct track_stat_rec *r;
+	bool ok = false;
+
+	if (out_plays)
+		*out_plays = 0;
+	if (out_last_epoch)
+		*out_last_epoch = 0;
+	if (!track_fname || !*track_fname)
+		return false;
+	g_mutex_lock(&meta_lock);
+	stats_ensure_loaded_locked();
+	r = g_hash_table_lookup(stats_cache, track_fname);
+	if (r) {
+		if (out_plays)
+			*out_plays = r->play_count;
+		if (out_last_epoch)
+			*out_last_epoch = r->last_played_epoch;
+		ok = true;
+	}
+	g_mutex_unlock(&meta_lock);
+	return ok;
+}
+
 void meta_record_play(const char *track_fname, bool add_play, uint32_t add_sec)
 {
-	GHashTable *map;
 	struct track_stat_rec *r;
 
 	if (!track_fname || !*track_fname || (!add_play && add_sec == 0))
 		return;
 	g_mutex_lock(&meta_lock);
-	map = load_stats_locked();
-	r = g_hash_table_lookup(map, track_fname);
+	stats_ensure_loaded_locked();
+	r = g_hash_table_lookup(stats_cache, track_fname);
 	if (!r) {
 		r = g_new0(struct track_stat_rec, 1);
 		r->fname = g_strdup(track_fname);
-		g_hash_table_replace(map, g_strdup(track_fname), r);
+		g_hash_table_replace(stats_cache, g_strdup(track_fname), r);
 	}
 	if (add_play)
 		++r->play_count;
 	r->listen_sec += add_sec;
 	r->last_played_epoch = (int64_t)time(NULL);
-	save_stats_locked(map);
-	g_hash_table_unref(map);
+	save_stats_locked(stats_cache);
 	g_mutex_unlock(&meta_lock);
 }
 
@@ -377,27 +419,24 @@ void meta_free_summary(struct stats_summary *s)
 
 void meta_on_rename(const char *old_fname, const char *new_fname)
 {
-	GHashTable *tmap;
-	GHashTable *smap;
 	const char *tv;
 	struct track_stat_rec *sr;
 
 	if (!old_fname || !*old_fname || !new_fname || !*new_fname)
 		return;
 	g_mutex_lock(&meta_lock);
-	tmap = load_tags_locked();
-	tv = g_hash_table_lookup(tmap, old_fname);
+	tags_ensure_loaded_locked();
+	tv = g_hash_table_lookup(tags_cache, old_fname);
 	if (tv) {
 		char *cp = g_strdup(tv);
 
-		g_hash_table_remove(tmap, old_fname);
-		g_hash_table_replace(tmap, g_strdup(new_fname), cp);
-		save_tags_locked(tmap);
+		g_hash_table_remove(tags_cache, old_fname);
+		g_hash_table_replace(tags_cache, g_strdup(new_fname), cp);
+		save_tags_locked(tags_cache);
 	}
-	g_hash_table_unref(tmap);
 
-	smap = load_stats_locked();
-	sr = g_hash_table_lookup(smap, old_fname);
+	stats_ensure_loaded_locked();
+	sr = g_hash_table_lookup(stats_cache, old_fname);
 	if (sr) {
 		struct track_stat_rec *cp = g_new0(struct track_stat_rec, 1);
 
@@ -405,37 +444,30 @@ void meta_on_rename(const char *old_fname, const char *new_fname)
 		cp->play_count = sr->play_count;
 		cp->listen_sec = sr->listen_sec;
 		cp->last_played_epoch = sr->last_played_epoch;
-		g_hash_table_remove(smap, old_fname);
-		g_hash_table_replace(smap, g_strdup(new_fname), cp);
-		save_stats_locked(smap);
+		g_hash_table_remove(stats_cache, old_fname);
+		g_hash_table_replace(stats_cache, g_strdup(new_fname), cp);
+		save_stats_locked(stats_cache);
 	}
-	g_hash_table_unref(smap);
 	g_mutex_unlock(&meta_lock);
 }
 
 void meta_on_delete(const char *track_fname)
 {
-	GHashTable *tmap;
-	GHashTable *smap;
-
 	if (!track_fname || !*track_fname)
 		return;
 	g_mutex_lock(&meta_lock);
-	tmap = load_tags_locked();
-	if (g_hash_table_remove(tmap, track_fname))
-		save_tags_locked(tmap);
-	g_hash_table_unref(tmap);
+	tags_ensure_loaded_locked();
+	if (g_hash_table_remove(tags_cache, track_fname))
+		save_tags_locked(tags_cache);
 
-	smap = load_stats_locked();
-	if (g_hash_table_remove(smap, track_fname))
-		save_stats_locked(smap);
-	g_hash_table_unref(smap);
+	stats_ensure_loaded_locked();
+	if (g_hash_table_remove(stats_cache, track_fname))
+		save_stats_locked(stats_cache);
 	g_mutex_unlock(&meta_lock);
 }
 
 int meta_merge_tags_tsv(const char *tsv_utf8)
 {
-	GHashTable *map;
 	gchar **lines;
 	guint i;
 	int added = 0;
@@ -443,7 +475,7 @@ int meta_merge_tags_tsv(const char *tsv_utf8)
 	if (!tsv_utf8 || !*tsv_utf8)
 		return 0;
 	g_mutex_lock(&meta_lock);
-	map = load_tags_locked();
+	tags_ensure_loaded_locked();
 	lines = g_strsplit(tsv_utf8, "\n", -1);
 	for (i = 0; lines[i]; ++i) {
 		gchar **cols;
@@ -452,12 +484,12 @@ int meta_merge_tags_tsv(const char *tsv_utf8)
 			continue;
 		cols = g_strsplit(lines[i], "\t", 2);
 		if (g_strv_length(cols) == 2 && is_safe_basename(cols[0]) &&
-		    !g_hash_table_contains(map, cols[0])) {
+		    !g_hash_table_contains(tags_cache, cols[0])) {
 			char *nt = normalize_tags(cols[1]);
 
 			if (nt[0]) {
-				g_hash_table_replace(map, g_strdup(cols[0]),
-						     nt);
+				g_hash_table_replace(tags_cache,
+						     g_strdup(cols[0]), nt);
 				++added;
 			} else {
 				g_free(nt);
@@ -467,8 +499,7 @@ int meta_merge_tags_tsv(const char *tsv_utf8)
 	}
 	g_strfreev(lines);
 	if (added > 0)
-		save_tags_locked(map);
-	g_hash_table_unref(map);
+		save_tags_locked(tags_cache);
 	g_mutex_unlock(&meta_lock);
 	return added;
 }

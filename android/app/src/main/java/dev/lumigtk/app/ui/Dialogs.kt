@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -85,6 +86,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import dev.lumigtk.app.data.LanSyncPeer
 import dev.lumigtk.app.data.LanSyncServerState
 import dev.lumigtk.app.data.ListeningStatsSummary
 import dev.lumigtk.app.data.UpdateCheckResult
@@ -92,6 +94,7 @@ import dev.lumigtk.app.model.PendingCropRequest
 import dev.lumigtk.app.model.UpdateDownloadState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -977,7 +980,7 @@ fun AddTracksToPlaylistDialog(
                                                                                 .clip(CircleShape)
                                                                                 .background(pal.primaryContainer),
                                                                 ) {
-                                                                        if (cp.isNotEmpty() && File(cp).isFile) {
+                                                                        if (cp.isNotEmpty()) {
                                                                                 AsyncImage(
                                                                                         model = File(cp),
                                                                                         contentDescription = null,
@@ -1105,6 +1108,106 @@ private fun dialogFieldColors(pal: MonetPalette) =
                 unfocusedTextColor = pal.onSurface,
                 cursorColor = pal.primary,
         )
+
+/**
+ * 应用内多行 .lrc 同步歌词编辑器弹窗（支持标准 [mm:ss.xx] 与 ELRC <mm:ss.xx>）。
+ */
+@Composable
+fun LyricsEditorDialog(
+        trackTitle: String,
+        initialRawLrc: String,
+        pal: MonetPalette,
+        onSave: (String) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        var text by remember(initialRawLrc) { mutableStateOf(initialRawLrc) }
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = {
+                        Text(
+                                text = "编辑歌词 - $trackTitle",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                        )
+                },
+                text = {
+                        OutlinedTextField(
+                                value = text,
+                                onValueChange = { text = it },
+                                placeholder = { Text("[00:00.00] 在此输入或编辑 LRC 歌词…") },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = dialogFieldColors(pal),
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(260.dp),
+                        )
+                },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        DialogPrimaryButton(
+                                label = "保存歌词",
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
+                                onClick = {
+                                        onSave(text)
+                                        onDismiss()
+                                },
+                        )
+                },
+        )
+}
+
+/**
+ * 批量操作通用单行输入弹窗（批量加入歌单 / 批量设置标签）。
+ */
+@Composable
+fun BatchTextInputDialog(
+        title: String,
+        placeholder: String,
+        confirmLabel: String,
+        initialValue: String = "",
+        pal: MonetPalette,
+        onConfirm: (String) -> Unit,
+        onDismiss: () -> Unit,
+) {
+        var value by remember(initialValue) { mutableStateOf(initialValue) }
+        AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = pal.surfaceHigh,
+                titleContentColor = pal.onSurface,
+                textContentColor = pal.onSurfaceVariant,
+                shape = RoundedCornerShape(24.dp),
+                title = { Text(title, fontWeight = FontWeight.SemiBold) },
+                text = {
+                        OutlinedTextField(
+                                value = value,
+                                onValueChange = { value = it },
+                                placeholder = { Text(placeholder) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = dialogFieldColors(pal),
+                                modifier = Modifier.fillMaxWidth(),
+                        )
+                },
+                dismissButton = { DialogCancelButton(pal, onDismiss) },
+                confirmButton = {
+                        DialogPrimaryButton(
+                                label = confirmLabel,
+                                bg = pal.primary,
+                                fg = pal.onPrimary,
+                                onClick = {
+                                        onConfirm(value)
+                                        onDismiss()
+                                },
+                        )
+                },
+        )
+}
 
 /**
  * 曲目自定义标签编辑对话框（逗号分隔，支持搜索框输入 #标签 快速筛选）。
@@ -1433,14 +1536,23 @@ fun ListeningStatsDialog(
 @Composable
 fun LanSyncDialog(
         serverState: LanSyncServerState,
+        discoveredPeers: List<LanSyncPeer>,
         busy: Boolean,
         pal: MonetPalette,
+        onDiscoverPeers: () -> Unit,
         onToggleServer: () -> Unit,
         onPullFromPeer: (String, String) -> Unit,
         onDismiss: () -> Unit,
 ) {
         var peerAddr by remember { mutableStateOf("") }
         var peerPin by remember { mutableStateOf("") }
+
+        LaunchedEffect(Unit) { onDiscoverPeers() }
+        LaunchedEffect(discoveredPeers) {
+                if (peerAddr.isBlank() && discoveredPeers.isNotEmpty()) {
+                        peerAddr = discoveredPeers.first().endpoint
+                }
+        }
 
         AlertDialog(
                 onDismissRequest = onDismiss,
@@ -1510,6 +1622,32 @@ fun LanSyncDialog(
                                         text = "或输入另一台 LumiGTK 设备的地址与配对码进行增量拉取：",
                                         fontSize = 12.sp,
                                 )
+                                if (discoveredPeers.isNotEmpty()) {
+                                        Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .horizontalScroll(rememberScrollState()),
+                                        ) {
+                                                discoveredPeers.forEach { peer ->
+                                                        Surface(
+                                                                onClick = { peerAddr = peer.endpoint },
+                                                                shape = CircleShape,
+                                                                color = pal.secondaryContainer,
+                                                                contentColor = pal.onSecondaryContainer,
+                                                        ) {
+                                                                Text(
+                                                                        text = "${peer.name} (${peer.endpoint})",
+                                                                        fontSize = 11.sp,
+                                                                        modifier = Modifier.padding(
+                                                                                horizontal = 10.dp,
+                                                                                vertical = 5.dp,
+                                                                        ),
+                                                                )
+                                                        }
+                                                }
+                                        }
+                                }
                                 OutlinedTextField(
                                         value = peerAddr,
                                         onValueChange = { peerAddr = it },

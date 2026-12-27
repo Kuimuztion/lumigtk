@@ -50,10 +50,13 @@ struct trim_job {
 
 static CRITICAL_SECTION g_fx_cs;
 static INIT_ONCE g_fx_once = INIT_ONCE_STATIC_INIT;
+static struct rg_table g_rg_cache;
+static bool g_rg_loaded;
 static uint8_t *g_active_env;
 static int g_active_env_len;
 static wchar_t g_active_env_track[WIN_PATH_CAP];
 static volatile LONG g_fx_busy;
+static volatile LONG g_fx_inflight;
 
 static BOOL CALLBACK init_fx_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -238,22 +241,36 @@ static bool rg_save_locked(const struct rg_table *t)
 	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
+static void rg_ensure_loaded_locked(void)
+{
+	if (g_rg_loaded)
+		return;
+	rg_load_locked(&g_rg_cache);
+	g_rg_loaded = true;
+}
+
+void win_audio_fx_reload_cache(void)
+{
+	lock_fx();
+	rg_free(&g_rg_cache);
+	g_rg_loaded = false;
+	unlock_fx();
+}
+
 bool win_audio_fx_get_gain_db(const wchar_t *track_fname, float *out_db)
 {
-	struct rg_table t;
 	int idx;
 	bool ok = false;
 
 	if (!track_fname || !*track_fname || !out_db)
 		return false;
 	lock_fx();
-	rg_load_locked(&t);
-	idx = rg_find(&t, track_fname);
+	rg_ensure_loaded_locked();
+	idx = rg_find(&g_rg_cache, track_fname);
 	if (idx >= 0) {
-		*out_db = t.items[idx].gain_db;
+		*out_db = g_rg_cache.items[idx].gain_db;
 		ok = true;
 	}
-	rg_free(&t);
 	unlock_fx();
 	return ok;
 }
@@ -434,13 +451,11 @@ static DWORD WINAPI analyze_worker(LPVOID arg)
 		if (need_scan) {
 			if (analyze_pcm_file(job->audio_path, env_path,
 					     &gain_db)) {
-				struct rg_table t;
-
 				lock_fx();
-				rg_load_locked(&t);
-				rg_upsert(&t, job->track_fname, gain_db);
-				rg_save_locked(&t);
-				rg_free(&t);
+				rg_ensure_loaded_locked();
+				rg_upsert(&g_rg_cache, job->track_fname,
+					  gain_db);
+				rg_save_locked(&g_rg_cache);
 				unlock_fx();
 				has_gain = true;
 				has_env = true;
@@ -452,6 +467,7 @@ static DWORD WINAPI analyze_worker(LPVOID arg)
 	}
 
 	InterlockedExchange(&g_fx_busy, 0);
+	InterlockedDecrement(&g_fx_inflight);
 
 	res = calloc(1, sizeof(*res));
 	if (res) {
@@ -487,8 +503,10 @@ bool win_audio_fx_analyze_async(HWND hwnd, const wchar_t *audio_path,
 	job->hwnd = hwnd;
 	win_swprintf(job->audio_path, WIN_PATH_CAP, L"%ls", audio_path);
 	win_swprintf(job->track_fname, WIN_PATH_CAP, L"%ls", track_fname);
+	InterlockedIncrement(&g_fx_inflight);
 	th = CreateThread(NULL, 0, analyze_worker, job, 0, NULL);
 	if (!th) {
+		InterlockedDecrement(&g_fx_inflight);
 		InterlockedExchange(&g_fx_busy, 0);
 		free(job);
 		return false;
@@ -579,6 +597,56 @@ float win_audio_fx_sample_energy(int64_t pos_ms)
 	return res;
 }
 
+bool win_audio_fx_sample_waveform(float *out_bars, int bar_count)
+{
+	bool ok = false;
+	int i;
+
+	if (!out_bars || bar_count <= 0)
+		return false;
+	lock_fx();
+	if (g_active_env && g_active_env_len > 0) {
+		for (i = 0; i < bar_count; ++i) {
+			int s0 = (int)(((int64_t)i * g_active_env_len) /
+				       bar_count);
+			int s1 = (int)(((int64_t)(i + 1) * g_active_env_len) /
+				       bar_count);
+			uint8_t peak = 0;
+			int k;
+
+			if (s0 < 0)
+				s0 = 0;
+			if (s0 >= g_active_env_len)
+				s0 = g_active_env_len - 1;
+			if (s1 <= s0)
+				s1 = s0 + 1;
+			if (s1 > g_active_env_len)
+				s1 = g_active_env_len;
+			for (k = s0; k < s1; ++k) {
+				if (g_active_env[k] > peak)
+					peak = g_active_env[k];
+			}
+			out_bars[i] = (float)peak / 255.0f;
+		}
+		ok = true;
+	}
+	unlock_fx();
+	return ok;
+}
+
+static bool is_valid_trimmed_file(const wchar_t *path)
+{
+	WIN32_FILE_ATTRIBUTE_DATA fad;
+	uint64_t sz;
+
+	if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad))
+		return false;
+	if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		return false;
+	sz = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+	return sz >= 1024ULL;
+}
+
 static DWORD WINAPI trim_worker(LPVOID arg)
 {
 	struct trim_job *job = arg;
@@ -586,7 +654,7 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 	wchar_t ss_buf[32];
 	wchar_t to_buf[32];
 	const wchar_t *ext;
-	const wchar_t *argv[20];
+	const wchar_t *argv[24];
 	char *out = NULL;
 	struct win_trim_res *res;
 	bool ok = false;
@@ -614,12 +682,15 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 	argv[12] = job->audio_path;
 	argv[13] = L"-map";
 	argv[14] = L"0:a:0";
-	argv[15] = L"-c";
-	argv[16] = L"copy";
-	argv[17] = tmp_path;
-	argv[18] = NULL;
+	argv[15] = L"-map";
+	argv[16] = L"0:v?";
+	argv[17] = L"-c";
+	argv[18] = L"copy";
+	argv[19] = tmp_path;
+	argv[20] = NULL;
 
-	if (win_run_command(argv, &out) && win_is_regular_file(tmp_path)) {
+	/* 强制校验输出文件 >= 1024 字节，杜绝 0 字节或空壳文件覆盖用户原音频 */
+	if (win_run_command(argv, &out) && is_valid_trimmed_file(tmp_path)) {
 		if (MoveFileExW(tmp_path, job->audio_path,
 				MOVEFILE_REPLACE_EXISTING |
 				MOVEFILE_WRITE_THROUGH)) {
@@ -632,6 +703,7 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 		DeleteFileW(tmp_path);
 	}
 
+	InterlockedDecrement(&g_fx_inflight);
 	res = calloc(1, sizeof(*res));
 	if (res) {
 		res->ok = ok;
@@ -645,7 +717,7 @@ static DWORD WINAPI trim_worker(LPVOID arg)
 			wchar_t *err = win_error_msg(L"无损裁剪失败", out);
 
 			win_swprintf(res->message, 256, L"%ls",
-				     err ? err : L"无损裁剪失败（请确认已安装 ffmpeg）");
+				     err ? err : L"无损裁剪失败（裁剪区间无效或缺少 ffmpeg）");
 			free(err);
 		}
 		if (!PostMessageW(job->hwnd, WM_APP_TRIM_DONE, 0, (LPARAM)res))
@@ -676,8 +748,10 @@ bool win_audio_fx_trim_async(HWND hwnd, const wchar_t *audio_path,
 	win_swprintf(job->track_fname, WIN_PATH_CAP, L"%ls", track_fname);
 	job->start_sec = start_sec;
 	job->end_sec = end_sec;
+	InterlockedIncrement(&g_fx_inflight);
 	th = CreateThread(NULL, 0, trim_worker, job, 0, NULL);
 	if (!th) {
+		InterlockedDecrement(&g_fx_inflight);
 		free(job);
 		return false;
 	}
@@ -687,7 +761,6 @@ bool win_audio_fx_trim_async(HWND hwnd, const wchar_t *audio_path,
 
 void win_audio_fx_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 {
-	struct rg_table t;
 	wchar_t old_env[WIN_PATH_CAP];
 	int idx;
 
@@ -696,25 +769,25 @@ void win_audio_fx_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 	if (envelope_path_for(old_fname, old_env, WIN_PATH_CAP))
 		DeleteFileW(old_env);
 	lock_fx();
-	rg_load_locked(&t);
-	idx = rg_find(&t, old_fname);
+	rg_ensure_loaded_locked();
+	idx = rg_find(&g_rg_cache, old_fname);
 	if (idx >= 0) {
-		float db = t.items[idx].gain_db;
+		float db = g_rg_cache.items[idx].gain_db;
 
-		if (idx + 1 < t.count)
-			memmove(&t.items[idx], &t.items[idx + 1],
-				(size_t)(t.count - idx - 1) * sizeof(*t.items));
-		--t.count;
-		rg_upsert(&t, new_fname, db);
-		rg_save_locked(&t);
+		if (idx + 1 < g_rg_cache.count)
+			memmove(&g_rg_cache.items[idx],
+				&g_rg_cache.items[idx + 1],
+				(size_t)(g_rg_cache.count - idx - 1) *
+				sizeof(*g_rg_cache.items));
+		--g_rg_cache.count;
+		rg_upsert(&g_rg_cache, new_fname, db);
+		rg_save_locked(&g_rg_cache);
 	}
-	rg_free(&t);
 	unlock_fx();
 }
 
 void win_audio_fx_on_delete(const wchar_t *track_fname)
 {
-	struct rg_table t;
 	wchar_t env_path[WIN_PATH_CAP];
 	int idx;
 
@@ -729,20 +802,30 @@ void win_audio_fx_on_delete(const wchar_t *track_fname)
 		g_active_env_len = 0;
 		g_active_env_track[0] = L'\0';
 	}
-	rg_load_locked(&t);
-	idx = rg_find(&t, track_fname);
+	rg_ensure_loaded_locked();
+	idx = rg_find(&g_rg_cache, track_fname);
 	if (idx >= 0) {
-		if (idx + 1 < t.count)
-			memmove(&t.items[idx], &t.items[idx + 1],
-				(size_t)(t.count - idx - 1) * sizeof(*t.items));
-		--t.count;
-		rg_save_locked(&t);
+		if (idx + 1 < g_rg_cache.count)
+			memmove(&g_rg_cache.items[idx],
+				&g_rg_cache.items[idx + 1],
+				(size_t)(g_rg_cache.count - idx - 1) *
+				sizeof(*g_rg_cache.items));
+		--g_rg_cache.count;
+		rg_save_locked(&g_rg_cache);
 	}
-	rg_free(&t);
 	unlock_fx();
 }
 
 void win_audio_fx_shutdown(void)
 {
+	ULONGLONG deadline = GetTickCount64() + 2000ULL;
+
+	while (InterlockedCompareExchange(&g_fx_inflight, 0, 0) > 0 &&
+	       GetTickCount64() < deadline)
+		Sleep(25);
 	win_audio_fx_clear_active_envelope();
+	lock_fx();
+	rg_free(&g_rg_cache);
+	g_rg_loaded = false;
+	unlock_fx();
 }

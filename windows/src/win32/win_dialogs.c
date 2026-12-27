@@ -129,7 +129,7 @@ static bool pick_file_open(HWND owner, const wchar_t *title,
 
 	hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path);
 	if (SUCCEEDED(hr) && path) {
-		_snwprintf(out, cap, L"%ls", path);
+		win_swprintf(out, cap, L"%ls", path);
 		out[cap - 1] = L'\0';
 		CoTaskMemFree(path);
 		ok = true;
@@ -184,6 +184,87 @@ bool win_pick_local_audio(HWND owner, wchar_t *out, size_t cap)
 	return pick_file_open(owner, L"导入本地音频", filters, 2, out, cap);
 }
 
+bool win_pick_folder(HWND owner, wchar_t *out, size_t cap)
+{
+	IFileOpenDialog *dlg = NULL;
+	IShellItem *item = NULL;
+	PWSTR path = NULL;
+	FILEOPENDIALOGOPTIONS opts = 0;
+	HRESULT hr;
+	bool ok = false;
+
+	if (!out || cap == 0)
+		return false;
+	hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+			      &IID_IFileOpenDialog, (void **)&dlg);
+	if (FAILED(hr) || !dlg)
+		return false;
+	IFileOpenDialog_GetOptions(dlg, &opts);
+	IFileOpenDialog_SetOptions(dlg, opts | FOS_PICKFOLDERS |
+					FOS_FORCEFILESYSTEM |
+					FOS_PATHMUSTEXIST);
+	IFileOpenDialog_SetTitle(dlg, L"选择要批量导入的本地音乐文件夹");
+	hr = IFileOpenDialog_Show(dlg, owner);
+	if (FAILED(hr))
+		goto out_dlg;
+	hr = IFileOpenDialog_GetResult(dlg, &item);
+	if (FAILED(hr) || !item)
+		goto out_dlg;
+	hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+	if (SUCCEEDED(hr) && path) {
+		win_swprintf(out, cap, L"%ls", path);
+		CoTaskMemFree(path);
+		ok = true;
+	}
+	IShellItem_Release(item);
+out_dlg:
+	IFileOpenDialog_Release(dlg);
+	return ok;
+}
+
+bool win_pick_save_png(HWND owner, const wchar_t *default_name,
+		       wchar_t *out, size_t cap)
+{
+	static const COMDLG_FILTERSPEC filters[] = {
+		{ L"PNG 高清海报 (*.png)", L"*.png" },
+	};
+	IFileSaveDialog *dlg = NULL;
+	IShellItem *item = NULL;
+	PWSTR path = NULL;
+	HRESULT hr;
+	bool ok = false;
+
+	if (!out || cap == 0)
+		return false;
+	hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
+			      &IID_IFileSaveDialog, (void **)&dlg);
+	if (FAILED(hr) || !dlg)
+		return false;
+	IFileSaveDialog_SetTitle(dlg, L"保存 LumiGTK 莫奈高清海报 (.png)");
+	IFileSaveDialog_SetFileTypes(dlg, 1, filters);
+	IFileSaveDialog_SetFileTypeIndex(dlg, 1);
+	IFileSaveDialog_SetDefaultExtension(dlg, L"png");
+	IFileSaveDialog_SetFileName(dlg, (default_name && *default_name)
+					 ? default_name
+					 : L"LumiGTK-poster.png");
+	hr = IFileSaveDialog_Show(dlg, owner);
+	if (FAILED(hr))
+		goto out_dlg;
+	hr = IFileSaveDialog_GetResult(dlg, &item);
+	if (FAILED(hr) || !item)
+		goto out_dlg;
+	hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path);
+	if (SUCCEEDED(hr) && path) {
+		win_swprintf(out, cap, L"%ls", path);
+		CoTaskMemFree(path);
+		ok = true;
+	}
+	IShellItem_Release(item);
+out_dlg:
+	IFileSaveDialog_Release(dlg);
+	return ok;
+}
+
 bool win_pick_cookies_file(HWND owner, wchar_t *out, size_t cap)
 {
 	static const COMDLG_FILTERSPEC filters[] = {
@@ -229,7 +310,7 @@ bool win_pick_export_audio(HWND owner, const wchar_t *default_name,
 		goto out_dlg;
 	hr = IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path);
 	if (SUCCEEDED(hr) && path) {
-		_snwprintf(out, cap, L"%ls", path);
+		win_swprintf(out, cap, L"%ls", path);
 		out[cap - 1] = L'\0';
 		CoTaskMemFree(path);
 		ok = true;
@@ -572,7 +653,7 @@ bool win_open_name_dialog(HWND owner, struct win_gfx *gfx,
 	st.gfx = gfx;
 	st.out = out_text;
 	st.cap = cap;
-	_snwprintf(st.heading, 96, L"%ls", title);
+	win_swprintf(st.heading, 96, L"%ls", title);
 	st.heading[95] = L'\0';
 	win_palette_compute(cfg, &st.pal);
 	st.edit_col = d2d_to_colorref(st.pal.surface_lowest);
@@ -1304,16 +1385,20 @@ out_res:
 
 /* ---------- Material Design 3 可滚动 Direct2D 设置窗口 ---------- */
 
-#define SLEEP_CHIP_COUNT	4
+#define SLEEP_CHIP_COUNT	5
 #define BITRATE_CHIP_COUNT	3
+#define EQ_PRESET_CHIP_COUNT	6
 
-static const int sleep_values[SLEEP_CHIP_COUNT] = { 0, 15, 30, 60 };
+static const int sleep_values[SLEEP_CHIP_COUNT] = { 0, -1, 15, 30, 60 };
 static const wchar_t *const sleep_labels[SLEEP_CHIP_COUNT] = {
-	L"关闭", L"15分", L"30分", L"60分",
+	L"关闭", L"播完本首", L"15分", L"30分", L"60分",
 };
 static const int bitrate_values[BITRATE_CHIP_COUNT] = { 128, 192, 256 };
 static const wchar_t *const bitrate_labels[BITRATE_CHIP_COUNT] = {
 	L"128k 省空间", L"192k 均衡", L"256k 高音质",
+};
+static const wchar_t *const eq_preset_labels[EQ_PRESET_CHIP_COUNT] = {
+	L"原声", L"流行", L"人声", L"重低音", L"ACG", L"深夜",
 };
 
 enum settings_hit {
@@ -1356,6 +1441,10 @@ enum settings_hit {
 	SHIT_IMPORT_BAK,
 	SHIT_CHECK_UPDATE,
 	SHIT_CROP_WP,
+	SHIT_EQ_ENABLE,
+	SHIT_EQ_PRESET,
+	SHIT_IMPORT_FOLDER,
+	SHIT_STATS_POSTER,
 };
 
 #define CROSSFADE_CHIP_COUNT	4
@@ -1410,6 +1499,8 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_tray;
 	D2D1_RECT_F	rc_hotkeys;
 	D2D1_RECT_F	rc_replay_gain;
+	D2D1_RECT_F	rc_eq_enable;
+	D2D1_RECT_F	rc_eq_presets[EQ_PRESET_CHIP_COUNT];
 	D2D1_RECT_F	rc_crossfades[CROSSFADE_CHIP_COUNT];
 	D2D1_RECT_F	rc_sleeps[SLEEP_CHIP_COUNT];
 
@@ -1417,6 +1508,7 @@ struct settings_win_state {
 	D2D1_RECT_F	rc_opt_audio;
 	D2D1_RECT_F	rc_bitrates[BITRATE_CHIP_COUNT];
 	D2D1_RECT_F	rc_import_local;
+	D2D1_RECT_F	rc_import_folder;
 	D2D1_RECT_F	rc_open_dir;
 	D2D1_RECT_F	rc_clear_cache;
 
@@ -1427,6 +1519,7 @@ struct settings_win_state {
 
 	D2D1_RECT_F	rc_card_eco;
 	D2D1_RECT_F	rc_open_stats;
+	D2D1_RECT_F	rc_stats_poster;
 	D2D1_RECT_F	rc_mini_mode;
 	D2D1_RECT_F	rc_lan_sync;
 	D2D1_RECT_F	rc_export_bak;
@@ -1522,30 +1615,38 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	s->rc_ring_seg = win_d2d_rect(rx - 204.0f, y + 276.0f, 204.0f, 34.0f);
 	y += 328.0f + 12.0f;
 
-	/* 卡片 3：播放体验与系统集成（倍速切换已移至全屏播放页） */
-	s->rc_card_play = win_d2d_rect(pad, y, cw, 456.0f);
+	/* 卡片 3：播放体验、原生 5 段均衡器与系统集成 */
+	s->rc_card_play = win_d2d_rect(pad, y, cw, 548.0f);
 	s->rc_autoplay = win_d2d_rect(rx - 52.0f, y + 36.0f, 52.0f, 32.0f);
 	s->rc_remember = win_d2d_rect(rx - 52.0f, y + 84.0f, 52.0f, 32.0f);
 	s->rc_keep_screen = win_d2d_rect(rx - 52.0f, y + 132.0f, 52.0f, 32.0f);
 	s->rc_tray = win_d2d_rect(rx - 52.0f, y + 180.0f, 52.0f, 32.0f);
 	s->rc_hotkeys = win_d2d_rect(rx - 52.0f, y + 228.0f, 52.0f, 32.0f);
 	s->rc_replay_gain = win_d2d_rect(rx - 52.0f, y + 276.0f, 52.0f, 32.0f);
+	s->rc_eq_enable = win_d2d_rect(rx - 52.0f, y + 324.0f, 52.0f, 32.0f);
+	chip_w = (inner_w - 6.0f * (EQ_PRESET_CHIP_COUNT - 1)) /
+		 EQ_PRESET_CHIP_COUNT;
+	for (i = 0; i < EQ_PRESET_CHIP_COUNT; ++i) {
+		s->rc_eq_presets[i] = win_d2d_rect(
+			tx + (float)i * (chip_w + 6.0f), y + 368.0f,
+			chip_w, 28.0f);
+	}
 	chip_w = (inner_w - 8.0f * (CROSSFADE_CHIP_COUNT - 1)) /
 		 CROSSFADE_CHIP_COUNT;
 	for (i = 0; i < CROSSFADE_CHIP_COUNT; ++i) {
 		s->rc_crossfades[i] = win_d2d_rect(
-			tx + (float)i * (chip_w + 8.0f), y + 344.0f,
+			tx + (float)i * (chip_w + 8.0f), y + 432.0f,
 			chip_w, 30.0f);
 	}
-	chip_w = (inner_w - 8.0f * (SLEEP_CHIP_COUNT - 1)) / SLEEP_CHIP_COUNT;
+	chip_w = (inner_w - 6.0f * (SLEEP_CHIP_COUNT - 1)) / SLEEP_CHIP_COUNT;
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
-		s->rc_sleeps[i] = win_d2d_rect(tx + (float)i * (chip_w + 8.0f),
-					       y + 412.0f, chip_w, 32.0f);
+		s->rc_sleeps[i] = win_d2d_rect(tx + (float)i * (chip_w + 6.0f),
+					       y + 500.0f, chip_w, 32.0f);
 	}
-	y += 456.0f + 12.0f;
+	y += 548.0f + 12.0f;
 
 	/* 卡片 4：本地曲库与存储 */
-	s->rc_card_lib = win_d2d_rect(pad, y, cw, 244.0f);
+	s->rc_card_lib = win_d2d_rect(pad, y, cw, 286.0f);
 	s->rc_opt_audio = win_d2d_rect(rx - 52.0f, y + 86.0f, 52.0f, 32.0f);
 	chip_w = (inner_w - 8.0f * (BITRATE_CHIP_COUNT - 1)) /
 		 BITRATE_CHIP_COUNT;
@@ -1554,13 +1655,14 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 			tx + (float)i * (chip_w + 8.0f), y + 152.0f,
 			chip_w, 32.0f);
 	}
-	s->rc_clear_cache = win_d2d_rect(rx - 138.0f, y + 196.0f,
-					 138.0f, 34.0f);
-	s->rc_open_dir = win_d2d_rect(s->rc_clear_cache.left - 8.0f - 88.0f,
-				      y + 196.0f, 88.0f, 34.0f);
-	s->rc_import_local = win_d2d_rect(
-		tx, y + 196.0f, s->rc_open_dir.left - 8.0f - tx, 34.0f);
-	y += 244.0f + 12.0f;
+	chip_w = (inner_w - 8.0f) * 0.5f;
+	s->rc_import_local = win_d2d_rect(tx, y + 196.0f, chip_w, 34.0f);
+	s->rc_import_folder = win_d2d_rect(tx + chip_w + 8.0f, y + 196.0f,
+					   chip_w, 34.0f);
+	s->rc_open_dir = win_d2d_rect(tx, y + 238.0f, chip_w, 34.0f);
+	s->rc_clear_cache = win_d2d_rect(tx + chip_w + 8.0f, y + 238.0f,
+					 chip_w, 34.0f);
+	y += 286.0f + 12.0f;
 
 	/* 卡片 5：解析组件与 Cookies */
 	s->rc_card_engine = win_d2d_rect(pad, y, cw, 134.0f);
@@ -1579,19 +1681,20 @@ static void swin_layout(struct settings_win_state *s, float w, float h)
 	y += 134.0f + 12.0f;
 
 	/* 卡片 6：跨端生态、统计与维护 */
-	s->rc_card_eco = win_d2d_rect(pad, y, cw, 134.0f);
+	s->rc_card_eco = win_d2d_rect(pad, y, cw, 178.0f);
 	chip_w = (inner_w - 16.0f) / 3.0f;
 	s->rc_open_stats = win_d2d_rect(tx, y + 38.0f, chip_w, 34.0f);
-	s->rc_mini_mode = win_d2d_rect(tx + chip_w + 8.0f, y + 38.0f,
+	s->rc_stats_poster = win_d2d_rect(tx + chip_w + 8.0f, y + 38.0f,
+					  chip_w, 34.0f);
+	s->rc_mini_mode = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f, y + 38.0f,
 				       chip_w, 34.0f);
-	s->rc_lan_sync = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f, y + 38.0f,
-				      chip_w, 34.0f);
-	s->rc_export_bak = win_d2d_rect(tx, y + 84.0f, chip_w, 34.0f);
-	s->rc_import_bak = win_d2d_rect(tx + chip_w + 8.0f, y + 84.0f,
+	s->rc_lan_sync = win_d2d_rect(tx, y + 84.0f, chip_w, 34.0f);
+	s->rc_export_bak = win_d2d_rect(tx + chip_w + 8.0f, y + 84.0f,
 					chip_w, 34.0f);
-	s->rc_check_update = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f,
-					  y + 84.0f, chip_w, 34.0f);
-	y += 134.0f + 14.0f;
+	s->rc_import_bak = win_d2d_rect(tx + (chip_w + 8.0f) * 2.0f, y + 84.0f,
+					chip_w, 34.0f);
+	s->rc_check_update = win_d2d_rect(tx, y + 130.0f, inner_w, 34.0f);
+	y += 178.0f + 14.0f;
 
 	/* 底部 GPL-3.0-only 许可声明 */
 	s->rc_footer1 = win_d2d_rect(pad, y, cw, 18.0f);
@@ -1742,7 +1845,7 @@ static void swin_paint(struct settings_win_state *s)
 		t = 0.0;
 	if (t > 1.0)
 		t = 1.0;
-	_snwprintf(buf, 128, L"面板不透明度 (%d%%)",
+	win_swprintf(buf, 128, L"面板不透明度 (%d%%)",
 		   (int)(s->cfg->panel_alpha * 100.0 + 0.5));
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, buf,
 		      win_d2d_rect(tx, s->rc_alpha.top - sy, 180.0f, 28.0f),
@@ -1934,6 +2037,29 @@ static void swin_paint(struct settings_win_state *s)
 			   s->cfg->replay_gain,
 			   s->hover == SHIT_REPLAY_GAIN, &pal);
 
+	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"原生 5 段参数均衡器 (EQ)",
+		      win_d2d_rect(tx, s->rc_eq_enable.top - sy - 2.0f,
+				   240.0f, 20.0f),
+		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
+		      L"纯 C17 浮点 Biquad 滤波 · 6 种声学预设实时切换",
+		      win_d2d_rect(tx, s->rc_eq_enable.top - sy + 18.0f,
+				   310.0f, 18.0f),
+		      pal.on_surface_variant, DWRITE_TEXT_ALIGNMENT_LEADING);
+	win_draw_m3_switch(s->rt, s->gfx, s->br,
+			   shift_rect(s->rc_eq_enable, -sy),
+			   s->cfg->eq_enabled, s->hover == SHIT_EQ_ENABLE,
+			   &pal);
+	for (i = 0; i < EQ_PRESET_CHIP_COUNT; ++i) {
+		bool sel = s->cfg->eq_enabled && s->cfg->eq_preset == i;
+
+		win_draw_pill_chip(s->rt, s->gfx, s->br,
+				   shift_rect(s->rc_eq_presets[i], -sy),
+				   eq_preset_labels[i], sel,
+				   s->hover == SHIT_EQ_PRESET &&
+				   s->hover_idx == i, &pal);
+	}
+
 	win_draw_text(s->rt, s->br, s->gfx->fmt_regular, L"切歌柔和淡入淡出",
 		      win_d2d_rect(tx, s->rc_crossfades[0].top - sy - 24.0f,
 				   180.0f, 20.0f),
@@ -1952,10 +2078,16 @@ static void swin_paint(struct settings_win_state *s)
 		      win_d2d_rect(tx, s->rc_sleeps[0].top - sy - 24.0f,
 				   140.0f, 20.0f),
 		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
-	if (s->info.sleep_remaining_sec > 0) {
+	if (s->info.sleep_selected_min == -1) {
+		win_draw_text(s->rt, s->br, s->gfx->fmt_mono, L"播完本首后停",
+			      win_d2d_rect(rx - 140.0f,
+					   s->rc_sleeps[0].top - sy - 24.0f,
+					   140.0f, 20.0f),
+			      pal.primary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+	} else if (s->info.sleep_remaining_sec > 0) {
 		int rem = s->info.sleep_remaining_sec;
 
-		_snwprintf(buf, 128, L"剩余 %02d:%02d", rem / 60, rem % 60);
+		win_swprintf(buf, 128, L"剩余 %02d:%02d", rem / 60, rem % 60);
 		win_draw_text(s->rt, s->br, s->gfx->fmt_mono, buf,
 			      win_d2d_rect(rx - 120.0f,
 					   s->rc_sleeps[0].top - sy - 24.0f,
@@ -1965,9 +2097,12 @@ static void swin_paint(struct settings_win_state *s)
 	for (i = 0; i < SLEEP_CHIP_COUNT; ++i) {
 		int mins = sleep_values[i];
 		bool sel = mins == 0
-			   ? (s->info.sleep_remaining_sec == 0)
-			   : (s->info.sleep_remaining_sec > 0 &&
-			      s->info.sleep_selected_min == mins);
+			   ? (s->info.sleep_remaining_sec == 0 &&
+			      s->info.sleep_selected_min == 0)
+			   : (mins == -1
+			      ? (s->info.sleep_selected_min == -1)
+			      : (s->info.sleep_remaining_sec > 0 &&
+				 s->info.sleep_selected_min == mins));
 
 		win_draw_pill_chip(s->rt, s->gfx, s->br,
 				   shift_rect(s->rc_sleeps[i], -sy),
@@ -1982,7 +2117,7 @@ static void swin_paint(struct settings_win_state *s)
 		      win_d2d_rect(tx, s->rc_card_lib.top - sy + 36.0f,
 				   140.0f, 20.0f),
 		      pal.on_surface, DWRITE_TEXT_ALIGNMENT_LEADING);
-	_snwprintf(buf, 128, L"%d 首 · %.1f MB", s->info.track_count,
+	win_swprintf(buf, 128, L"%d 首 · %.1f MB", s->info.track_count,
 		   (double)s->info.total_library_bytes / (1024.0 * 1024.0));
 	win_draw_text(s->rt, s->br, s->gfx->fmt_mono, buf,
 		      win_d2d_rect(rx - 170.0f, s->rc_card_lib.top - sy + 36.0f,
@@ -2023,22 +2158,26 @@ static void swin_paint(struct settings_win_state *s)
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_import_local, -sy),
 			   L"导入本地音频", true,
 			   s->hover == SHIT_IMPORT_LOCAL, true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_import_folder, -sy),
+			   L"整夹扫描导入", true,
+			   s->hover == SHIT_IMPORT_FOLDER, true);
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_open_dir, -sy),
-			   L"打开目录", false, s->hover == SHIT_OPEN_DIR, true);
+			   L"打开曲库目录", false, s->hover == SHIT_OPEN_DIR,
+			   true);
 	if (s->info.temp_cache_bytes == 0) {
-		_snwprintf(buf, 128, L"清缓存 (0 B)");
+		win_swprintf(buf, 128, L"清缓存 (0 B)");
 	} else if (s->info.temp_cache_bytes < 1024ULL) {
-		_snwprintf(buf, 128, L"清缓存 (%llu B)",
+		win_swprintf(buf, 128, L"清缓存 (%llu B)",
 			   (unsigned long long)s->info.temp_cache_bytes);
 	} else if (s->info.temp_cache_bytes < 1024ULL * 1024ULL) {
-		_snwprintf(buf, 128, L"清缓存 (%.1f KB)",
+		win_swprintf(buf, 128, L"清缓存 (%.1f KB)",
 			   (double)s->info.temp_cache_bytes / 1024.0);
 	} else if (s->info.temp_cache_bytes < 1024ULL * 1024ULL * 1024ULL) {
-		_snwprintf(buf, 128, L"清缓存 (%.1f MB)",
+		win_swprintf(buf, 128, L"清缓存 (%.1f MB)",
 			   (double)s->info.temp_cache_bytes /
 			   (1024.0 * 1024.0));
 	} else {
-		_snwprintf(buf, 128, L"清缓存 (%.2f GB)",
+		win_swprintf(buf, 128, L"清缓存 (%.2f GB)",
 			   (double)s->info.temp_cache_bytes /
 			   (1024.0 * 1024.0 * 1024.0));
 	}
@@ -2069,6 +2208,9 @@ static void swin_paint(struct settings_win_state *s)
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_open_stats, -sy),
 			   L"听歌足迹", true, s->hover == SHIT_OPEN_STATS,
 			   true);
+	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_stats_poster, -sy),
+			   L"足迹海报 PNG", false,
+			   s->hover == SHIT_STATS_POSTER, true);
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_mini_mode, -sy),
 			   L"迷你模式", false, s->hover == SHIT_MINI_MODE,
 			   true);
@@ -2082,8 +2224,8 @@ static void swin_paint(struct settings_win_state *s)
 			   L"恢复备份", false, s->hover == SHIT_IMPORT_BAK,
 			   true);
 	swin_draw_pill_btn(s, &pal, shift_rect(s->rc_check_update, -sy),
-			   L"检查更新", true, s->hover == SHIT_CHECK_UPDATE,
-			   true);
+			   L"检查官方服务器更新", true,
+			   s->hover == SHIT_CHECK_UPDATE, true);
 
 	/* 底部 GPL-3.0-only 版权声明 */
 	win_draw_text(s->rt, s->br, s->gfx->fmt_small,
@@ -2174,6 +2316,15 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_HOTKEYS;
 	if (win_pt_in_rect(x, cy, s->rc_replay_gain))
 		return SHIT_REPLAY_GAIN;
+	if (win_pt_in_rect(x, cy, s->rc_eq_enable))
+		return SHIT_EQ_ENABLE;
+	for (i = 0; i < EQ_PRESET_CHIP_COUNT; ++i) {
+		if (win_pt_in_rect(x, cy, s->rc_eq_presets[i])) {
+			if (out_idx)
+				*out_idx = i;
+			return SHIT_EQ_PRESET;
+		}
+	}
 	for (i = 0; i < CROSSFADE_CHIP_COUNT; ++i) {
 		if (win_pt_in_rect(x, cy, s->rc_crossfades[i])) {
 			if (out_idx)
@@ -2199,6 +2350,8 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 	}
 	if (win_pt_in_rect(x, cy, s->rc_import_local))
 		return SHIT_IMPORT_LOCAL;
+	if (win_pt_in_rect(x, cy, s->rc_import_folder))
+		return SHIT_IMPORT_FOLDER;
 	if (win_pt_in_rect(x, cy, s->rc_open_dir))
 		return SHIT_OPEN_DIR;
 	if (win_pt_in_rect(x, cy, s->rc_clear_cache))
@@ -2211,6 +2364,8 @@ static enum settings_hit swin_hit(struct settings_win_state *s, float x,
 		return SHIT_UPDATE_YTDL;
 	if (win_pt_in_rect(x, cy, s->rc_open_stats))
 		return SHIT_OPEN_STATS;
+	if (win_pt_in_rect(x, cy, s->rc_stats_poster))
+		return SHIT_STATS_POSTER;
 	if (win_pt_in_rect(x, cy, s->rc_mini_mode))
 		return SHIT_MINI_MODE;
 	if (win_pt_in_rect(x, cy, s->rc_lan_sync))
@@ -2429,6 +2584,15 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 			s->in_modal = false;
 		}
 		break;
+	case SHIT_IMPORT_FOLDER:
+		if (s->cbs.on_import_local_folder) {
+			s->in_modal = true;
+			s->cbs.on_import_local_folder(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
 	case SHIT_OPEN_DIR:
 		ShellExecuteW(s->hwnd, L"open", s->audio_dir, NULL, NULL,
 			      SW_SHOWNORMAL);
@@ -2478,6 +2642,24 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 			s->cbs.on_replay_gain_changed(s->cfg->replay_gain,
 						       s->cbs.ctx);
 		break;
+	case SHIT_EQ_ENABLE:
+		s->cfg->eq_enabled = !s->cfg->eq_enabled;
+		if (s->cbs.on_eq_changed)
+			s->cbs.on_eq_changed(s->cfg->eq_enabled,
+					     s->cfg->eq_preset,
+					     s->cfg->eq_bands, s->cbs.ctx);
+		break;
+	case SHIT_EQ_PRESET:
+		if (idx >= 0 && idx < EQ_PRESET_CHIP_COUNT) {
+			s->cfg->eq_enabled = true;
+			s->cfg->eq_preset = idx;
+			win_eq_preset_gains(idx, s->cfg->eq_bands);
+			if (s->cbs.on_eq_changed)
+				s->cbs.on_eq_changed(true, idx,
+						     s->cfg->eq_bands,
+						     s->cbs.ctx);
+		}
+		break;
 	case SHIT_CROSSFADE:
 		if (idx >= 0 && idx < CROSSFADE_CHIP_COUNT) {
 			s->cfg->crossfade_ms = crossfade_values[idx];
@@ -2490,6 +2672,15 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 		if (s->cbs.on_open_stats) {
 			s->in_modal = true;
 			s->cbs.on_open_stats(s->cbs.ctx);
+			if (swin != s || !IsWindow(self))
+				return;
+			s->in_modal = false;
+		}
+		break;
+	case SHIT_STATS_POSTER:
+		if (s->cbs.on_export_stats_poster) {
+			s->in_modal = true;
+			s->cbs.on_export_stats_poster(s->cbs.ctx);
 			if (swin != s || !IsWindow(self))
 				return;
 			s->in_modal = false;
@@ -2534,6 +2725,33 @@ static void swin_handle_click(struct settings_win_state *s, float x, float y)
 		return;
 	}
 	InvalidateRect(s->hwnd, NULL, FALSE);
+}
+
+#define WM_SWIN_CACHE_READY	(WM_APP + 210)
+
+static DWORD WINAPI swin_cache_scan_worker(LPVOID arg)
+{
+	HWND target = (HWND)arg;
+	uint64_t *bytes = malloc(sizeof(*bytes));
+
+	if (!bytes)
+		return 0;
+	*bytes = win_temp_cache_bytes() + win_covers_orphan_bytes() +
+		 win_playlists_orphan_bytes();
+	if (!PostMessageW(target, WM_SWIN_CACHE_READY, 0, (LPARAM)bytes))
+		free(bytes);
+	return 0;
+}
+
+static void swin_trigger_async_cache_scan(HWND hwnd)
+{
+	HANDLE th;
+
+	if (!hwnd)
+		return;
+	th = CreateThread(NULL, 0, swin_cache_scan_worker, hwnd, 0, NULL);
+	if (th)
+		CloseHandle(th);
 }
 
 static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
@@ -2645,16 +2863,21 @@ static LRESULT CALLBACK settings_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			InvalidateRect(hwnd, NULL, FALSE);
 		}
 		return 0;
-	case WM_TIMER:
-		if (wp == 1) {
-			uint64_t cur = win_temp_cache_bytes() +
-				       win_covers_orphan_bytes() +
-				       win_playlists_orphan_bytes();
+	case WM_SWIN_CACHE_READY: {
+		uint64_t *bytes = (uint64_t *)lp;
 
-			if (cur != s->info.temp_cache_bytes) {
-				s->info.temp_cache_bytes = cur;
+		if (bytes) {
+			if (*bytes != s->info.temp_cache_bytes) {
+				s->info.temp_cache_bytes = *bytes;
 				InvalidateRect(hwnd, NULL, FALSE);
 			}
+			free(bytes);
+		}
+		return 0;
+	}
+	case WM_TIMER:
+		if (wp == 1) {
+			swin_trigger_async_cache_scan(hwnd);
 			return 0;
 		}
 		break;
@@ -2729,7 +2952,8 @@ void win_settings_open(HWND owner, struct win_gfx *gfx,
 		return;
 	}
 	apply_dwm_chrome(swin->hwnd, cfg->mode == WIN_THEME_DARK);
-	SetTimer(swin->hwnd, 1, 1000, NULL);
+	swin_trigger_async_cache_scan(swin->hwnd);
+	SetTimer(swin->hwnd, 1, 5000, NULL);
 	ShowWindow(swin->hwnd, SW_SHOW);
 	UpdateWindow(swin->hwnd);
 }
@@ -3650,8 +3874,13 @@ static LRESULT CALLBACK upd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 			upd_sync_notes_widget(st);
 			InvalidateRect(hwnd, NULL, FALSE);
 		} else if (h == UHIT_WEB) {
-			ShellExecuteW(hwnd, L"open", st->info->download_url,
-				      NULL, NULL, SW_SHOWNORMAL);
+			if (wcsncmp(st->info->download_url,
+				    L"https://lumigtk.mikutrive.us.ci/",
+				    32) == 0) {
+				ShellExecuteW(hwnd, L"open",
+					      st->info->download_url, NULL,
+					      NULL, SW_SHOWNORMAL);
+			}
 		} else if (h == UHIT_AUTO_UPD) {
 			if (st->downloading) {
 				win_update_cancel_download();
@@ -3850,4 +4079,163 @@ out_res:
 		DeleteObject(st.font);
 	if (st.edit_brush)
 		DeleteObject(st.edit_brush);
+}
+
+/* ---------- 应用内多行 LRC 歌词编辑器模态弹窗 ---------- */
+
+#define ID_LRCED_EDIT	4101
+#define ID_LRCED_OK	4102
+#define ID_LRCED_CANCEL	4103
+
+struct lrc_ed_state {
+	HWND	hwnd;
+	HWND	edit;
+	HFONT	font;
+	bool	done;
+	bool	accepted;
+	wchar_t	*result;
+};
+
+static LRESULT CALLBACK lrc_ed_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	struct lrc_ed_state *st =
+		(struct lrc_ed_state *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+	if (!st)
+		return DefWindowProcW(hwnd, msg, wp, lp);
+	switch (msg) {
+	case WM_COMMAND:
+		if (LOWORD(wp) == ID_LRCED_OK) {
+			int len = GetWindowTextLengthW(st->edit);
+
+			if (len >= 0 && len < 2 * 1024 * 1024) {
+				st->result = malloc((size_t)(len + 1) *
+						    sizeof(wchar_t));
+				if (st->result) {
+					GetWindowTextW(st->edit, st->result,
+						       len + 1);
+					st->accepted = true;
+				}
+			}
+			st->done = true;
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		if (LOWORD(wp) == ID_LRCED_CANCEL) {
+			st->done = true;
+			DestroyWindow(hwnd);
+			return 0;
+		}
+		break;
+	case WM_CLOSE:
+		st->done = true;
+		DestroyWindow(hwnd);
+		return 0;
+	default:
+		break;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool win_open_lyrics_editor(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const wchar_t *track_title,
+			    const wchar_t *init_text, wchar_t **out_text)
+{
+	static bool reg;
+	struct lrc_ed_state st;
+	HINSTANCE inst = GetModuleHandleW(NULL);
+	float sc = get_dpi_scale(owner);
+	RECT wr = { 0, 0, (LONG)(560 * sc), (LONG)(460 * sc) };
+	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+	int px, py;
+	wchar_t title[256];
+	wchar_t *crlf = NULL;
+	MSG msg;
+	BOOL gm;
+
+	(void)gfx;
+	if (!out_text)
+		return false;
+	*out_text = NULL;
+	memset(&st, 0, sizeof(st));
+	if (!reg) {
+		WNDCLASSW wc = { 0 };
+
+		wc.lpfnWndProc = lrc_ed_proc;
+		wc.hInstance = inst;
+		wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+		wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+		wc.lpszClassName = L"LumigtkLyricsEditorDlg";
+		RegisterClassW(&wc);
+		reg = true;
+	}
+	win_swprintf(title, 256, L"编辑歌词 · %ls",
+		     (track_title && *track_title) ? track_title : L"当前曲目");
+	AdjustWindowRectExForDpi(&wr, style, FALSE, WS_EX_DLGMODALFRAME,
+				 GetDpiForWindow(owner));
+	calc_centered_pos(owner, wr.right - wr.left, wr.bottom - wr.top,
+			  &px, &py);
+	st.hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME,
+				  L"LumigtkLyricsEditorDlg", title, style,
+				  px, py, wr.right - wr.left,
+				  wr.bottom - wr.top, owner, NULL, inst, NULL);
+	if (!st.hwnd)
+		return false;
+	SetWindowLongPtrW(st.hwnd, GWLP_USERDATA, (LONG_PTR)&st);
+	apply_dwm_chrome(st.hwnd, cfg && cfg->mode == WIN_THEME_DARK);
+	st.font = CreateFontW(-(int)(14 * sc), 0, 0, 0, FW_NORMAL, FALSE,
+			      FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+			      CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+			      DEFAULT_PITCH, L"Consolas");
+	crlf = notes_to_crlf(init_text ? init_text
+				       : L"[00:00.00] 在此编辑 LRC / 逐字 ELRC 歌词");
+	st.edit = CreateWindowExW(
+		WS_EX_CLIENTEDGE, L"EDIT", crlf ? crlf : L"",
+		WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_LEFT |
+		ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN,
+		(int)(16 * sc), (int)(16 * sc), (int)(528 * sc),
+		(int)(380 * sc), st.hwnd, (HMENU)ID_LRCED_EDIT, inst, NULL);
+	SendMessageW(st.edit, WM_SETFONT, (WPARAM)st.font, TRUE);
+	SendMessageW(st.edit, EM_SETLIMITTEXT, (WPARAM)(2 * 1024 * 1024), 0);
+	{
+		HWND b_ok = CreateWindowExW(
+			0, L"BUTTON", L"保存歌词",
+			WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+			(int)(436 * sc), (int)(408 * sc), (int)(108 * sc),
+			(int)(34 * sc), st.hwnd, (HMENU)ID_LRCED_OK, inst,
+			NULL);
+		HWND b_ca = CreateWindowExW(
+			0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE,
+			(int)(324 * sc), (int)(408 * sc), (int)(100 * sc),
+			(int)(34 * sc), st.hwnd, (HMENU)ID_LRCED_CANCEL, inst,
+			NULL);
+
+		SendMessageW(b_ok, WM_SETFONT, (WPARAM)st.font, TRUE);
+		SendMessageW(b_ca, WM_SETFONT, (WPARAM)st.font, TRUE);
+	}
+	free(crlf);
+	EnableWindow(owner, FALSE);
+	ShowWindow(st.hwnd, SW_SHOW);
+	UpdateWindow(st.hwnd);
+	SetFocus(st.edit);
+	while (!st.done && (gm = GetMessageW(&msg, NULL, 0, 0)) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	if (!st.done && gm == 0) {
+		if (IsWindow(st.hwnd))
+			DestroyWindow(st.hwnd);
+		PostQuitMessage((int)msg.wParam);
+	}
+	EnableWindow(owner, TRUE);
+	SetForegroundWindow(owner);
+	if (st.font)
+		DeleteObject(st.font);
+	if (st.accepted && st.result) {
+		*out_text = st.result;
+		return true;
+	}
+	free(st.result);
+	return false;
 }

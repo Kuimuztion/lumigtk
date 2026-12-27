@@ -13,10 +13,12 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_audio_fx.h"
 #include "win_audio_opt.h"
 #include "win_covers.h"
 #include "win_lyrics.h"
 #include "win_messages.h"
+#include "win_meta.h"
 
 #define OPT_MIN_VALID_BYTES	1024ULL
 #define OPT_HEADER_LINE		"# lumigtk-audio-opt-state v1"
@@ -125,7 +127,7 @@ static bool state_file_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\audio_opt_state.tsv", dir);
+	n = win_swprintf(out, cap, L"%ls\\audio_opt_state.tsv", dir);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -170,7 +172,7 @@ static void table_upsert(struct opt_table *t, const wchar_t *fname,
 		r = &t->items[t->count++];
 		memset(r, 0, sizeof(*r));
 	}
-	_snwprintf(r->fname, WIN_PATH_CAP, L"%ls", fname);
+	win_swprintf(r->fname, WIN_PATH_CAP, L"%ls", fname);
 	r->fname[WIN_PATH_CAP - 1] = L'\0';
 	r->version = ver;
 	r->size_bytes = sz;
@@ -256,7 +258,7 @@ static void table_save_locked(const struct opt_table *t)
 
 	if (!state_file_path(path, WIN_PATH_CAP))
 		return;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
@@ -306,7 +308,7 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 		return false;
 	if (br != 128 && br != 192 && br != 256)
 		br = 128;
-	_snwprintf(br_arg, 16, L"%ldk", (long)br);
+	win_swprintf(br_arg, 16, L"%ldk", (long)br);
 
 	argv[n++] = L"ffmpeg";
 	argv[n++] = L"-nostdin";
@@ -321,12 +323,12 @@ static bool encode_m4a_impl(const wchar_t *src_path, const wchar_t *dst_path,
 	argv[n++] = L"-i";
 	argv[n++] = src_path;
 	if (start_sec > 0.0) {
-		_snwprintf(ss_arg, 32, L"%.3f", start_sec);
+		win_swprintf(ss_arg, 32, L"%.3f", start_sec);
 		argv[n++] = L"-ss";
 		argv[n++] = ss_arg;
 	}
 	if (end_sec > 0.0 && (start_sec < 0.0 || end_sec > start_sec)) {
-		_snwprintf(to_arg, 32, L"%.3f", end_sec);
+		win_swprintf(to_arg, 32, L"%.3f", end_sec);
 		argv[n++] = L"-to";
 		argv[n++] = to_arg;
 	}
@@ -491,15 +493,15 @@ static void post_opt_progress(HWND hwnd, int done, int total,
 	ev->done = done;
 	ev->total = total;
 	if (old_fn) {
-		_snwprintf(ev->old_fname, WIN_PATH_CAP, L"%ls", old_fn);
+		win_swprintf(ev->old_fname, WIN_PATH_CAP, L"%ls", old_fn);
 		ev->old_fname[WIN_PATH_CAP - 1] = L'\0';
 	}
 	if (new_fn) {
-		_snwprintf(ev->new_fname, WIN_PATH_CAP, L"%ls", new_fn);
+		win_swprintf(ev->new_fname, WIN_PATH_CAP, L"%ls", new_fn);
 		ev->new_fname[WIN_PATH_CAP - 1] = L'\0';
 	}
 	if (text) {
-		_snwprintf(ev->text, 160, L"%ls", text);
+		win_swprintf(ev->text, 160, L"%ls", text);
 		ev->text[159] = L'\0';
 	}
 	if (!PostMessageW(hwnd, WM_APP_OPT_PROGRESS, 0, (LPARAM)ev))
@@ -509,20 +511,30 @@ static void post_opt_progress(HWND hwnd, int done, int total,
 static bool move_or_copy_replace(const wchar_t *src, const wchar_t *dst)
 {
 	wchar_t tmp[WIN_PATH_CAP];
+	DWORD saved_err;
 
-	/* 同卷原子替换；跨卷时先拷到目标目录临时文件，再原子替换，失败不碰原目标 */
+	/* 同卷原子替换；跨卷时先拷到目标目录临时文件，再原子替换，失败保留原始错误码 */
 	if (MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING))
 		return true;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp-%08lx", dst,
-		   (unsigned long)GetCurrentProcessId());
-	tmp[WIN_PATH_CAP - 1] = L'\0';
+	saved_err = GetLastError();
+	if (saved_err == ERROR_SHARING_VIOLATION ||
+	    saved_err == ERROR_LOCK_VIOLATION) {
+		SetLastError(saved_err);
+		return false;
+	}
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp-%08lx", dst,
+		     (unsigned long)GetCurrentProcessId());
 	DeleteFileW(tmp);
 	if (!CopyFileW(src, tmp, FALSE)) {
+		saved_err = GetLastError();
 		DeleteFileW(tmp);
+		SetLastError(saved_err);
 		return false;
 	}
 	if (!MoveFileExW(tmp, dst, MOVEFILE_REPLACE_EXISTING)) {
+		saved_err = GetLastError();
 		DeleteFileW(tmp);
+		SetLastError(saved_err);
 		return false;
 	}
 	DeleteFileW(src);
@@ -533,7 +545,7 @@ void win_audio_opt_set_playing(const wchar_t *playing_path)
 {
 	lock_state();
 	if (playing_path && *playing_path) {
-		_snwprintf(g_playing_path, WIN_PATH_CAP, L"%ls", playing_path);
+		win_swprintf(g_playing_path, WIN_PATH_CAP, L"%ls", playing_path);
 		g_playing_path[WIN_PATH_CAP - 1] = L'\0';
 	} else {
 		g_playing_path[0] = L'\0';
@@ -575,7 +587,7 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	*out_busy = false;
 	out_new_fname[0] = L'\0';
 
-	_snwprintf(src_path, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
+	win_swprintf(src_path, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
 	src_path[WIN_PATH_CAP - 1] = L'\0';
 	if (is_currently_playing(src_path)) {
 		*out_busy = true;
@@ -584,7 +596,7 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	if (!get_file_stat(src_path, &old_sz, &old_mt))
 		return false;
 
-	_snwprintf(tmp_m4a, WIN_PATH_CAP, L"%ls\\opt_%08lx_%ld.m4a",
+	win_swprintf(tmp_m4a, WIN_PATH_CAP, L"%ls\\opt_%08lx_%ld.m4a",
 		   wdir, (unsigned long)GetCurrentProcessId(),
 		   (long)InterlockedIncrement(&tmp_seq));
 	tmp_m4a[WIN_PATH_CAP - 1] = L'\0';
@@ -613,18 +625,18 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 	if (new_sz >= (old_sz * 95ULL) / 100ULL) {
 		DeleteFileW(tmp_m4a);
 		win_audio_opt_mark_current(src_path);
-		_snwprintf(out_new_fname, out_cap, L"%ls", fname);
+		win_swprintf(out_new_fname, out_cap, L"%ls", fname);
 		out_new_fname[out_cap - 1] = L'\0';
 		return true;
 	}
 
-	_snwprintf(stem, WIN_PATH_CAP, L"%ls", fname);
+	win_swprintf(stem, WIN_PATH_CAP, L"%ls", fname);
 	stem[WIN_PATH_CAP - 1] = L'\0';
 	dot = wcsrchr(stem, L'.');
 	if (dot && dot > stem)
 		*(wchar_t *)dot = L'\0';
 
-	_snwprintf(dst_path, WIN_PATH_CAP, L"%ls\\%ls.m4a", dir, stem);
+	win_swprintf(dst_path, WIN_PATH_CAP, L"%ls\\%ls.m4a", dir, stem);
 	dst_path[WIN_PATH_CAP - 1] = L'\0';
 	same_path = _wcsicmp(src_path, dst_path) == 0;
 	if (!same_path && win_file_exists(dst_path))
@@ -660,10 +672,12 @@ static bool optimize_one_file(const wchar_t *dir, const wchar_t *wdir,
 		table_free(&t);
 		unlock_state();
 
-		/* 在工作线程立即完成线程安全的封面与歌词改名，避免退出时消息丢失造成脱链 */
+		/* 在工作线程立即完成线程安全的封面、歌词、标签/统计与响度改名，避免退出时脱链 */
 		if (!same_path) {
 			win_covers_on_rename(fname, nfn);
 			win_lyrics_on_rename(fname, nfn);
+			win_meta_on_rename(fname, nfn);
+			win_audio_fx_on_rename(fname, nfn);
 		}
 
 		win_swprintf(out_new_fname, out_cap, L"%ls", nfn);
@@ -737,7 +751,7 @@ static int queue_append_pending(const wchar_t *dir, struct opt_queue *q)
 	table_load_locked(&t);
 	unlock_state();
 
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 	h = FindFirstFileW(pat, &fd);
 	if (h != INVALID_HANDLE_VALUE) {
@@ -794,7 +808,7 @@ static DWORD WINAPI opt_worker(LPVOID arg)
 			uint64_t saved = 0;
 			bool busy = false;
 
-			_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls",
+			win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls",
 				   dir, q.items[i]);
 			full[WIN_PATH_CAP - 1] = L'\0';
 			if (is_currently_playing(full)) {
@@ -804,7 +818,7 @@ static DWORD WINAPI opt_worker(LPVOID arg)
 				continue;
 			}
 
-			_snwprintf(msg, 160,
+			win_swprintf(msg, 160,
 				   L"正在优化曲库体积 (%d/%d): %ls",
 				   i + 1, q.count, q.items[i]);
 			msg[159] = L'\0';

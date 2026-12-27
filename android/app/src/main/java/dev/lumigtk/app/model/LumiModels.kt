@@ -30,6 +30,41 @@ enum class AppPage {
 }
 
 /**
+ * 智能动态合集筛选枚举（曲库页纯本地实时计算，零云端依赖）。
+ */
+enum class SmartPlaylistFilter(val label: String) {
+        ALL("全部曲目"),
+        MOST_PLAYED("最多播放"),
+        RECENTLY_PLAYED("最近常听"),
+        RECENTLY_ADDED("最近导入"),
+        NEVER_PLAYED("从未听过");
+
+        fun next(): SmartPlaylistFilter {
+                val all = entries
+                return all[(ordinal + 1) % all.size]
+        }
+}
+
+/**
+ * 原生 5 段均衡器预设（60 / 230 / 910 / 3600 / 14000 Hz，dB）。
+ */
+object EqPresets {
+        val labels = listOf("原声", "流行", "人声", "重低音", "ACG", "深夜")
+        val bands = listOf(
+                listOf(0, 0, 0, 0, 0),
+                listOf(2, 1, 0, 2, 3),
+                listOf(-2, 1, 4, 3, 0),
+                listOf(6, 4, 0, -1, 1),
+                listOf(3, 1, 2, 4, 4),
+                listOf(-3, 0, 2, 1, -4),
+        )
+
+        fun gainsFor(preset: Int): List<Int> {
+                return bands.getOrElse(preset) { bands[0] }
+        }
+}
+
+/**
  * 首页三大封面入口卡片类型。
  */
 enum class HomeCardKind(val id: String, val label: String) {
@@ -67,6 +102,9 @@ data class LumiSettings(
         val wavyRingEnabled: Boolean = true,
         val rememberPlayback: Boolean = true,
         val replayGain: Boolean = true,
+        val eqEnabled: Boolean = false,
+        val eqPreset: Int = 0,
+        val eqBands: List<Int> = listOf(0, 0, 0, 0, 0),
         val audioReactive: Boolean = true,
         val crossfadeMs: Int = 600,
         val floatingLyricBar: Boolean = false,
@@ -95,12 +133,21 @@ data class PlaylistItem(
 )
 
 /**
- * 单条同步歌词记录（支持原文 + 双语翻译）。
+ * ELRC 逐字时间戳节点（毫秒 + 对应字符下标）。
+ */
+data class LyricWord(
+        val timeMs: Long,
+        val charPos: Int,
+)
+
+/**
+ * 单条同步歌词记录（支持原文 + 双语翻译 + ELRC 逐字进度）。
  */
 data class LyricLine(
         val timeMs: Long,
         val text: String,
         val trans: String = "",
+        val words: List<LyricWord> = emptyList(),
 )
 
 /**

@@ -49,6 +49,10 @@ fun WavyScrubber(
         onDragFraction: (Float) -> Unit,
         onSeekCommit: (Float) -> Unit,
         onSeekCancel: () -> Unit = {},
+        waveformBars: FloatArray? = null,
+        abAFraction: Float = -1f,
+        abBFraction: Float = -1f,
+        abAccentColor: Color = activeColor,
         modifier: Modifier = Modifier,
 ) {
         var dragging by remember { mutableStateOf(false) }
@@ -108,14 +112,26 @@ fun WavyScrubber(
                                 },
                         ),
         ) {
-                drawWavyTrack(
-                        shownFrac = shownFrac,
-                        waveAmpDp = waveAmpState.value,
-                        phase = phaseState.floatValue,
-                        activeColor = activeColor,
-                        inactiveColor = inactiveColor,
-                        path = wavePath,
-                )
+                if (waveformBars != null && waveformBars.size > 4) {
+                        drawWaveformTrack(
+                                bars = waveformBars,
+                                shownFrac = shownFrac,
+                                abAFrac = abAFraction,
+                                abBFrac = abBFraction,
+                                activeColor = activeColor,
+                                inactiveColor = inactiveColor,
+                                abColor = abAccentColor,
+                        )
+                } else {
+                        drawWavyTrack(
+                                shownFrac = shownFrac,
+                                waveAmpDp = waveAmpState.value,
+                                phase = phaseState.floatValue,
+                                activeColor = activeColor,
+                                inactiveColor = inactiveColor,
+                                path = wavePath,
+                        )
+                }
         }
 }
 
@@ -179,6 +195,67 @@ private fun Modifier.scrubberPointer(
 private fun scrubberFrac(x: Float, width: Int, pad: Float): Float {
         val span = (width - pad * 2f).coerceAtLeast(1f)
         return ((x - pad) / span).coerceIn(0f, 1f)
+}
+
+private fun DrawScope.drawWaveformTrack(
+        bars: FloatArray,
+        shownFrac: Float,
+        abAFrac: Float,
+        abBFrac: Float,
+        activeColor: Color,
+        inactiveColor: Color,
+        abColor: Color,
+) {
+        val pad = 8.dp.toPx()
+        val cy = size.height * 0.5f
+        val x0 = pad
+        val x1 = size.width - pad
+        val span = (x1 - x0).coerceAtLeast(1f)
+        val hx = x0 + span * shownFrac
+        val count = bars.size
+        val step = span / count.toFloat()
+        val bw = (step * 0.62f).coerceIn(2.dp.toPx(), 4.5.dp.toPx())
+        val maxH = (size.height - 10.dp.toPx()).coerceAtLeast(8.dp.toPx())
+
+        val hasAb = abAFrac >= 0f && abBFrac > abAFrac
+        if (hasAb) {
+                val ax = x0 + span * abAFrac.coerceIn(0f, 1f)
+                val bx = x0 + span * abBFrac.coerceIn(0f, 1f)
+                drawRoundRect(
+                        color = abColor.copy(alpha = 0.22f),
+                        topLeft = Offset(ax, 4.dp.toPx()),
+                        size = Size((bx - ax).coerceAtLeast(2f), size.height - 8.dp.toPx()),
+                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                )
+        }
+
+        for (i in 0 until count) {
+                val bf = (i + 0.5f) / count.toFloat()
+                val v = bars[i].coerceIn(0.08f, 1f)
+                val bh = maxH * (0.20f + 0.80f * v)
+                val bx = x0 + i * step + (step - bw) * 0.5f
+                val inAb = hasAb && bf in abAFrac..abBFrac
+                val col = when {
+                        bf <= shownFrac -> activeColor
+                        inAb -> abColor.copy(alpha = 0.72f)
+                        else -> inactiveColor
+                }
+                drawRoundRect(
+                        color = col,
+                        topLeft = Offset(bx, cy - bh * 0.5f),
+                        size = Size(bw, bh),
+                        cornerRadius = CornerRadius(bw * 0.5f, bw * 0.5f),
+                )
+        }
+
+        val hw = 4.dp.toPx()
+        val hh = 24.dp.toPx()
+        drawRoundRect(
+                color = activeColor,
+                topLeft = Offset(hx - hw * 0.5f, cy - hh * 0.5f),
+                size = Size(hw, hh),
+                cornerRadius = CornerRadius(hw * 0.5f, hw * 0.5f),
+        )
 }
 
 private fun DrawScope.drawWavyTrack(

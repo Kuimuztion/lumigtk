@@ -17,14 +17,18 @@
 
 #include "common.h"
 #include "meta.h"
+#include "playlists.h"
 #include "sync.h"
 
 #define SYNC_PORT_BASE		38500
 #define SYNC_PORT_SPAN		500
+#define SYNC_DISC_PORT		38499
+#define SYNC_DISC_REQ		"LUMISYNC_DISC_V1"
 #define SYNC_MAX_FILE_BYTES	(256ULL * 1024ULL * 1024ULL)
 #define SYNC_PIN_LOCK_FAILS	5
 #define SYNC_PIN_STOP_FAILS	10
 #define SYNC_PIN_LOCK_US	(30LL * G_USEC_PER_SEC)
+#define SYNC_MAX_CLIENTS	8
 
 struct pull_job {
 	char			host[128];
@@ -41,8 +45,11 @@ struct pull_job {
 
 static GMutex sync_lock;
 static gint srv_run;
+static gint active_clients;
 static int srv_fd = -1;
+static int disc_fd = -1;
 static GThread *srv_thread;
+static GThread *disc_thread;
 static uint16_t srv_port;
 static char srv_ip[64];
 static char srv_pin[16];
@@ -252,6 +259,39 @@ static char *build_manifest_json(void)
 	return g_string_free(out, FALSE);
 }
 
+static bool is_allowed_sync_image(const char *name)
+{
+	const char *dot = name ? strrchr(name, '.') : NULL;
+
+	if (!dot)
+		return false;
+	return g_ascii_strcasecmp(dot, ".jpg") == 0 ||
+	       g_ascii_strcasecmp(dot, ".jpeg") == 0 ||
+	       g_ascii_strcasecmp(dot, ".png") == 0 ||
+	       g_ascii_strcasecmp(dot, ".webp") == 0 ||
+	       g_ascii_strcasecmp(dot, ".bmp") == 0;
+}
+
+static bool is_allowed_sync_lrc(const char *name)
+{
+	const char *dot = name ? strrchr(name, '.') : NULL;
+
+	return dot && g_ascii_strcasecmp(dot, ".lrc") == 0;
+}
+
+static bool is_valid_pin6_digits(const char *pin)
+{
+	int i;
+
+	if (!pin || strlen(pin) != 6)
+		return false;
+	for (i = 0; i < 6; ++i) {
+		if (!isdigit((unsigned char)pin[i]))
+			return false;
+	}
+	return true;
+}
+
 static char *resolve_cat_file(const char *cat, const char *name)
 {
 	char *dir = NULL;
@@ -263,9 +303,11 @@ static char *resolve_cat_file(const char *cat, const char *name)
 		if (is_supported_audio(name))
 			dir = audio_dir();
 	} else if (strcmp(cat, "covers") == 0) {
-		dir = covers_dir();
+		if (is_allowed_sync_image(name))
+			dir = covers_dir();
 	} else if (strcmp(cat, "lyrics") == 0) {
-		dir = lyrics_dir();
+		if (is_allowed_sync_lrc(name))
+			dir = lyrics_dir();
 	} else if (strcmp(cat, "meta") == 0) {
 		if (strcmp(name, "tags.tsv") == 0 ||
 		    strcmp(name, "playlists.tsv") == 0 ||
@@ -404,11 +446,18 @@ static void handle_client_fd(int cli)
 	}
 	extract_pin_hdr(req, got_pin);
 	if (!ct_eq_pin(got_pin, pin_copy)) {
+		int stop_fd = -1;
+		int stop_dfd = -1;
+
 		g_mutex_lock(&sync_lock);
 		++pin_fail_streak;
 		if (pin_fail_streak >= SYNC_PIN_STOP_FAILS) {
 			g_atomic_int_set(&srv_run, 0);
 			srv_pin[0] = '\0';
+			stop_fd = srv_fd;
+			srv_fd = -1;
+			stop_dfd = disc_fd;
+			disc_fd = -1;
 			auto_stop = true;
 		} else if (pin_fail_streak >= SYNC_PIN_LOCK_FAILS) {
 			pin_lock_until_us = g_get_monotonic_time() +
@@ -417,8 +466,14 @@ static void handle_client_fd(int cli)
 		g_mutex_unlock(&sync_lock);
 		send_http_text(cli, 403, "Forbidden", "text/plain",
 			       auto_stop ? "service stopped" : "bad pin");
-		if (auto_stop && srv_fd >= 0)
-			shutdown(srv_fd, SHUT_RDWR);
+		if (stop_fd >= 0) {
+			shutdown(stop_fd, SHUT_RDWR);
+			close(stop_fd);
+		}
+		if (stop_dfd >= 0) {
+			shutdown(stop_dfd, SHUT_RDWR);
+			close(stop_dfd);
+		}
 		return;
 	}
 	g_mutex_lock(&sync_lock);
@@ -467,16 +522,79 @@ static void handle_client_fd(int cli)
 	}
 }
 
-static gpointer server_accept_worker(gpointer unused)
+static gpointer client_worker(gpointer p)
 {
-	(void)unused;
+	int cli = GPOINTER_TO_INT(p);
+
+	handle_client_fd(cli);
+	close(cli);
+	g_atomic_int_add(&active_clients, -1);
+	return NULL;
+}
+
+static gpointer disc_responder_worker(gpointer p)
+{
+	int ufd = GPOINTER_TO_INT(p);
+	const char *hname = g_get_host_name();
+
 	while (g_atomic_int_get(&srv_run)) {
-		int cli = accept(srv_fd, NULL, NULL);
+		char buf[128];
+		struct sockaddr_in from;
+		socklen_t flen = sizeof(from);
+		ssize_t nr = recvfrom(ufd, buf, sizeof(buf) - 1, 0,
+				      (struct sockaddr *)&from, &flen);
+
+		if (nr <= 0)
+			break;
+		buf[nr] = '\0';
+		if (strncmp(buf, SYNC_DISC_REQ, strlen(SYNC_DISC_REQ)) == 0) {
+			char reply[256];
+			uint16_t port;
+
+			g_mutex_lock(&sync_lock);
+			port = srv_port;
+			g_mutex_unlock(&sync_lock);
+			if (port > 0) {
+				snprintf(reply, sizeof(reply),
+					 "LUMISYNC_HERE_V1 %u %s",
+					 (unsigned int)port,
+					 hname ? hname : "Linux");
+				sendto(ufd, reply, strlen(reply), 0,
+				       (const struct sockaddr *)&from, flen);
+			}
+		}
+	}
+	return NULL;
+}
+
+static gpointer server_accept_worker(gpointer p)
+{
+	int listen_fd = GPOINTER_TO_INT(p);
+
+	while (g_atomic_int_get(&srv_run)) {
+		int cli = accept(listen_fd, NULL, NULL);
 
 		if (cli < 0)
 			break;
-		handle_client_fd(cli);
-		close(cli);
+		if (g_atomic_int_add(&active_clients, 1) + 1 >
+		    SYNC_MAX_CLIENTS) {
+			g_atomic_int_add(&active_clients, -1);
+			send_http_text(cli, 503, "Busy", "text/plain", "busy");
+			close(cli);
+			continue;
+		}
+		{
+			GThread *ct = g_thread_try_new(
+				"lumi-sync-cli", client_worker,
+				GINT_TO_POINTER(cli), NULL);
+
+			if (ct) {
+				g_thread_unref(ct);
+			} else {
+				g_atomic_int_add(&active_clients, -1);
+				close(cli);
+			}
+		}
 	}
 	return NULL;
 }
@@ -484,10 +602,40 @@ static gpointer server_accept_worker(gpointer unused)
 bool sync_server_start(struct sync_server_info *out_info)
 {
 	int fd;
+	int ufd;
 	int yes = 1;
 	struct sockaddr_in addr;
 	uint16_t port = 0;
+	GThread *old_th = NULL;
+	GThread *old_dth = NULL;
 	int tries;
+
+	g_mutex_lock(&sync_lock);
+	if (g_atomic_int_get(&srv_run)) {
+		g_mutex_unlock(&sync_lock);
+		if (out_info)
+			sync_server_status(out_info);
+		return true;
+	}
+	old_th = srv_thread;
+	srv_thread = NULL;
+	old_dth = disc_thread;
+	disc_thread = NULL;
+	if (srv_fd >= 0) {
+		shutdown(srv_fd, SHUT_RDWR);
+		close(srv_fd);
+		srv_fd = -1;
+	}
+	if (disc_fd >= 0) {
+		shutdown(disc_fd, SHUT_RDWR);
+		close(disc_fd);
+		disc_fd = -1;
+	}
+	g_mutex_unlock(&sync_lock);
+	if (old_th)
+		g_thread_join(old_th);
+	if (old_dth)
+		g_thread_join(old_dth);
 
 	g_mutex_lock(&sync_lock);
 	if (g_atomic_int_get(&srv_run)) {
@@ -529,13 +677,36 @@ bool sync_server_start(struct sync_server_info *out_info)
 	srv_fd = fd;
 	g_atomic_int_set(&srv_run, 1);
 	srv_thread = g_thread_try_new("lumi-sync-srv", server_accept_worker,
-				      NULL, NULL);
+				      GINT_TO_POINTER(fd), NULL);
 	if (!srv_thread) {
 		g_atomic_int_set(&srv_run, 0);
 		close(srv_fd);
 		srv_fd = -1;
 		g_mutex_unlock(&sync_lock);
 		return false;
+	}
+
+	ufd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (ufd >= 0) {
+		struct sockaddr_in uaddr;
+
+		setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+		memset(&uaddr, 0, sizeof(uaddr));
+		uaddr.sin_family = AF_INET;
+		uaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+		uaddr.sin_port = htons(SYNC_DISC_PORT);
+		if (bind(ufd, (struct sockaddr *)&uaddr, sizeof(uaddr)) == 0) {
+			disc_fd = ufd;
+			disc_thread = g_thread_try_new(
+				"lumi-sync-disc", disc_responder_worker,
+				GINT_TO_POINTER(ufd), NULL);
+			if (!disc_thread) {
+				close(disc_fd);
+				disc_fd = -1;
+			}
+		} else {
+			close(ufd);
+		}
 	}
 	g_mutex_unlock(&sync_lock);
 	if (out_info)
@@ -546,6 +717,7 @@ bool sync_server_start(struct sync_server_info *out_info)
 void sync_server_stop(void)
 {
 	GThread *th;
+	GThread *dth;
 
 	g_mutex_lock(&sync_lock);
 	g_atomic_int_set(&srv_run, 0);
@@ -554,13 +726,125 @@ void sync_server_stop(void)
 		close(srv_fd);
 		srv_fd = -1;
 	}
+	if (disc_fd >= 0) {
+		shutdown(disc_fd, SHUT_RDWR);
+		close(disc_fd);
+		disc_fd = -1;
+	}
 	th = srv_thread;
 	srv_thread = NULL;
+	dth = disc_thread;
+	disc_thread = NULL;
 	srv_port = 0;
 	srv_pin[0] = '\0';
 	g_mutex_unlock(&sync_lock);
 	if (th)
 		g_thread_join(th);
+	if (dth)
+		g_thread_join(dth);
+}
+
+int sync_discover_peers(struct sync_peer *out_peers, int max_peers,
+			int wait_ms)
+{
+	int fd;
+	int bcast = 1;
+	struct sockaddr_in dst;
+	int count = 0;
+	gint64 deadline;
+	char my_ip[64] = { 0 };
+	uint16_t my_port = 0;
+
+	if (!out_peers || max_peers <= 0)
+		return 0;
+	if (max_peers > SYNC_MAX_PEERS)
+		max_peers = SYNC_MAX_PEERS;
+	if (wait_ms < 200)
+		wait_ms = 200;
+	if (wait_ms > 2000)
+		wait_ms = 2000;
+
+	g_mutex_lock(&sync_lock);
+	g_snprintf(my_ip, sizeof(my_ip), "%s", srv_ip);
+	my_port = srv_port;
+	g_mutex_unlock(&sync_lock);
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 0;
+	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+	memset(&dst, 0, sizeof(dst));
+	dst.sin_family = AF_INET;
+	dst.sin_port = htons(SYNC_DISC_PORT);
+	dst.sin_addr.s_addr = INADDR_BROADCAST;
+	sendto(fd, SYNC_DISC_REQ, strlen(SYNC_DISC_REQ), 0,
+	       (const struct sockaddr *)&dst, sizeof(dst));
+
+	deadline = g_get_monotonic_time() + (gint64)wait_ms * 1000LL;
+	while (count < max_peers) {
+		gint64 now = g_get_monotonic_time();
+		fd_set rfds;
+		struct timeval tv;
+		int sr;
+
+		if (now >= deadline)
+			break;
+		FD_ZERO(&rfds);
+		FD_SET(fd, &rfds);
+		tv.tv_sec = 0;
+		tv.tv_usec = (suseconds_t)((deadline - now) > 200000LL
+					   ? 200000LL : (deadline - now));
+		sr = select(fd + 1, &rfds, NULL, NULL, &tv);
+		if (sr <= 0)
+			continue;
+		{
+			char rbuf[256];
+			struct sockaddr_in from;
+			socklen_t flen = sizeof(from);
+			ssize_t nr = recvfrom(fd, rbuf, sizeof(rbuf) - 1, 0,
+					      (struct sockaddr *)&from, &flen);
+			char ip[64];
+			unsigned int port = 0;
+			char name[64] = "LumiGTK";
+			char ep[128];
+			bool dup = false;
+			int i;
+
+			if (nr <= 0)
+				continue;
+			rbuf[nr] = '\0';
+			if (sscanf(rbuf, "LUMISYNC_HERE_V1 %u %63[^\r\n]",
+				   &port, name) < 1 ||
+			    port == 0 || port > 65535)
+				continue;
+			if (!inet_ntop(AF_INET, &from.sin_addr, ip,
+				       sizeof(ip)) ||
+			    !is_private_lan_ipv4(ip))
+				continue;
+			if (my_port == (uint16_t)port &&
+			    strcmp(my_ip, ip) == 0)
+				continue;
+			g_snprintf(ep, sizeof(ep), "%s:%u", ip, port);
+			for (i = 0; i < count; ++i) {
+				if (strcmp(out_peers[i].endpoint, ep) == 0) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup) {
+				g_snprintf(out_peers[count].endpoint,
+					   sizeof(out_peers[count].endpoint),
+					   "%s", ep);
+				g_snprintf(out_peers[count].name,
+					   sizeof(out_peers[count].name),
+					   "%s", name);
+				out_peers[count].port = (uint16_t)port;
+				++count;
+			}
+		}
+	}
+	close(fd);
+	return count;
 }
 
 void sync_server_status(struct sync_server_info *out_info)
@@ -581,8 +865,43 @@ void sync_server_status(struct sync_server_info *out_info)
 
 /* ---------- 局域网客户端增量拉取 ---------- */
 
+static bool parse_content_length_hdr(const char *hbuf, const char *hend,
+				     uint64_t *out_len)
+{
+	const char *p = hbuf;
+
+	*out_len = 0;
+	while (p < hend) {
+		const char *eol = strstr(p, "\r\n");
+		size_t len = (eol && eol < hend) ? (size_t)(eol - p)
+						 : (size_t)(hend - p);
+
+		if (len > 15 && g_ascii_strncasecmp(p, "Content-Length:",
+						    15) == 0) {
+			const char *v = p + 15;
+			char *endp = NULL;
+			unsigned long long val;
+
+			while (v < p + len && (*v == ' ' || *v == '\t'))
+				++v;
+			if (v >= p + len || !isdigit((unsigned char)*v))
+				return false;
+			val = strtoull(v, &endp, 10);
+			if (!endp || endp == v)
+				return false;
+			*out_len = (uint64_t)val;
+			return true;
+		}
+		if (!eol || eol >= hend)
+			break;
+		p = eol + 2;
+	}
+	return false;
+}
+
 static bool http_get_lan(const char *host, uint16_t port, const char *pin,
-			 const char *path, const char *dst_file, char **out_mem)
+			 const char *path, const char *dst_file,
+			 bool verify_image, char **out_mem)
 {
 	int fd;
 	struct sockaddr_in addr;
@@ -592,6 +911,8 @@ static bool http_get_lan(const char *host, uint16_t port, const char *pin,
 	size_t hused = 0;
 	char *bstart = NULL;
 	int status = 0;
+	uint64_t expect_len = 0;
+	bool has_cl = false;
 	FILE *fp = NULL;
 	char *tmp = NULL;
 	GString *mem = NULL;
@@ -631,6 +952,9 @@ static bool http_get_lan(const char *host, uint16_t port, const char *pin,
 	if (!bstart || sscanf(hbuf, "HTTP/%*d.%*d %d", &status) != 1 ||
 	    status != 200)
 		goto cleanup;
+	has_cl = parse_content_length_hdr(hbuf, bstart, &expect_len);
+	if (dst_file && (!has_cl || expect_len > SYNC_MAX_FILE_BYTES))
+		goto cleanup;
 	bstart += 4;
 
 	if (dst_file) {
@@ -662,7 +986,11 @@ static bool http_get_lan(const char *host, uint16_t port, const char *pin,
 		for (;;) {
 			ssize_t nr = recv(fd, chunk, 16384, 0);
 
-			if (nr <= 0)
+			if (nr < 0) {
+				g_free(chunk);
+				goto cleanup;
+			}
+			if (nr == 0)
 				break;
 			if (fp) {
 				if (written + (uint64_t)nr >
@@ -678,11 +1006,18 @@ static bool http_get_lan(const char *host, uint16_t port, const char *pin,
 			}
 		}
 		g_free(chunk);
+		if (fp && written != expect_len)
+			goto cleanup;
+		if (!fp && has_cl && (uint64_t)mem->len != expect_len)
+			goto cleanup;
 	}
 	if (fp) {
 		if (!ferror(fp) && fflush(fp) == 0 && fclose(fp) == 0) {
 			fp = NULL;
-			ok = move_or_copy_replace(tmp, dst_file);
+			if (!verify_image || is_safe_image_file(tmp))
+				ok = move_or_copy_replace(tmp, dst_file);
+			if (!ok)
+				g_unlink(tmp);
 		}
 	} else {
 		if (out_mem)
@@ -710,51 +1045,94 @@ static int pull_category(const struct pull_job *job, const char *json,
 {
 	char key[32];
 	const char *p;
-	const char *end;
 	int added = 0;
+	bool is_cover = strcmp(cat, "covers") == 0;
 
 	g_snprintf(key, sizeof(key), "\"%s\":[", cat);
 	p = strstr(json, key);
 	if (!p)
 		return 0;
 	p += strlen(key);
-	end = strchr(p, ']');
-	if (!end)
-		return 0;
 
-	while (p < end) {
-		const char *q1 = strchr(p, '"');
-		const char *q2;
-		char name[512];
-		size_t o = 0;
+	/* 字符串与转义感知遍历 JSON 数组，曲名含 ']' 不会截断清单 */
+	while (*p) {
+		GString *name = NULL;
 		char *dst;
 
-		if (!q1 || q1 >= end)
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+		       *p == ',')
+			++p;
+		if (*p == ']' || *p == '\0')
 			break;
-		++q1;
-		for (q2 = q1; q2 < end && *q2 != '"'; ++q2) {
-			if (*q2 == '\\' && q2 + 1 < end)
-				++q2;
-			if (o + 1 < sizeof(name))
-				name[o++] = *q2;
-		}
-		name[o] = '\0';
-		p = q2 + 1;
-		if (!name[0])
-			continue;
-		dst = resolve_cat_file(cat, name);
-		if (dst && !g_file_test(dst, G_FILE_TEST_EXISTS)) {
-			char enc[1024];
-			char req[1200];
+		if (*p != '"')
+			break;
+		++p;
+		name = g_string_sized_new(64);
+		while (*p && *p != '"') {
+			if (*p == '\\' && p[1]) {
+				++p;
+				if (*p == 'u' &&
+				    isxdigit((unsigned char)p[1]) &&
+				    isxdigit((unsigned char)p[2]) &&
+				    isxdigit((unsigned char)p[3]) &&
+				    isxdigit((unsigned char)p[4])) {
+					char hx[5] = { p[1], p[2], p[3], p[4],
+						       '\0' };
+					gunichar cp = (gunichar)strtoul(
+						hx, NULL, 16);
 
-			url_encode(name, enc, sizeof(enc));
-			g_snprintf(req, sizeof(req),
-				   "/api/file?cat=%s&name=%s", cat, enc);
-			if (http_get_lan(job->host, job->port, job->pin,
-					 req, dst, NULL))
-				++added;
+					p += 5;
+					if (cp >= 0xD800U && cp <= 0xDBFFU &&
+					    p[0] == '\\' && p[1] == 'u' &&
+					    isxdigit((unsigned char)p[2]) &&
+					    isxdigit((unsigned char)p[3]) &&
+					    isxdigit((unsigned char)p[4]) &&
+					    isxdigit((unsigned char)p[5])) {
+						char lx[5] = { p[2], p[3],
+							       p[4], p[5],
+							       '\0' };
+						gunichar lo = (gunichar)strtoul(
+							lx, NULL, 16);
+
+						if (lo >= 0xDC00U &&
+						    lo <= 0xDFFFU) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
+					if (cp < 0xD800U || cp > 0xDFFFU)
+						g_string_append_unichar(name,
+									cp);
+					continue;
+				}
+				g_string_append_c(name, *p++);
+			} else {
+				g_string_append_c(name, *p++);
+			}
 		}
-		g_free(dst);
+		if (*p == '"')
+			++p;
+		if (name->len > 0 && name->len < 512) {
+			dst = resolve_cat_file(cat, name->str);
+			if (dst && !g_file_test(dst, G_FILE_TEST_EXISTS)) {
+				char enc[1024];
+				char req[1200];
+
+				url_encode(name->str, enc, sizeof(enc));
+				g_snprintf(req, sizeof(req),
+					   "/api/file?cat=%s&name=%s",
+					   cat, enc);
+				if (http_get_lan(job->host, job->port,
+						 job->pin, req, dst,
+						 is_cover, NULL))
+					++added;
+			}
+			g_free(dst);
+		}
+		g_string_free(name, TRUE);
 	}
 	return added;
 }
@@ -770,31 +1148,170 @@ static gboolean pull_done_idle(gpointer p)
 	return G_SOURCE_REMOVE;
 }
 
+static int merge_remote_favorites_tsv(const char *tsv)
+{
+	struct favorites_store fav = { 0 };
+	gchar **lines;
+	guint i;
+	int added = 0;
+
+	if (!tsv || !*tsv)
+		return 0;
+	favorites_load(&fav);
+	lines = g_strsplit(tsv, "\n", -1);
+	for (i = 0; lines[i]; ++i) {
+		char *p = lines[i];
+
+		if (i == 0 && (unsigned char)p[0] == 0xEF &&
+		    (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+			p += 3;
+		p = g_strstrip(p);
+		if (!*p || *p == '#')
+			continue;
+		if (is_safe_basename(p) && !favorites_contains(&fav, p)) {
+			favorites_toggle(&fav, p);
+			++added;
+		}
+	}
+	g_strfreev(lines);
+	favorites_free(&fav);
+	return added;
+}
+
+static int merge_remote_playlists_tsv(const char *tsv)
+{
+	struct playlist_store st = { 0 };
+	GHashTable *id_to_name;
+	gchar **lines;
+	char *cur_name = NULL;
+	guint i;
+	int added = 0;
+
+	if (!tsv || !*tsv)
+		return 0;
+	playlists_load(&st);
+	id_to_name = g_hash_table_new_full(g_str_hash, g_str_equal,
+					   g_free, g_free);
+	lines = g_strsplit(tsv, "\n", -1);
+	for (i = 0; lines[i]; ++i) {
+		char *p = lines[i];
+
+		if (i == 0 && (unsigned char)p[0] == 0xEF &&
+		    (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+			p += 3;
+		p = g_strstrip(p);
+		if (!*p || *p == '#')
+			continue;
+		if (p[0] == 'P' && p[1] == '\t') {
+			gchar **cols = g_strsplit(p + 2, "\t", 3);
+
+			if (g_strv_length(cols) >= 2 && cols[0][0] &&
+			    cols[1][0]) {
+				int found = -1;
+				guint k;
+
+				g_free(cur_name);
+				cur_name = g_strdup(cols[1]);
+				g_hash_table_replace(id_to_name,
+						     g_strdup(cols[0]),
+						     g_strdup(cols[1]));
+				for (k = 0; st.items && k < st.items->len; ++k) {
+					struct playlist_item *it =
+						g_ptr_array_index(st.items, k);
+
+					if (g_ascii_strcasecmp(it->name,
+							       cols[1]) == 0) {
+						found = (int)k;
+						break;
+					}
+				}
+				if (found < 0)
+					playlists_create(&st, cols[1]);
+			}
+			g_strfreev(cols);
+		} else if (p[0] == 'T' && p[1] == '\t') {
+			gchar **cols = g_strsplit(p + 2, "\t", 2);
+			const char *tname = NULL;
+			const char *track = NULL;
+
+			if (g_strv_length(cols) == 2 && cols[0][0] &&
+			    cols[1][0]) {
+				tname = g_hash_table_lookup(id_to_name,
+							    cols[0]);
+				track = cols[1];
+			} else if (g_strv_length(cols) == 1 && cols[0][0] &&
+				   cur_name) {
+				tname = cur_name;
+				track = cols[0];
+			}
+			if (tname && track && is_safe_basename(track)) {
+				guint k;
+
+				for (k = 0; st.items && k < st.items->len; ++k) {
+					struct playlist_item *it =
+						g_ptr_array_index(st.items, k);
+
+					if (g_ascii_strcasecmp(it->name,
+							       tname) == 0) {
+						if (playlists_add_track(
+							    &st, (int)k,
+							    track) == 1)
+							++added;
+						break;
+					}
+				}
+			}
+			g_strfreev(cols);
+		}
+	}
+	g_free(cur_name);
+	g_strfreev(lines);
+	g_hash_table_unref(id_to_name);
+	playlists_free(&st);
+	return added;
+}
+
 static gpointer pull_worker(gpointer p)
 {
 	struct pull_job *job = p;
 	char *manifest = NULL;
 	char *tags = NULL;
+	char *fav = NULL;
+	char *pl = NULL;
 
 	if (!http_get_lan(job->host, job->port, job->pin,
-			  "/api/manifest", NULL, &manifest) || !manifest) {
+			  "/api/manifest", NULL, false, &manifest) ||
+	    !manifest) {
 		job->ok = false;
 		g_snprintf(job->message, sizeof(job->message),
 			   "连接局域网设备失败（请核对 IP:端口 与 6 位配对码）");
 	} else {
+		int fav_added = 0;
+		int pl_added = 0;
+
 		job->audio_added = pull_category(job, manifest, "audio");
 		job->covers_added = pull_category(job, manifest, "covers");
 		job->lyrics_added = pull_category(job, manifest, "lyrics");
 		if (http_get_lan(job->host, job->port, job->pin,
 				 "/api/file?cat=meta&name=tags.tsv",
-				 NULL, &tags) && tags)
+				 NULL, false, &tags) && tags)
 			meta_merge_tags_tsv(tags);
+		if (http_get_lan(job->host, job->port, job->pin,
+				 "/api/file?cat=meta&name=favorites.tsv",
+				 NULL, false, &fav) && fav)
+			fav_added = merge_remote_favorites_tsv(fav);
+		if (http_get_lan(job->host, job->port, job->pin,
+				 "/api/file?cat=meta&name=playlists.tsv",
+				 NULL, false, &pl) && pl)
+			pl_added = merge_remote_playlists_tsv(pl);
 		job->ok = true;
 		g_snprintf(job->message, sizeof(job->message),
-			   "局域网同步完成：新增 %d 首曲目、%d 张封面、%d 份歌词",
+			   "局域网同步完成：+%d 曲目、+%d 封面、+%d 歌词、+%d 收藏、+%d 歌单条目",
 			   job->audio_added, job->covers_added,
-			   job->lyrics_added);
+			   job->lyrics_added, fav_added, pl_added);
 	}
+	g_free(pl);
+	g_free(fav);
 	g_free(tags);
 	g_free(manifest);
 	g_idle_add(pull_done_idle, job);
@@ -810,7 +1327,7 @@ bool sync_pull_async(const char *host_port, const char *pin,
 	unsigned long pv;
 	GThread *th;
 
-	if (!p || !pin || strlen(pin) != 6)
+	if (!p || !is_valid_pin6_digits(pin))
 		return false;
 	while (*p == ' ' || *p == '\t')
 		++p;

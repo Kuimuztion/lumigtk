@@ -35,6 +35,10 @@ struct stat_table {
 
 static CRITICAL_SECTION g_meta_cs;
 static INIT_ONCE g_meta_once = INIT_ONCE_STATIC_INIT;
+static struct tag_table g_tags_cache;
+static bool g_tags_loaded;
+static struct stat_table g_stats_cache;
+static bool g_stats_loaded;
 
 static BOOL CALLBACK init_meta_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -236,9 +240,16 @@ static bool tags_save_locked(const struct tag_table *t)
 	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
+static void tags_ensure_loaded_locked(void)
+{
+	if (g_tags_loaded)
+		return;
+	tags_load_locked(&g_tags_cache);
+	g_tags_loaded = true;
+}
+
 bool win_meta_get_tags(const wchar_t *track_fname, wchar_t *out, size_t cap)
 {
-	struct tag_table t;
 	int idx;
 	bool ok = false;
 
@@ -248,20 +259,18 @@ bool win_meta_get_tags(const wchar_t *track_fname, wchar_t *out, size_t cap)
 	if (!track_fname || !*track_fname)
 		return false;
 	lock_meta();
-	tags_load_locked(&t);
-	idx = tags_find(&t, track_fname);
+	tags_ensure_loaded_locked();
+	idx = tags_find(&g_tags_cache, track_fname);
 	if (idx >= 0) {
-		win_swprintf(out, cap, L"%ls", t.items[idx].tags);
+		win_swprintf(out, cap, L"%ls", g_tags_cache.items[idx].tags);
 		ok = true;
 	}
-	tags_free(&t);
 	unlock_meta();
 	return ok;
 }
 
 bool win_meta_set_tags(const wchar_t *track_fname, const wchar_t *tags_csv)
 {
-	struct tag_table t;
 	wchar_t norm[WIN_META_MAX_TAGS_TEXT];
 	bool ok;
 
@@ -269,10 +278,9 @@ bool win_meta_set_tags(const wchar_t *track_fname, const wchar_t *tags_csv)
 		return false;
 	normalize_tags(tags_csv, norm, WIN_META_MAX_TAGS_TEXT);
 	lock_meta();
-	tags_load_locked(&t);
-	tags_upsert(&t, track_fname, norm);
-	ok = tags_save_locked(&t);
-	tags_free(&t);
+	tags_ensure_loaded_locked();
+	tags_upsert(&g_tags_cache, track_fname, norm);
+	ok = tags_save_locked(&g_tags_cache);
 	unlock_meta();
 	return ok;
 }
@@ -302,7 +310,6 @@ bool win_meta_track_has_tag(const wchar_t *track_fname, const wchar_t *tag)
 
 void win_meta_list_all_tags(wchar_t ***out_tags, int *out_cnt)
 {
-	struct tag_table t;
 	wchar_t **res = NULL;
 	int cnt = 0;
 	int i;
@@ -310,11 +317,12 @@ void win_meta_list_all_tags(wchar_t ***out_tags, int *out_cnt)
 	*out_tags = NULL;
 	*out_cnt = 0;
 	lock_meta();
-	tags_load_locked(&t);
+	tags_ensure_loaded_locked();
 	res = calloc(WIN_META_MAX_UNIQUE, sizeof(*res));
 	if (res) {
-		for (i = 0; i < t.count && cnt < WIN_META_MAX_UNIQUE; ++i) {
-			const wchar_t *p = t.items[i].tags;
+		for (i = 0; i < g_tags_cache.count && cnt < WIN_META_MAX_UNIQUE;
+		     ++i) {
+			const wchar_t *p = g_tags_cache.items[i].tags;
 
 			while (*p && cnt < WIN_META_MAX_UNIQUE) {
 				const wchar_t *c = wcschr(p, L',');
@@ -345,7 +353,6 @@ void win_meta_list_all_tags(wchar_t ***out_tags, int *out_cnt)
 			}
 		}
 	}
-	tags_free(&t);
 	unlock_meta();
 	*out_tags = res;
 	*out_cnt = cnt;
@@ -484,25 +491,69 @@ static bool stats_save_locked(const struct stat_table *t)
 	return win_atomic_fclose_replace(fp, tmp, path);
 }
 
+static void stats_ensure_loaded_locked(void)
+{
+	if (g_stats_loaded)
+		return;
+	stats_load_locked(&g_stats_cache);
+	g_stats_loaded = true;
+}
+
+void win_meta_reload_cache(void)
+{
+	lock_meta();
+	tags_free(&g_tags_cache);
+	g_tags_loaded = false;
+	stats_free(&g_stats_cache);
+	g_stats_loaded = false;
+	unlock_meta();
+}
+
+bool win_meta_get_track_stat(const wchar_t *track_fname,
+			     uint32_t *out_plays,
+			     int64_t *out_last_epoch)
+{
+	int idx;
+	bool ok = false;
+
+	if (out_plays)
+		*out_plays = 0;
+	if (out_last_epoch)
+		*out_last_epoch = 0;
+	if (!track_fname || !*track_fname)
+		return false;
+	lock_meta();
+	stats_ensure_loaded_locked();
+	idx = stats_find(&g_stats_cache, track_fname);
+	if (idx >= 0) {
+		if (out_plays)
+			*out_plays = g_stats_cache.items[idx].play_count;
+		if (out_last_epoch)
+			*out_last_epoch =
+				g_stats_cache.items[idx].last_played_epoch;
+		ok = true;
+	}
+	unlock_meta();
+	return ok;
+}
+
 void win_meta_record_play(const wchar_t *track_fname, bool add_play,
 			  uint32_t add_sec)
 {
-	struct stat_table t;
 	struct win_track_stat *st;
 
 	if (!track_fname || !*track_fname || (!add_play && add_sec == 0))
 		return;
 	lock_meta();
-	stats_load_locked(&t);
-	st = stats_upsert(&t, track_fname);
+	stats_ensure_loaded_locked();
+	st = stats_upsert(&g_stats_cache, track_fname);
 	if (st) {
 		if (add_play)
 			++st->play_count;
 		st->listen_sec += add_sec;
 		st->last_played_epoch = (int64_t)time(NULL);
-		stats_save_locked(&t);
+		stats_save_locked(&g_stats_cache);
 	}
-	stats_free(&t);
 	unlock_meta();
 }
 
@@ -545,77 +596,69 @@ void win_meta_get_summary(struct win_stats_summary *out)
 
 void win_meta_on_rename(const wchar_t *old_fname, const wchar_t *new_fname)
 {
-	struct tag_table tt;
-	struct stat_table st;
 	int idx;
 
 	if (!old_fname || !*old_fname || !new_fname || !*new_fname)
 		return;
 	lock_meta();
-	tags_load_locked(&tt);
-	idx = tags_find(&tt, old_fname);
+	tags_ensure_loaded_locked();
+	idx = tags_find(&g_tags_cache, old_fname);
 	if (idx >= 0) {
 		wchar_t saved[WIN_META_MAX_TAGS_TEXT];
 
 		win_swprintf(saved, WIN_META_MAX_TAGS_TEXT, L"%ls",
-			     tt.items[idx].tags);
-		tags_upsert(&tt, old_fname, L"");
-		tags_upsert(&tt, new_fname, saved);
-		tags_save_locked(&tt);
+			     g_tags_cache.items[idx].tags);
+		tags_upsert(&g_tags_cache, old_fname, L"");
+		tags_upsert(&g_tags_cache, new_fname, saved);
+		tags_save_locked(&g_tags_cache);
 	}
-	tags_free(&tt);
 
-	stats_load_locked(&st);
-	idx = stats_find(&st, old_fname);
+	stats_ensure_loaded_locked();
+	idx = stats_find(&g_stats_cache, old_fname);
 	if (idx >= 0) {
-		win_swprintf(st.items[idx].fname, WIN_PATH_CAP, L"%ls",
-			     new_fname);
-		stats_save_locked(&st);
+		win_swprintf(g_stats_cache.items[idx].fname, WIN_PATH_CAP,
+			     L"%ls", new_fname);
+		stats_save_locked(&g_stats_cache);
 	}
-	stats_free(&st);
 	unlock_meta();
 }
 
 void win_meta_on_delete(const wchar_t *track_fname)
 {
-	struct tag_table tt;
-	struct stat_table st;
 	int idx;
 
 	if (!track_fname || !*track_fname)
 		return;
 	lock_meta();
-	tags_load_locked(&tt);
-	if (tags_find(&tt, track_fname) >= 0) {
-		tags_upsert(&tt, track_fname, L"");
-		tags_save_locked(&tt);
+	tags_ensure_loaded_locked();
+	if (tags_find(&g_tags_cache, track_fname) >= 0) {
+		tags_upsert(&g_tags_cache, track_fname, L"");
+		tags_save_locked(&g_tags_cache);
 	}
-	tags_free(&tt);
 
-	stats_load_locked(&st);
-	idx = stats_find(&st, track_fname);
+	stats_ensure_loaded_locked();
+	idx = stats_find(&g_stats_cache, track_fname);
 	if (idx >= 0) {
-		if (idx + 1 < st.count)
-			memmove(&st.items[idx], &st.items[idx + 1],
-				(size_t)(st.count - idx - 1) *
-				sizeof(*st.items));
-		--st.count;
-		stats_save_locked(&st);
+		if (idx + 1 < g_stats_cache.count)
+			memmove(&g_stats_cache.items[idx],
+				&g_stats_cache.items[idx + 1],
+				(size_t)(g_stats_cache.count - idx - 1) *
+				sizeof(*g_stats_cache.items));
+		--g_stats_cache.count;
+		stats_save_locked(&g_stats_cache);
 	}
-	stats_free(&st);
 	unlock_meta();
 }
 
 int win_meta_merge_tags_tsv(const char *tsv_utf8)
 {
-	struct tag_table t;
 	const char *p = tsv_utf8;
 	int added = 0;
 
 	if (!p || !*p)
 		return 0;
 	lock_meta();
-	tags_load_locked(&t);
+	tags_ensure_loaded_locked();
 	while (*p) {
 		const char *nl = strchr(p, '\n');
 		size_t len = nl ? (size_t)(nl - p) : strlen(p);
@@ -640,13 +683,14 @@ int win_meta_merge_tags_tsv(const char *tsv_utf8)
 					wt = win_utf8_to_wide(tab);
 					if (wf && win_is_safe_basename(wf) &&
 					    wt && *wt &&
-					    tags_find(&t, wf) < 0) {
+					    tags_find(&g_tags_cache, wf) < 0) {
 						normalize_tags(
 							wt, norm,
 							WIN_META_MAX_TAGS_TEXT);
 						if (norm[0]) {
-							tags_upsert(&t, wf,
-								    norm);
+							tags_upsert(
+								&g_tags_cache,
+								wf, norm);
 							++added;
 						}
 					}
@@ -660,8 +704,7 @@ int win_meta_merge_tags_tsv(const char *tsv_utf8)
 		p = nl + 1;
 	}
 	if (added > 0)
-		tags_save_locked(&t);
-	tags_free(&t);
+		tags_save_locked(&g_tags_cache);
 	unlock_meta();
 	return added;
 }

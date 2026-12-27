@@ -3,6 +3,9 @@ package dev.lumigtk.app.player
 
 import android.app.PendingIntent
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -23,18 +26,105 @@ import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.SettingsStore
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.theme.MonetEngine
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * 进程内共享的播放队列协调中心，确保前台 UI、后台服务与锁屏按键始终同步。
+ * 进程内共享的播放队列、睡眠定时与原生均衡器协调中心，
+ * 确保前台 UI、后台服务与锁屏按键始终同步。
  */
 object PlaybackRuntime {
         val navigator = QueueNavigator()
 
         @Volatile
         var coverResolver: ((String) -> String)? = null
+
+        @Volatile
+        var eqEnabled: Boolean = false
+                private set
+
+        @Volatile
+        var eqPreset: Int = 0
+                private set
+
+        @Volatile
+        var eqBandsDb: IntArray = intArrayOf(0, 0, 0, 0, 0)
+                private set
+
+        @Volatile
+        var sleepRemainingSec: Int = 0
+                private set
+
+        @Volatile
+        var sleepSelectedMin: Int = 0
+                private set
+
+        @Volatile
+        var sleepStopAfterCurrent: Boolean = false
+                private set
+
+        @Volatile
+        var onSleepTick: ((remSec: Int, selMin: Int, afterTrack: Boolean) -> Unit)? = null
+
+        @Volatile
+        var onSleepAction: ((min: Int, afterTrack: Boolean) -> Unit)? = null
+
+        @Volatile
+        var onEqChanged: (() -> Unit)? = null
+
+        fun updateEqState(enabled: Boolean, preset: Int, bandsDb: IntArray) {
+                eqEnabled = enabled
+                eqPreset = preset
+                eqBandsDb = bandsDb.copyOf(5)
+                onEqChanged?.invoke()
+        }
+
+        fun requestSleepTimer(minutes: Int, stopAfterCurrent: Boolean = false) {
+                sleepSelectedMin = if (stopAfterCurrent) -1 else minutes.coerceAtLeast(0)
+                sleepStopAfterCurrent = stopAfterCurrent
+                sleepRemainingSec = if (stopAfterCurrent || minutes <= 0) 0 else minutes * 60
+                onSleepAction?.invoke(minutes, stopAfterCurrent)
+                onSleepTick?.invoke(sleepRemainingSec, sleepSelectedMin, sleepStopAfterCurrent)
+        }
+
+        internal fun publishSleepState(remSec: Int, selMin: Int, afterTrack: Boolean) {
+                sleepRemainingSec = remSec
+                sleepSelectedMin = selMin
+                sleepStopAfterCurrent = afterTrack
+                onSleepTick?.invoke(remSec, selMin, afterTrack)
+        }
+
+        private fun loadArtworkThumbnailBytes(path: String): ByteArray? {
+                if (path.isEmpty()) return null
+                val f = File(path)
+                if (!f.isFile || f.length() <= 0L || f.length() > 16L * 1024L * 1024L) {
+                        return null
+                }
+                return runCatching {
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(path, opts)
+                        if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+                        var sample = 1
+                        while (opts.outWidth / sample > 512 || opts.outHeight / sample > 512) {
+                                sample *= 2
+                        }
+                        val decOpts = BitmapFactory.Options().apply {
+                                inSampleSize = sample
+                                inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        val bmp = BitmapFactory.decodeFile(path, decOpts) ?: return null
+                        try {
+                                ByteArrayOutputStream().use { bos ->
+                                        bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
+                                        bos.toByteArray()
+                                }
+                        } finally {
+                                bmp.recycle()
+                        }
+                }.getOrNull()
+        }
 
         fun buildMediaItem(
                 track: TrackItem,
@@ -46,8 +136,12 @@ object PlaybackRuntime {
                 val metaBuilder = MediaMetadata.Builder()
                         .setTitle(track.title)
                         .setArtist("LumiGTK")
-                if (resolvedCover.isNotEmpty() && File(resolvedCover).isFile) {
-                        metaBuilder.setArtworkUri(Uri.fromFile(File(resolvedCover)))
+                val artBytes = loadArtworkThumbnailBytes(resolvedCover)
+                if (artBytes != null && artBytes.isNotEmpty()) {
+                        metaBuilder.setArtworkData(
+                                artBytes,
+                                MediaMetadata.PICTURE_TYPE_FRONT_COVER,
+                        )
                 }
                 return MediaItem.Builder()
                         .setMediaId(track.path)
@@ -66,9 +160,83 @@ object PlaybackRuntime {
 class PlaybackService : MediaSessionService() {
         private var mediaSession: MediaSession? = null
         private var rawPlayer: ExoPlayer? = null
+        private var equalizer: Equalizer? = null
+        private var eqSessionId: Int = C.AUDIO_SESSION_ID_UNSET
         private val mainHandler = Handler(Looper.getMainLooper())
         private val lyricIo: ExecutorService = Executors.newSingleThreadExecutor()
         private var lyricTickRunning = false
+        private var sleepRemSec = 0
+        private var sleepSelMin = 0
+        private var sleepAfterTrack = false
+
+        private val sleepTickRunnable = object : Runnable {
+                override fun run() {
+                        if (sleepRemSec <= 0) {
+                                return
+                        }
+                        sleepRemSec--
+                        if (sleepRemSec <= 0) {
+                                sleepSelMin = 0
+                                sleepAfterTrack = false
+                                rawPlayer?.pause()
+                                PlaybackRuntime.publishSleepState(0, 0, false)
+                                return
+                        }
+                        PlaybackRuntime.publishSleepState(sleepRemSec, sleepSelMin, false)
+                        mainHandler.postDelayed(this, 1000L)
+                }
+        }
+
+        private fun applySleepTimer(minutes: Int, afterTrack: Boolean) {
+                mainHandler.removeCallbacks(sleepTickRunnable)
+                sleepAfterTrack = afterTrack
+                if (afterTrack) {
+                        sleepRemSec = 0
+                        sleepSelMin = -1
+                        PlaybackRuntime.publishSleepState(0, -1, true)
+                        return
+                }
+                if (minutes <= 0) {
+                        sleepRemSec = 0
+                        sleepSelMin = 0
+                        PlaybackRuntime.publishSleepState(0, 0, false)
+                        return
+                }
+                sleepSelMin = minutes
+                sleepRemSec = minutes * 60
+                PlaybackRuntime.publishSleepState(sleepRemSec, sleepSelMin, false)
+                mainHandler.postDelayed(sleepTickRunnable, 1000L)
+        }
+
+        private fun applyEqualizerState() {
+                val p = rawPlayer ?: return
+                val sid = p.audioSessionId
+                if (sid == C.AUDIO_SESSION_ID_UNSET || sid <= 0) return
+                runCatching {
+                        if (equalizer == null || eqSessionId != sid) {
+                                runCatching { equalizer?.release() }
+                                equalizer = Equalizer(0, sid)
+                                eqSessionId = sid
+                        }
+                        val eq = equalizer ?: return
+                        eq.enabled = PlaybackRuntime.eqEnabled
+                        if (PlaybackRuntime.eqEnabled) {
+                                val bands = eq.numberOfBands.toInt().coerceAtLeast(1)
+                                val range = eq.bandLevelRange
+                                val minMb = range[0].toInt()
+                                val maxMb = range[1].toInt()
+                                val gains = PlaybackRuntime.eqBandsDb
+                                for (b in 0 until bands) {
+                                        val srcIdx = ((b * gains.size) / bands)
+                                                .coerceIn(0, gains.lastIndex)
+                                        val mb = (gains[srcIdx] * 100)
+                                                .coerceIn(minMb, maxMb)
+                                                .toShort()
+                                        eq.setBandLevel(b.toShort(), mb)
+                                }
+                        }
+                }
+        }
 
         private val lyricTickRunnable = object : Runnable {
                 override fun run() {
@@ -159,12 +327,25 @@ class PlaybackService : MediaSessionService() {
                         syncOverlayTicker()
                 }
 
+                override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                        applyEqualizerState()
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState != Player.STATE_ENDED) {
                                 syncOverlayTicker()
                                 return
                         }
                         val player = rawPlayer ?: return
+                        if (sleepAfterTrack) {
+                                sleepAfterTrack = false
+                                sleepSelMin = 0
+                                sleepRemSec = 0
+                                player.pause()
+                                PlaybackRuntime.publishSleepState(0, 0, false)
+                                syncOverlayTicker()
+                                return
+                        }
                         val next = PlaybackRuntime.navigator.nextTrack(
                                 naturalEnd = true,
                         ) ?: return
@@ -209,6 +390,20 @@ class PlaybackService : MediaSessionService() {
                         loadOverlayLyricsForMedia(rawPlayer?.currentMediaItem)
                         syncOverlayTicker()
                 }
+                PlaybackRuntime.onSleepAction = { min, after ->
+                        mainHandler.post { applySleepTimer(min, after) }
+                }
+                PlaybackRuntime.onEqChanged = {
+                        mainHandler.post { applyEqualizerState() }
+                }
+                if (PlaybackRuntime.sleepStopAfterCurrent) {
+                        applySleepTimer(0, true)
+                } else if (PlaybackRuntime.sleepRemainingSec > 0) {
+                        sleepRemSec = PlaybackRuntime.sleepRemainingSec
+                        sleepSelMin = PlaybackRuntime.sleepSelectedMin
+                        mainHandler.postDelayed(sleepTickRunnable, 1000L)
+                }
+                applyEqualizerState()
 
                 // 拦截系统媒体通知/耳机切歌指令，统一路由到 QueueNavigator
                 val sessionPlayer = object : ForwardingPlayer(exo) {
@@ -336,9 +531,14 @@ class PlaybackService : MediaSessionService() {
         override fun onDestroy() {
                 lyricTickRunning = false
                 mainHandler.removeCallbacks(lyricTickRunnable)
+                mainHandler.removeCallbacks(sleepTickRunnable)
                 DesktopLyricsOverlay.onConfigChanged = null
+                PlaybackRuntime.onSleepAction = null
+                PlaybackRuntime.onEqChanged = null
                 DesktopLyricsOverlay.detachIfBackground()
                 lyricIo.shutdownNow()
+                runCatching { equalizer?.release() }
+                equalizer = null
                 rawPlayer?.removeListener(endListener)
                 mediaSession?.release()
                 rawPlayer?.release()

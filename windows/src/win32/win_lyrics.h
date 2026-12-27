@@ -10,16 +10,24 @@
 
 #include "win_common.h"
 
+#define WIN_LYRIC_MAX_WORDS	48
+
 /*
- * struct win_lyric_line - 单条带时间轴歌词（支持原文 + 双语翻译）
- * @time_ms: 歌词触发时间戳（毫秒，已应用 offset_ms）
- * @text:    主歌词文本
- * @trans:   可选双语翻译文本（无翻译时为空串）
+ * struct win_lyric_line - 单条带时间轴歌词（支持原文 + 双语翻译 + ELRC 逐字时间戳）
+ * @time_ms:    歌词触发时间戳（毫秒，已应用 offset_ms）
+ * @text:       主歌词文本（已清除 <mm:ss.xx> 标记）
+ * @trans:      可选双语翻译文本（无翻译时为空串）
+ * @word_count: ELRC 逐字时间戳节点数（0 表示普通行级 LRC）
+ * @word_ms:    各逐字节点时间戳（毫秒）
+ * @word_pos:   各节点对应 text 中的字符偏移
  */
 struct win_lyric_line {
 	int64_t	time_ms;
 	wchar_t	text[256];
 	wchar_t	trans[256];
+	int	word_count;
+	int64_t	word_ms[WIN_LYRIC_MAX_WORDS];
+	int	word_pos[WIN_LYRIC_MAX_WORDS];
 };
 
 /*
@@ -65,6 +73,24 @@ bool win_lyrics_load(const wchar_t *audio_path, const wchar_t *track_fname,
  * 返回值: 有效行下标 [0, count)；若尚未到达首句或无歌词则返回 -1。
  */
 int win_lyrics_active_index(const struct win_lyrics_doc *doc, int64_t pos_ms);
+
+/*
+ * win_lyrics_line_progress - 计算指定歌词行在 pos_ms 处的逐字扫色进度 [0.0, 1.0]
+ * 优先按 ELRC <mm:ss.xx> 节点精准插值；普通 LRC 按本行至下一行时长平滑推进。
+ */
+float win_lyrics_line_progress(const struct win_lyrics_doc *doc, int idx,
+			       int64_t pos_ms);
+
+/*
+ * win_lyrics_read_raw - 读取曲目当前 .lrc 原文（UTF-16 堆串，调用者 free）
+ */
+wchar_t *win_lyrics_read_raw(const wchar_t *audio_path,
+			     const wchar_t *track_fname);
+
+/*
+ * win_lyrics_save_raw - 原子保存应用内编辑后的 .lrc 文本到托管歌词目录
+ */
+bool win_lyrics_save_raw(const wchar_t *track_fname, const wchar_t *raw_lrc);
 
 /*
  * win_lyrics_import_lrc - 复制用户选择的 .lrc 文件到程序 lyrics 目录

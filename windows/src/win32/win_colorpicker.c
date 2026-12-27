@@ -295,7 +295,7 @@ static void cp_sync_hex_text(struct cp_state *st)
 	wchar_t hex[16];
 
 	win_hsv_to_rgb(st->hue, st->sat, st->val, rgb);
-	_snwprintf(hex, 16, L"#%02X%02X%02X", rgb[0], rgb[1], rgb[2]);
+	win_swprintf(hex, 16, L"#%02X%02X%02X", rgb[0], rgb[1], rgb[2]);
 	st->syncing_hex = true;
 	SetWindowTextW(st->hex_edit, hex);
 	st->syncing_hex = false;

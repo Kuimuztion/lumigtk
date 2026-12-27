@@ -147,7 +147,7 @@ static bool get_local_appdata(wchar_t *out, size_t cap)
 		return true;
 	if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL,
 					   &known))) {
-		n = _snwprintf(out, cap, L"%ls", known);
+		n = win_swprintf(out, cap, L"%ls", known);
 		CoTaskMemFree(known);
 		return n > 0 && (size_t)n < cap;
 	}
@@ -160,10 +160,10 @@ static bool build_sub(const wchar_t *root, const wchar_t *sub,
 	int n;
 
 	if (sub)
-		n = _snwprintf(out, cap, L"%ls\\%ls\\%ls",
+		n = win_swprintf(out, cap, L"%ls\\%ls\\%ls",
 			       root, WIN_APP_NAME, sub);
 	else
-		n = _snwprintf(out, cap, L"%ls\\%ls", root, WIN_APP_NAME);
+		n = win_swprintf(out, cap, L"%ls\\%ls", root, WIN_APP_NAME);
 	if (n <= 0 || (size_t)n >= cap)
 		return false;
 	return win_ensure_dir(out);
@@ -223,7 +223,7 @@ bool win_cookies_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\cookies.txt", dir);
+	n = win_swprintf(out, cap, L"%ls\\cookies.txt", dir);
 	if (n <= 0 || (size_t)n >= cap)
 		return false;
 	return win_is_regular_file(out);
@@ -278,9 +278,9 @@ void win_sanitize_filename(const wchar_t *src, wchar_t *dst, size_t cap)
 	if (len == start)
 		return;
 	if (is_reserved_name(tmp + start))
-		_snwprintf(dst, cap, L"_%ls", tmp + start);
+		win_swprintf(dst, cap, L"_%ls", tmp + start);
 	else
-		_snwprintf(dst, cap, L"%ls", tmp + start);
+		win_swprintf(dst, cap, L"%ls", tmp + start);
 	dst[cap - 1] = L'\0';
 }
 
@@ -388,7 +388,7 @@ wchar_t *win_error_msg(const wchar_t *prefix, const char *err)
 	wchar_t *msg = malloc(cap * sizeof(*msg));
 
 	if (msg)
-		_snwprintf(msg, cap, L"%ls: %ls", prefix, detail);
+		win_swprintf(msg, cap, L"%ls: %ls", prefix, detail);
 	free(tail);
 	free(wtail);
 	return msg;
@@ -577,14 +577,14 @@ static wchar_t *build_fresh_path(void)
 		};
 		int ti;
 
-		_snwprintf(winget_links, WIN_PATH_CAP,
+		win_swprintf(winget_links, WIN_PATH_CAP,
 			   L"%ls\\Microsoft\\WinGet\\Links", local_app);
 		winget_links[WIN_PATH_CAP - 1] = L'\0';
 		/* 将 WinGet 符号链接的真实目标目录前置入 PATH，彻底避免 448 错误 */
 		for (ti = 0; wg_tools[ti]; ++ti) {
 			wchar_t lp[WIN_PATH_CAP];
 
-			_snwprintf(lp, WIN_PATH_CAP, L"%ls\\%ls",
+			win_swprintf(lp, WIN_PATH_CAP, L"%ls\\%ls",
 				   winget_links, wg_tools[ti]);
 			lp[WIN_PATH_CAP - 1] = L'\0';
 			deref_symlink_path(lp, WIN_PATH_CAP);
@@ -712,7 +712,7 @@ static void deref_symlink_path(wchar_t *path, size_t cap)
 				strip_nt_prefix(target);
 				if (target[0] && target[1] == L':' &&
 				    win_is_regular_file(target)) {
-					_snwprintf(path, cap, L"%ls", target);
+					win_swprintf(path, cap, L"%ls", target);
 					path[cap - 1] = L'\0';
 					free(buf);
 					CloseHandle(hf);
@@ -736,7 +736,7 @@ static void deref_symlink_path(wchar_t *path, size_t cap)
 		CloseHandle(hf);
 		if (n > 0 && n < WIN_PATH_CAP) {
 			strip_nt_prefix(final_path);
-			_snwprintf(path, cap, L"%ls", final_path);
+			win_swprintf(path, cap, L"%ls", final_path);
 			path[cap - 1] = L'\0';
 		}
 	}
@@ -1131,10 +1131,10 @@ void win_unique_audio_path(const wchar_t *dir, const wchar_t *base,
 
 	if (!dir || !out || cap == 0)
 		return;
-	_snwprintf(out, cap, L"%ls\\%ls.%ls", dir, safe_base, safe_ext);
+	win_swprintf(out, cap, L"%ls\\%ls.%ls", dir, safe_base, safe_ext);
 	out[cap - 1] = L'\0';
 	while (win_file_exists(out) && n < 10000) {
-		_snwprintf(out, cap, L"%ls\\%ls (%d).%ls",
+		win_swprintf(out, cap, L"%ls\\%ls (%d).%ls",
 			   dir, safe_base, n++, safe_ext);
 		out[cap - 1] = L'\0';
 	}
@@ -1155,7 +1155,7 @@ bool win_import_cookies(const wchar_t *src_path)
 		return false;
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
 	dst[WIN_PATH_CAP - 1] = L'\0';
 	if (_wcsicmp(src_path, dst) == 0)
 		return true;
@@ -1169,7 +1169,7 @@ void win_clear_cookies(void)
 
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return;
-	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\cookies.txt", dir);
 	dst[WIN_PATH_CAP - 1] = L'\0';
 	DeleteFileW(dst);
 }
@@ -1182,7 +1182,7 @@ static uint64_t delete_dir_contents(const wchar_t *dir, bool remove_self)
 	HANDLE h;
 	uint64_t freed = 0;
 
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 	h = FindFirstFileW(pat, &fd);
 	if (h != INVALID_HANDLE_VALUE) {
@@ -1190,7 +1190,7 @@ static uint64_t delete_dir_contents(const wchar_t *dir, bool remove_self)
 			if (wcscmp(fd.cFileName, L".") == 0 ||
 			    wcscmp(fd.cFileName, L"..") == 0)
 				continue;
-			_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
+			win_swprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
 				   dir, fd.cFileName);
 			child[WIN_PATH_CAP - 1] = L'\0';
 			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -1224,7 +1224,7 @@ static uint64_t measure_dir_bytes(const wchar_t *dir)
 	HANDLE h;
 	uint64_t total = 0;
 
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 	h = FindFirstFileW(pat, &fd);
 	if (h == INVALID_HANDLE_VALUE)
@@ -1233,7 +1233,7 @@ static uint64_t measure_dir_bytes(const wchar_t *dir)
 		if (wcscmp(fd.cFileName, L".") == 0 ||
 		    wcscmp(fd.cFileName, L"..") == 0)
 			continue;
-		_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
+		win_swprintf(child, WIN_PATH_CAP, L"%ls\\%ls",
 			   dir, fd.cFileName);
 		child[WIN_PATH_CAP - 1] = L'\0';
 		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -1272,7 +1272,7 @@ static uint64_t scan_dir_tmp_files(const wchar_t *dir, bool remove_files)
 
 	if (!dir || !*dir)
 		return 0;
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 	h = FindFirstFileW(pat, &fd);
 	if (h == INVALID_HANDLE_VALUE)
@@ -1290,7 +1290,7 @@ static uint64_t scan_dir_tmp_files(const wchar_t *dir, bool remove_files)
 			bytes += sz;
 			continue;
 		}
-		_snwprintf(child, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
+		win_swprintf(child, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
 		child[WIN_PATH_CAP - 1] = L'\0';
 		if (DeleteFileW(child))
 			bytes += sz;
@@ -1309,7 +1309,7 @@ uint64_t win_temp_cache_bytes(void)
 	uint64_t total = 0;
 
 	if (get_tmp_root(root, WIN_PATH_CAP)) {
-		_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
+		win_swprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
 			   root, WIN_APP_NAME);
 		app_tmp[WIN_PATH_CAP - 1] = L'\0';
 		if (win_file_exists(app_tmp))
@@ -1317,7 +1317,7 @@ uint64_t win_temp_cache_bytes(void)
 	}
 	if (win_config_dir(cfg, WIN_PATH_CAP)) {
 		total += scan_dir_tmp_files(cfg, false);
-		_snwprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
+		win_swprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
 		lyr[WIN_PATH_CAP - 1] = L'\0';
 		if (win_file_exists(lyr))
 			total += scan_dir_tmp_files(lyr, false);
@@ -1337,7 +1337,7 @@ uint64_t win_clear_temp_cache(void)
 	uint64_t freed = 0;
 
 	if (get_tmp_root(root, WIN_PATH_CAP)) {
-		_snwprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
+		win_swprintf(app_tmp, WIN_PATH_CAP, L"%ls\\%ls",
 			   root, WIN_APP_NAME);
 		app_tmp[WIN_PATH_CAP - 1] = L'\0';
 		if (win_file_exists(app_tmp))
@@ -1345,7 +1345,7 @@ uint64_t win_clear_temp_cache(void)
 	}
 	if (win_config_dir(cfg, WIN_PATH_CAP)) {
 		freed += scan_dir_tmp_files(cfg, true);
-		_snwprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
+		win_swprintf(lyr, WIN_PATH_CAP, L"%ls\\lyrics", cfg);
 		lyr[WIN_PATH_CAP - 1] = L'\0';
 		if (win_file_exists(lyr))
 			freed += scan_dir_tmp_files(lyr, true);

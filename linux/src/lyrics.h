@@ -5,10 +5,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define LYRIC_MAX_WORDS	48
+
 struct lyric_line {
 	int64_t	time_ms;
 	char	*text;
 	char	*trans;
+	int	word_count;
+	int64_t	word_ms[LYRIC_MAX_WORDS];
+	int	word_pos[LYRIC_MAX_WORDS];
 };
 
 struct lyrics_doc {
@@ -25,6 +30,10 @@ void lyrics_free(struct lyrics_doc *doc);
 bool lyrics_load(const char *audio_path, const char *track_fname,
 		 struct lyrics_doc *out);
 int lyrics_active_index(const struct lyrics_doc *doc, int64_t pos_ms);
+double lyrics_line_progress(const struct lyrics_doc *doc, int idx,
+			    int64_t pos_ms);
+char *lyrics_read_raw(const char *audio_path, const char *track_fname);
+bool lyrics_save_raw(const char *track_fname, const char *raw_lrc);
 
 bool lyrics_import_lrc(const char *track_fname, const char *src_lrc_path);
 bool lyrics_clear(const char *track_fname);

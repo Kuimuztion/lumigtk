@@ -32,6 +32,9 @@ struct app_settings {
 	bool		wavy_ring_enabled;
 	bool		remember_playback;
 	bool		replay_gain;
+	bool		eq_enabled;
+	int		eq_preset;
+	int		eq_bands[5];
 	bool		audio_reactive;
 	int		crossfade_ms;
 	bool		desktop_lyrics;
@@ -43,6 +46,7 @@ struct app_settings {
 void settings_load(struct app_settings *s);
 void settings_save(const struct app_settings *s);
 void settings_free(struct app_settings *s);
+void settings_eq_preset_gains(int preset, int out_bands[5]);
 
 void settings_set_wallpaper(struct app_settings *s, const char *path);
 bool settings_set_wallpaper_cropped(struct app_settings *s, const char *src,

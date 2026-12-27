@@ -12,12 +12,15 @@
 #include <initguid.h>
 #include <audiopolicy.h>
 #include <mfapi.h>
+#include <mferror.h>
 #include <mfplay.h>
+#include <mftransform.h>
 #include <mmdeviceapi.h>
 #include <propvarutil.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "win_messages.h"
 #include "win_player.h"
@@ -59,6 +62,607 @@ static float fade_factor = 1.0f;
 static float playback_speed = 1.0f;
 static int64_t pending_seek_ns = -1;
 static bool pending_pause_after_seek;
+
+/* ---------- 原生 5 段 Biquad IIR 均衡器 IMFTransform（零外部依赖） ---------- */
+
+#define EQ_BANDS	5
+#define EQ_MAX_CH	8
+
+struct eq_biquad {
+	double	b0, b1, b2, a1, a2;
+	double	z1[EQ_MAX_CH];
+	double	z2[EQ_MAX_CH];
+};
+
+struct eq_mft {
+	IMFTransform		iface;
+	LONG			ref;
+	CRITICAL_SECTION	cs;
+	IMFMediaType		*mtype;
+	IMFSample		*pending;
+	UINT32			sample_rate;
+	UINT32			channels;
+	bool			enabled;
+	int			bands_db[EQ_BANDS];
+	struct eq_biquad	flt[EQ_BANDS];
+};
+
+static bool g_eq_enabled;
+static int g_eq_bands[EQ_BANDS];
+static struct eq_mft *g_active_eq_mft;
+
+static void eq_recompute_locked(struct eq_mft *m)
+{
+	static const double freqs[EQ_BANDS] = {
+		60.0, 230.0, 910.0, 3600.0, 14000.0,
+	};
+	double fs = m->sample_rate >= 8000 ? (double)m->sample_rate : 44100.0;
+	int i;
+
+	for (i = 0; i < EQ_BANDS; ++i) {
+		double db = (double)m->bands_db[i];
+		double f0 = freqs[i];
+		double q = 1.25;
+		double a;
+		double w0;
+		double cs;
+		double sn;
+		double alpha;
+		double a0;
+
+		if (f0 >= fs * 0.45)
+			f0 = fs * 0.45;
+		if (fabs(db) < 0.05) {
+			m->flt[i].b0 = 1.0;
+			m->flt[i].b1 = 0.0;
+			m->flt[i].b2 = 0.0;
+			m->flt[i].a1 = 0.0;
+			m->flt[i].a2 = 0.0;
+			continue;
+		}
+		a = pow(10.0, db / 40.0);
+		w0 = 2.0 * 3.14159265358979323846 * f0 / fs;
+		cs = cos(w0);
+		sn = sin(w0);
+		alpha = sn / (2.0 * q);
+		a0 = 1.0 + alpha / a;
+		m->flt[i].b0 = (1.0 + alpha * a) / a0;
+		m->flt[i].b1 = (-2.0 * cs) / a0;
+		m->flt[i].b2 = (1.0 - alpha * a) / a0;
+		m->flt[i].a1 = (-2.0 * cs) / a0;
+		m->flt[i].a2 = (1.0 - alpha / a) / a0;
+	}
+}
+
+static void eq_reset_states_locked(struct eq_mft *m)
+{
+	int i;
+
+	for (i = 0; i < EQ_BANDS; ++i) {
+		memset(m->flt[i].z1, 0, sizeof(m->flt[i].z1));
+		memset(m->flt[i].z2, 0, sizeof(m->flt[i].z2));
+	}
+}
+
+static HRESULT STDMETHODCALLTYPE eq_qi(IMFTransform *self, REFIID riid,
+				       void **ppv)
+{
+	if (!ppv)
+		return E_POINTER;
+	if (IsEqualIID(riid, &IID_IUnknown) ||
+	    IsEqualIID(riid, &IID_IMFTransform)) {
+		*ppv = self;
+		IMFTransform_AddRef(self);
+		return S_OK;
+	}
+	*ppv = NULL;
+	return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE eq_addref(IMFTransform *self)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	return (ULONG)InterlockedIncrement(&m->ref);
+}
+
+static ULONG STDMETHODCALLTYPE eq_release(IMFTransform *self)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+	ULONG c = (ULONG)InterlockedDecrement(&m->ref);
+
+	if (c == 0) {
+		if (m->pending)
+			IMFSample_Release(m->pending);
+		if (m->mtype)
+			IMFMediaType_Release(m->mtype);
+		DeleteCriticalSection(&m->cs);
+		free(m);
+	}
+	return c;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_limits(IMFTransform *self,
+					       DWORD *in_min, DWORD *in_max,
+					       DWORD *out_min, DWORD *out_max)
+{
+	(void)self;
+	if (!in_min || !in_max || !out_min || !out_max)
+		return E_POINTER;
+	*in_min = 1;
+	*in_max = 1;
+	*out_min = 1;
+	*out_max = 1;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_count(IMFTransform *self, DWORD *in_c,
+					      DWORD *out_c)
+{
+	(void)self;
+	if (!in_c || !out_c)
+		return E_POINTER;
+	*in_c = 1;
+	*out_c = 1;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_ids(IMFTransform *self, DWORD in_sz,
+					    DWORD *in_ids, DWORD out_sz,
+					    DWORD *out_ids)
+{
+	(void)self;
+	(void)in_sz;
+	(void)in_ids;
+	(void)out_sz;
+	(void)out_ids;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_in_info(IMFTransform *self, DWORD id,
+						MFT_INPUT_STREAM_INFO *info)
+{
+	(void)self;
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!info)
+		return E_POINTER;
+	memset(info, 0, sizeof(*info));
+	info->dwFlags = MFT_INPUT_STREAM_WHOLE_SAMPLES |
+			MFT_INPUT_STREAM_PROCESSES_IN_PLACE;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_out_info(IMFTransform *self, DWORD id,
+						 MFT_OUTPUT_STREAM_INFO *info)
+{
+	(void)self;
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!info)
+		return E_POINTER;
+	memset(info, 0, sizeof(*info));
+	info->dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES |
+			MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_attrs(IMFTransform *self,
+					      IMFAttributes **attrs)
+{
+	(void)self;
+	if (attrs)
+		*attrs = NULL;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_in_attrs(IMFTransform *self, DWORD id,
+						 IMFAttributes **attrs)
+{
+	(void)self;
+	(void)id;
+	if (attrs)
+		*attrs = NULL;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_out_attrs(IMFTransform *self, DWORD id,
+						  IMFAttributes **attrs)
+{
+	(void)self;
+	(void)id;
+	if (attrs)
+		*attrs = NULL;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_del_in(IMFTransform *self, DWORD id)
+{
+	(void)self;
+	(void)id;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_add_in(IMFTransform *self, DWORD cnt,
+					   DWORD *ids)
+{
+	(void)self;
+	(void)cnt;
+	(void)ids;
+	return E_NOTIMPL;
+}
+
+static HRESULT make_float_partial_type(IMFMediaType **out_type)
+{
+	IMFMediaType *mt = NULL;
+	HRESULT hr = MFCreateMediaType(&mt);
+
+	if (FAILED(hr) || !mt)
+		return hr;
+	IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+	IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_Float);
+	*out_type = mt;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_in_avail(IMFTransform *self, DWORD id,
+						 DWORD idx, IMFMediaType **mt)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!mt)
+		return E_POINTER;
+	if (idx != 0)
+		return MF_E_NO_MORE_TYPES;
+	EnterCriticalSection(&m->cs);
+	if (m->mtype) {
+		*mt = m->mtype;
+		IMFMediaType_AddRef(m->mtype);
+		LeaveCriticalSection(&m->cs);
+		return S_OK;
+	}
+	LeaveCriticalSection(&m->cs);
+	return make_float_partial_type(mt);
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_out_avail(IMFTransform *self, DWORD id,
+						  DWORD idx, IMFMediaType **mt)
+{
+	return eq_get_in_avail(self, id, idx, mt);
+}
+
+static bool validate_float_pcm_type(IMFMediaType *mt, UINT32 *out_rate,
+				    UINT32 *out_ch)
+{
+	GUID major = { 0 };
+	GUID sub = { 0 };
+	UINT32 ch = 0;
+	UINT32 sr = 0;
+	UINT32 bps = 0;
+
+	if (!mt)
+		return false;
+	if (FAILED(IMFMediaType_GetGUID(mt, &MF_MT_MAJOR_TYPE, &major)) ||
+	    !IsEqualGUID(&major, &MFMediaType_Audio))
+		return false;
+	if (FAILED(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &sub)) ||
+	    !IsEqualGUID(&sub, &MFAudioFormat_Float))
+		return false;
+	if (FAILED(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch)) ||
+	    ch == 0 || ch > EQ_MAX_CH)
+		return false;
+	if (FAILED(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND,
+					  &sr)) || sr < 8000)
+		return false;
+	if (SUCCEEDED(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE,
+					     &bps)) && bps != 32)
+		return false;
+	*out_rate = sr;
+	*out_ch = ch;
+	return true;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_set_in_type(IMFTransform *self, DWORD id,
+						IMFMediaType *mt, DWORD flags)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+	UINT32 sr = 0;
+	UINT32 ch = 0;
+
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!mt) {
+		if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
+			EnterCriticalSection(&m->cs);
+			if (m->mtype) {
+				IMFMediaType_Release(m->mtype);
+				m->mtype = NULL;
+			}
+			LeaveCriticalSection(&m->cs);
+		}
+		return S_OK;
+	}
+	if (!validate_float_pcm_type(mt, &sr, &ch))
+		return MF_E_INVALIDMEDIATYPE;
+	if (flags & MFT_SET_TYPE_TEST_ONLY)
+		return S_OK;
+	EnterCriticalSection(&m->cs);
+	if (m->mtype)
+		IMFMediaType_Release(m->mtype);
+	m->mtype = mt;
+	IMFMediaType_AddRef(mt);
+	m->sample_rate = sr;
+	m->channels = ch;
+	eq_recompute_locked(m);
+	eq_reset_states_locked(m);
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_set_out_type(IMFTransform *self, DWORD id,
+						 IMFMediaType *mt, DWORD flags)
+{
+	return eq_set_in_type(self, id, mt, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_in_cur(IMFTransform *self, DWORD id,
+					       IMFMediaType **mt)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!mt)
+		return E_POINTER;
+	EnterCriticalSection(&m->cs);
+	if (!m->mtype) {
+		LeaveCriticalSection(&m->cs);
+		return MF_E_TRANSFORM_TYPE_NOT_SET;
+	}
+	*mt = m->mtype;
+	IMFMediaType_AddRef(m->mtype);
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_out_cur(IMFTransform *self, DWORD id,
+						IMFMediaType **mt)
+{
+	return eq_get_in_cur(self, id, mt);
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_in_stat(IMFTransform *self, DWORD id,
+						DWORD *flags)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!flags)
+		return E_POINTER;
+	EnterCriticalSection(&m->cs);
+	*flags = m->pending ? 0 : MFT_INPUT_STATUS_ACCEPT_DATA;
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_get_out_stat(IMFTransform *self,
+						 DWORD *flags)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	if (!flags)
+		return E_POINTER;
+	EnterCriticalSection(&m->cs);
+	*flags = m->pending ? MFT_OUTPUT_STATUS_SAMPLE_READY : 0;
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_set_bounds(IMFTransform *self,
+					       LONGLONG lower, LONGLONG upper)
+{
+	(void)self;
+	(void)lower;
+	(void)upper;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_proc_event(IMFTransform *self, DWORD id,
+					       IMFMediaEvent *ev)
+{
+	(void)self;
+	(void)id;
+	(void)ev;
+	return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_proc_msg(IMFTransform *self,
+					     MFT_MESSAGE_TYPE msg,
+					     ULONG_PTR param)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	(void)param;
+	if (msg == MFT_MESSAGE_COMMAND_FLUSH) {
+		EnterCriticalSection(&m->cs);
+		if (m->pending) {
+			IMFSample_Release(m->pending);
+			m->pending = NULL;
+		}
+		eq_reset_states_locked(m);
+		LeaveCriticalSection(&m->cs);
+	}
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE eq_proc_input(IMFTransform *self, DWORD id,
+					       IMFSample *sample, DWORD flags)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	(void)flags;
+	if (id != 0)
+		return MF_E_INVALIDSTREAMNUMBER;
+	if (!sample)
+		return E_POINTER;
+	EnterCriticalSection(&m->cs);
+	if (!m->mtype) {
+		LeaveCriticalSection(&m->cs);
+		return MF_E_TRANSFORM_TYPE_NOT_SET;
+	}
+	if (m->pending) {
+		LeaveCriticalSection(&m->cs);
+		return MF_E_NOTACCEPTING;
+	}
+	m->pending = sample;
+	IMFSample_AddRef(sample);
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static void eq_apply_sample_locked(struct eq_mft *m, IMFSample *sample)
+{
+	IMFMediaBuffer *buf = NULL;
+	BYTE *data = NULL;
+	DWORD cur_len = 0;
+	UINT32 ch = m->channels;
+
+	if (!m->enabled || ch == 0 || ch > EQ_MAX_CH)
+		return;
+	if (FAILED(IMFSample_ConvertToContiguousBuffer(sample, &buf)) || !buf)
+		return;
+	if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &data, NULL, &cur_len)) &&
+	    data && cur_len >= ch * sizeof(float)) {
+		float *pcm = (float *)data;
+		DWORD frames = cur_len / (ch * (DWORD)sizeof(float));
+		DWORD f;
+		UINT32 c;
+		int b;
+
+		for (f = 0; f < frames; ++f) {
+			for (c = 0; c < ch; ++c) {
+				double x = (double)pcm[f * ch + c];
+
+				for (b = 0; b < EQ_BANDS; ++b) {
+					struct eq_biquad *q = &m->flt[b];
+					double y = q->b0 * x + q->z1[c];
+
+					q->z1[c] = q->b1 * x - q->a1 * y +
+						   q->z2[c];
+					q->z2[c] = q->b2 * x - q->a2 * y;
+					x = y;
+				}
+				if (x > 1.0)
+					x = 1.0;
+				else if (x < -1.0)
+					x = -1.0;
+				pcm[f * ch + c] = (float)x;
+			}
+		}
+		IMFMediaBuffer_Unlock(buf);
+	}
+	IMFMediaBuffer_Release(buf);
+}
+
+static HRESULT STDMETHODCALLTYPE eq_proc_output(IMFTransform *self, DWORD flags,
+						DWORD count,
+						MFT_OUTPUT_DATA_BUFFER *bufs,
+						DWORD *status)
+{
+	struct eq_mft *m = (struct eq_mft *)self;
+
+	(void)flags;
+	if (count < 1 || !bufs || !status)
+		return E_INVALIDARG;
+	*status = 0;
+	EnterCriticalSection(&m->cs);
+	if (!m->pending) {
+		LeaveCriticalSection(&m->cs);
+		return MF_E_TRANSFORM_NEED_MORE_INPUT;
+	}
+	eq_apply_sample_locked(m, m->pending);
+	bufs[0].pSample = m->pending;
+	bufs[0].dwStatus = 0;
+	bufs[0].pEvents = NULL;
+	m->pending = NULL;
+	LeaveCriticalSection(&m->cs);
+	return S_OK;
+}
+
+static IMFTransformVtbl g_eq_mft_vtbl = {
+	eq_qi,
+	eq_addref,
+	eq_release,
+	eq_get_limits,
+	eq_get_count,
+	eq_get_ids,
+	eq_get_in_info,
+	eq_get_out_info,
+	eq_get_attrs,
+	eq_get_in_attrs,
+	eq_get_out_attrs,
+	eq_del_in,
+	eq_add_in,
+	eq_get_in_avail,
+	eq_get_out_avail,
+	eq_set_in_type,
+	eq_set_out_type,
+	eq_get_in_cur,
+	eq_get_out_cur,
+	eq_get_in_stat,
+	eq_get_out_stat,
+	eq_set_bounds,
+	eq_proc_event,
+	eq_proc_msg,
+	eq_proc_input,
+	eq_proc_output,
+};
+
+static struct eq_mft *eq_mft_create(void)
+{
+	struct eq_mft *m = calloc(1, sizeof(*m));
+
+	if (!m)
+		return NULL;
+	m->iface.lpVtbl = &g_eq_mft_vtbl;
+	m->ref = 1;
+	InitializeCriticalSection(&m->cs);
+	m->sample_rate = 44100;
+	m->channels = 2;
+	m->enabled = g_eq_enabled;
+	memcpy(m->bands_db, g_eq_bands, sizeof(g_eq_bands));
+	eq_recompute_locked(m);
+	return m;
+}
+
+void win_player_set_eq(bool enabled, const int bands_db[5])
+{
+	int i;
+
+	g_eq_enabled = enabled;
+	if (bands_db) {
+		for (i = 0; i < EQ_BANDS; ++i) {
+			int v = bands_db[i];
+
+			if (v < -12)
+				v = -12;
+			if (v > 12)
+				v = 12;
+			g_eq_bands[i] = v;
+		}
+	}
+	if (g_active_eq_mft) {
+		EnterCriticalSection(&g_active_eq_mft->cs);
+		g_active_eq_mft->enabled = g_eq_enabled;
+		memcpy(g_active_eq_mft->bands_db, g_eq_bands,
+		       sizeof(g_eq_bands));
+		eq_recompute_locked(g_active_eq_mft);
+		LeaveCriticalSection(&g_active_eq_mft->cs);
+	}
+}
 
 /*
  * 解析标准 FLAC STREAMINFO（RFC 9639）获取纳秒级精确时长，
@@ -193,6 +797,10 @@ static void close_media(void)
 		IMFPMediaPlayer_Shutdown(mp);
 		IMFPMediaPlayer_Release(mp);
 		mp = NULL;
+	}
+	if (g_active_eq_mft) {
+		IMFTransform_Release(&g_active_eq_mft->iface);
+		g_active_eq_mft = NULL;
 	}
 	if (mp_cb) {
 		IMFPMediaPlayerCallback_Release(&mp_cb->iface);
@@ -368,6 +976,20 @@ bool win_player_open_at(const wchar_t *path, int64_t start_ns,
 	hr = MFPCreateMediaPlayer(NULL, FALSE, 0, &cb->iface, NULL, &p);
 	if (FAILED(hr) || !p)
 		goto out_release_cb;
+
+	/* 挂载可选纯 C17 5 段 Biquad 参数均衡器 MFT（fOptional=TRUE 保障 100% 兼容） */
+	{
+		struct eq_mft *eq = eq_mft_create();
+
+		if (eq) {
+			if (SUCCEEDED(IMFPMediaPlayer_InsertEffect(
+				    p, (IUnknown *)&eq->iface, TRUE))) {
+				g_active_eq_mft = eq;
+			} else {
+				IMFTransform_Release(&eq->iface);
+			}
+		}
+	}
 
 	hr = IMFPMediaPlayer_CreateMediaItemFromURL(p, path, TRUE, 0, &item);
 	if (FAILED(hr) || !item)

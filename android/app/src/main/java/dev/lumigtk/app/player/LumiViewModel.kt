@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -20,18 +21,22 @@ import dev.lumigtk.app.data.AudioOptimizer
 import dev.lumigtk.app.data.BackupAndUpdateManager
 import dev.lumigtk.app.data.CoverStore
 import dev.lumigtk.app.data.LanSyncManager
+import dev.lumigtk.app.data.LanSyncPeer
 import dev.lumigtk.app.data.LanSyncServerState
 import dev.lumigtk.app.data.ListeningStatsSummary
 import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.PlaylistStore
+import dev.lumigtk.app.data.PosterGenerator
 import dev.lumigtk.app.data.SafeFileOps
 import dev.lumigtk.app.data.SettingsStore
 import dev.lumigtk.app.data.TrackLibrary
 import dev.lumigtk.app.data.TrackMetaStore
+import dev.lumigtk.app.data.TrackStatRecord
 import dev.lumigtk.app.data.UpdateCheckResult
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.AppPage
 import dev.lumigtk.app.model.CropTarget
+import dev.lumigtk.app.model.EqPresets
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.ImportUiState
 import dev.lumigtk.app.model.LumiSettings
@@ -41,9 +46,11 @@ import dev.lumigtk.app.model.PendingCropRequest
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.RgbColor
+import dev.lumigtk.app.model.SmartPlaylistFilter
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.model.UpdateDownloadState
 import dev.lumigtk.app.theme.MonetEngine
+import dev.lumigtk.app.theme.MonetPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -79,6 +86,15 @@ data class LumiUiState(
         val currentLyrics: List<LyricLine> = emptyList(),
         val currentLyricOffsetMs: Int = 0,
         val currentEnergy: Float = 0f,
+        val waveformBars: List<Float> = emptyList(),
+        val abAMs: Long = -1L,
+        val abBMs: Long = -1L,
+        val smartFilter: SmartPlaylistFilter = SmartPlaylistFilter.ALL,
+        val multiSelectMode: Boolean = false,
+        val selectedTrackPaths: Set<String> = emptySet(),
+        val trackStats: Map<String, TrackStatRecord> = emptyMap(),
+        val discoveredPeers: List<LanSyncPeer> = emptyList(),
+        val generatedPosterPath: String = "",
         val showLyricsInNowPlaying: Boolean = true,
         val fetchingLyrics: Boolean = false,
         val upNextPaths: List<String> = emptyList(),
@@ -129,6 +145,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 coverStore = coverStore,
                 lyricsManager = lyricsManager,
                 metaStore = metaStore,
+                playlistStore = playlistStore,
         )
         private val importer = VideoImporter(
                 context = app,
@@ -165,6 +182,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         private var statsAccumMs = 0L
         private var statsPlayCounted = false
         private var lastPollRealtimeMs = 0L
+        private var activeQueueScope: String = "library"
         @Volatile
         private var optRescanRequested = false
 
@@ -204,9 +222,22 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 PlaybackRuntime.coverResolver = { name ->
                         coverStore.getCoverPath(name)
                 }
+                PlaybackRuntime.onSleepTick = { remSec, selMin, afterTrack ->
+                        _uiState.update {
+                                it.copy(
+                                        sleepRemainingSec = remSec,
+                                        sleepSelectedMinutes = if (afterTrack) -1 else selMin,
+                                )
+                        }
+                }
                 val cfg = store.load()
                 optimizer.setTargetBitrateKbps(cfg.audioBitrateKbps)
                 nav.setPlayMode(cfg.playMode)
+                PlaybackRuntime.updateEqState(
+                        cfg.eqEnabled,
+                        cfg.eqPreset,
+                        cfg.eqBands.toIntArray(),
+                )
                 _uiState.value = LumiUiState(
                         settings = cfg,
                         audioDirPath = library.audioDir().absolutePath,
@@ -224,6 +255,9 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 val tg = metaStore.loadAllTagsMap()
                                 BootstrapData(tr, pl, fv, hc, tc, tg)
                         }
+                        val stMap = withContext(Dispatchers.IO) {
+                                metaStore.loadAllStatsMap()
+                        }
                         val tracks = boot.tracks
                         nav.updateTracks(tracks)
                         val status = if (tracks.isEmpty()) {
@@ -239,6 +273,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                         homeCovers = boot.homeCovers,
                                         trackCovers = boot.trackCovers,
                                         trackTags = boot.trackTags,
+                                        trackStats = stMap,
                                         statusText = status,
                                 )
                         }
@@ -668,6 +703,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
 
         /* ---------- MediaController 连接与进度轮询 ---------- */
 
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
         private fun connectMediaController() {
                 val ctx = getApplication<Application>()
                 val token = SessionToken(
@@ -782,6 +818,12 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 val pos = mc.currentPosition.coerceAtLeast(0L)
                 val dur = mc.duration.coerceAtLeast(0L)
                 val playing = mc.isPlaying
+                val stAb = _uiState.value
+                if (playing && stAb.abAMs >= 0L && stAb.abBMs > stAb.abAMs + 300L &&
+                        pos >= stAb.abBMs
+                ) {
+                        mc.seekTo(stAb.abAMs)
+                }
                 val nowRt = SystemClock.elapsedRealtime()
                 if (playing && statsTrackName.isNotEmpty()) {
                         val dt = if (lastPollRealtimeMs > 0L) {
@@ -861,28 +903,26 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 audioFx.clearActiveEnvelope()
                 currentGainLinear = 1.0f
                 applyEffectiveVolume()
+                _uiState.update { it.copy(waveformBars = emptyList()) }
                 if (trackPath.isEmpty()) {
                         return
                 }
                 val fname = File(trackPath).name
-                val needGain = _uiState.value.settings.replayGain
-                val needEnv = _uiState.value.settings.audioReactive
-                if (!needGain && !needEnv) {
-                        return
-                }
                 fxJob = viewModelScope.launch {
-                        val gainDb = withContext(Dispatchers.IO) {
-                                val loadedEnv = audioFx.loadEnvelope(fname)
-                                val cachedDb = audioFx.getGainDb(fname)
-                                if (cachedDb != null && (!needEnv || loadedEnv)) {
-                                        cachedDb
-                                } else {
+                        val (gainDb, wf) = withContext(Dispatchers.IO) {
+                                var loadedEnv = audioFx.loadEnvelope(fname)
+                                var cachedDb = audioFx.getGainDb(fname)
+                                if (cachedDb == null || !loadedEnv) {
                                         val measured = audioFx.analyzeTrack(trackPath, fname)
-                                        if (needEnv) {
-                                                audioFx.loadEnvelope(fname)
-                                        }
-                                        measured
+                                        if (measured != null) cachedDb = measured
+                                        loadedEnv = audioFx.loadEnvelope(fname)
                                 }
+                                val bars = if (loadedEnv) {
+                                        audioFx.sampleWaveform(64).toList()
+                                } else {
+                                        emptyList()
+                                }
+                                Pair(cachedDb, bars)
                         }
                         if (_uiState.value.currentTrackPath != trackPath) {
                                 return@launch
@@ -891,6 +931,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 currentGainLinear = AudioFxEngine.dbToLinear(gainDb)
                                 applyEffectiveVolume()
                         }
+                        _uiState.update { it.copy(waveformBars = wf) }
                 }
         }
 
@@ -953,6 +994,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 currentTrackPath = track.path,
                                 isPlaying = true,
                                 positionMs = 0L,
+                                abAMs = -1L,
+                                abBMs = -1L,
                                 upNextPaths = nav.upNextSnapshot(),
                                 statusText = "正在播放",
                         )
@@ -968,12 +1011,46 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 }
         }
 
+        private fun syncNavigatorPreservingScope(
+                allTracks: List<TrackItem>,
+                playlists: List<PlaylistItem> = _uiState.value.playlists,
+                favorites: List<String> = _uiState.value.favorites,
+        ) {
+                val byName = allTracks.associateBy { File(it.path).name }
+                val scoped: List<TrackItem> = when {
+                        activeQueueScope == "favorites" -> {
+                                favorites.mapNotNull { byName[it] }
+                        }
+                        activeQueueScope.startsWith("pl:") -> {
+                                val pid = activeQueueScope.removePrefix("pl:")
+                                val pl = playlists.firstOrNull { it.id == pid }
+                                pl?.trackNames?.mapNotNull { byName[it] }.orEmpty()
+                        }
+                        else -> allTracks
+                }
+                nav.updateTracks(if (scoped.isNotEmpty()) scoped else allTracks)
+        }
+
         /**
          * 在指定列表作用域（曲库 / 收藏 / 具体歌单）中播放指定下标曲目。
          */
-        fun playTrackInScope(scopeTracks: List<TrackItem>, index: Int) {
+        fun playTrackInScope(
+                scopeTracks: List<TrackItem>,
+                index: Int,
+                scopeKey: String = "",
+        ) {
                 if (index !in scopeTracks.indices) {
                         return
+                }
+                if (scopeKey.isNotEmpty()) {
+                        activeQueueScope = scopeKey
+                } else {
+                        val st = _uiState.value
+                        activeQueueScope = when (st.page) {
+                                AppPage.FAVORITES -> "favorites"
+                                AppPage.PLAYLIST_DETAIL -> "pl:${st.activePlaylistId}"
+                                else -> "library"
+                        }
                 }
                 nav.updateTracks(scopeTracks)
                 startPlayingTrack(scopeTracks[index])
@@ -1177,7 +1254,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         val refreshed = withContext(Dispatchers.IO) {
                                 library.scanTracks(store.loadTrackOrder())
                         }
-                        nav.updateTracks(refreshed)
+                        syncNavigatorPreservingScope(refreshed)
                         val msg = res.getOrElse { e ->
                                 "裁剪失败：${e.message.orEmpty()}"
                         }
@@ -1233,23 +1310,524 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                         val res = withContext(Dispatchers.IO) {
                                 lanSync.pullFromPeer(hostPort, pin)
                         }
-                        val (refreshed, snap, tags) = withContext(Dispatchers.IO) {
+                        val boot = withContext(Dispatchers.IO) {
                                 val tr = library.scanTracks(store.loadTrackOrder())
+                                val pl = playlistStore.loadPlaylists()
+                                val fv = playlistStore.loadFavorites()
+                                val hc = playlistStore.loadHomeCovers()
                                 val tc = coverStore.snapshotMap()
                                 val tg = metaStore.loadAllTagsMap()
-                                Triple(tr, tc, tg)
+                                BootstrapData(tr, pl, fv, hc, tc, tg)
                         }
-                        nav.updateTracks(refreshed)
+                        syncNavigatorPreservingScope(boot.tracks, boot.playlists, boot.favorites)
                         _uiState.update {
                                 it.copy(
                                         lanSyncBusy = false,
-                                        tracks = refreshed,
-                                        trackCovers = snap,
-                                        trackTags = tags,
+                                        tracks = boot.tracks,
+                                        playlists = boot.playlists,
+                                        favorites = boot.favorites,
+                                        trackCovers = boot.trackCovers,
+                                        trackTags = boot.trackTags,
                                         statusText = res.message,
                                 )
                         }
                 }
+        }
+
+        fun discoverLanPeers() {
+                viewModelScope.launch {
+                        val peers = withContext(Dispatchers.IO) {
+                                lanSync.discoverPeers(500)
+                        }
+                        _uiState.update { it.copy(discoveredPeers = peers) }
+                }
+        }
+
+        /* ---------- v1.5.0：均衡器 / A-B 复读 / 智能合集 / 批量操作 / 整夹导入 / 编词 / 海报 ---------- */
+
+        fun setEqEnabled(enabled: Boolean) {
+                updateSettings { it.copy(eqEnabled = enabled) }
+                val cfg = _uiState.value.settings
+                PlaybackRuntime.updateEqState(
+                        cfg.eqEnabled,
+                        cfg.eqPreset,
+                        cfg.eqBands.toIntArray(),
+                )
+                setStatus(if (enabled) "已启用原生 5 段均衡器" else "已关闭原生 5 段均衡器")
+        }
+
+        fun selectEqPreset(preset: Int) {
+                val p = preset.coerceIn(0, EqPresets.labels.lastIndex)
+                val gains = EqPresets.gainsFor(p)
+                updateSettings {
+                        it.copy(eqEnabled = true, eqPreset = p, eqBands = gains)
+                }
+                PlaybackRuntime.updateEqState(true, p, gains.toIntArray())
+                setStatus("均衡器已切换为「${EqPresets.labels[p]}」")
+        }
+
+        fun setAbPointA() {
+                val st = _uiState.value
+                if (st.currentTrackPath.isEmpty()) return
+                if (st.abAMs >= 0L && st.abBMs > st.abAMs) {
+                        _uiState.update {
+                                it.copy(
+                                        abAMs = -1L,
+                                        abBMs = -1L,
+                                        statusText = "已清除 A-B 复读区间",
+                                )
+                        }
+                } else {
+                        val pos = st.positionMs.coerceAtLeast(0L)
+                        val keepB = if (st.abBMs > pos + 300L) st.abBMs else -1L
+                        val m = pos / 60_000L
+                        val s = (pos / 1000L) % 60L
+                        _uiState.update {
+                                it.copy(
+                                        abAMs = pos,
+                                        abBMs = keepB,
+                                        statusText = "已设定 A 点：%02d:%02d".format(m, s),
+                                )
+                        }
+                }
+        }
+
+        fun setAbPointB() {
+                val st = _uiState.value
+                if (st.currentTrackPath.isEmpty()) return
+                val a = if (st.abAMs >= 0L) st.abAMs else 0L
+                val pos = st.positionMs.coerceAtLeast(0L)
+                if (pos <= a + 300L) {
+                        setStatus("B 点须晚于 A 点 0.3 秒以上")
+                        return
+                }
+                _uiState.update {
+                        it.copy(
+                                abAMs = a,
+                                abBMs = pos,
+                                statusText = "A-B 区间循环复读已生效",
+                        )
+                }
+        }
+
+        fun trimAbRange() {
+                val st = _uiState.value
+                val trk = st.tracks.firstOrNull { it.path == st.currentTrackPath } ?: return
+                if (st.abAMs < 0L || st.abBMs <= st.abAMs + 500L) {
+                        setStatus("请先设定有效的 A/B 区间后再一键裁剪")
+                        return
+                }
+                val startSec = st.abAMs / 1000.0
+                val endSec = st.abBMs / 1000.0
+                _uiState.update { it.copy(abAMs = -1L, abBMs = -1L) }
+                trimTrackLossless(trk, startSec, endSec)
+        }
+
+        fun cycleSmartFilter() {
+                val next = _uiState.value.smartFilter.next()
+                viewModelScope.launch {
+                        val stats = withContext(Dispatchers.IO) {
+                                metaStore.loadAllStatsMap()
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        smartFilter = next,
+                                        trackStats = stats,
+                                        statusText = "动态合集：${next.label}",
+                                )
+                        }
+                }
+        }
+
+        fun toggleMultiSelectMode() {
+                _uiState.update {
+                        it.copy(
+                                multiSelectMode = !it.multiSelectMode,
+                                selectedTrackPaths = emptySet(),
+                        )
+                }
+        }
+
+        fun toggleSelectTrack(path: String) {
+                _uiState.update { st ->
+                        val next = if (path in st.selectedTrackPaths) {
+                                st.selectedTrackPaths - path
+                        } else {
+                                st.selectedTrackPaths + path
+                        }
+                        st.copy(selectedTrackPaths = next)
+                }
+        }
+
+        fun toggleSelectAllVisible(visiblePaths: List<String>) {
+                _uiState.update { st ->
+                        val allSelected = visiblePaths.isNotEmpty() &&
+                                visiblePaths.all { it in st.selectedTrackPaths }
+                        val next = if (allSelected) {
+                                st.selectedTrackPaths - visiblePaths.toSet()
+                        } else {
+                                st.selectedTrackPaths + visiblePaths
+                        }
+                        st.copy(selectedTrackPaths = next)
+                }
+        }
+
+        fun batchAddSelectedToPlaylist(playlistName: String) {
+                val sel = _uiState.value.selectedTrackPaths
+                if (sel.isEmpty() || playlistName.isBlank()) return
+                val fnames = sel.map { File(it).name }
+                viewModelScope.launch {
+                        val cur = _uiState.value.playlists
+                        val (nextPls, targetId) = withContext(Dispatchers.IO) {
+                                val existing = cur.firstOrNull {
+                                        it.name.equals(playlistName.trim(), ignoreCase = true)
+                                }
+                                if (existing != null) {
+                                        playlistStore.addTracksToPlaylist(
+                                                cur,
+                                                existing.id,
+                                                fnames,
+                                        ).first to existing.id
+                                } else {
+                                        val (createdList, newPl) = playlistStore.createPlaylist(
+                                                cur,
+                                                playlistName.trim(),
+                                        )
+                                        val id = newPl?.id.orEmpty()
+                                        val updated = if (id.isNotEmpty()) {
+                                                playlistStore.addTracksToPlaylist(
+                                                        createdList,
+                                                        id,
+                                                        fnames,
+                                                ).first
+                                        } else {
+                                                createdList
+                                        }
+                                        updated to id
+                                }
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        playlists = nextPls,
+                                        multiSelectMode = false,
+                                        selectedTrackPaths = emptySet(),
+                                        statusText = if (targetId.isNotEmpty()) {
+                                                "已将 ${fnames.size} 首曲目加入歌单「${playlistName.trim()}」"
+                                        } else {
+                                                "批量加入歌单失败"
+                                        },
+                                )
+                        }
+                }
+        }
+
+        fun batchSetSelectedTags(rawTags: String) {
+                val sel = _uiState.value.selectedTrackPaths
+                if (sel.isEmpty()) return
+                viewModelScope.launch {
+                        val updatedMap = withContext(Dispatchers.IO) {
+                                sel.forEach { p -> metaStore.setTags(File(p).name, rawTags) }
+                                metaStore.loadAllTagsMap()
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        trackTags = updatedMap,
+                                        multiSelectMode = false,
+                                        selectedTrackPaths = emptySet(),
+                                        statusText = "已批量更新 ${sel.size} 首曲目标签",
+                                )
+                        }
+                }
+        }
+
+        fun batchFetchLyricsForSelected() {
+                val sel = _uiState.value.selectedTrackPaths
+                if (sel.isEmpty()) return
+                val targets = _uiState.value.tracks.filter { it.path in sel }
+                _uiState.update {
+                        it.copy(
+                                fetchingLyrics = true,
+                                multiSelectMode = false,
+                                selectedTrackPaths = emptySet(),
+                                statusText = "正在批量匹配 ${targets.size} 首曲目歌词…",
+                        )
+                }
+                viewModelScope.launch {
+                        var okCnt = 0
+                        withContext(Dispatchers.IO) {
+                                targets.forEach { trk ->
+                                        val r = lyricsManager.fetchOnlineLyrics(
+                                                File(trk.path).name,
+                                                trk.title,
+                                        )
+                                        if (r.first) okCnt++
+                                }
+                        }
+                        val cur = _uiState.value.currentTrackPath
+                        if (cur.isNotEmpty()) {
+                                refreshCurrentTrackVisualsAndLyrics(cur)
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        fetchingLyrics = false,
+                                        statusText = "批量歌词匹配完成：成功 $okCnt / ${targets.size} 首",
+                                )
+                        }
+                }
+        }
+
+        fun batchDeleteSelected() {
+                val sel = _uiState.value.selectedTrackPaths
+                if (sel.isEmpty()) return
+                val targets = _uiState.value.tracks.filter { it.path in sel }
+                if (_uiState.value.currentTrackPath in sel) {
+                        stopPlayback()
+                }
+                viewModelScope.launch {
+                        val curPl = _uiState.value.playlists
+                        val curFav = _uiState.value.favorites
+                        var nextPl = curPl
+                        var nextFav = curFav
+                        var deleted = 0
+                        val (refreshed, snap, tags) = withContext(Dispatchers.IO) {
+                                targets.forEach { trk ->
+                                        val fn = File(trk.path).name
+                                        if (library.deleteTrack(trk)) {
+                                                optimizer.removeRecord(fn)
+                                                coverStore.onTrackDelete(fn)
+                                                lyricsManager.onTrackDelete(fn)
+                                                audioFx.onTrackDeleted(fn)
+                                                metaStore.onTrackDeleted(fn)
+                                                val p = playlistStore.onTrackDelete(
+                                                        nextPl,
+                                                        nextFav,
+                                                        fn,
+                                                )
+                                                nextPl = p.first
+                                                nextFav = p.second
+                                                deleted++
+                                        }
+                                }
+                                val tr = library.scanTracks(store.loadTrackOrder())
+                                Triple(tr, coverStore.snapshotMap(), metaStore.loadAllTagsMap())
+                        }
+                        syncNavigatorPreservingScope(refreshed, nextPl, nextFav)
+                        _uiState.update {
+                                it.copy(
+                                        tracks = refreshed,
+                                        playlists = nextPl,
+                                        favorites = nextFav,
+                                        trackCovers = snap,
+                                        trackTags = tags,
+                                        multiSelectMode = false,
+                                        selectedTrackPaths = emptySet(),
+                                        statusText = "已批量删除 $deleted 首曲目",
+                                )
+                        }
+                        refreshTempCacheSize()
+                }
+        }
+
+        fun readCurrentRawLrc(onLoaded: (String) -> Unit) {
+                val path = _uiState.value.currentTrackPath
+                if (path.isEmpty()) {
+                        onLoaded("")
+                        return
+                }
+                viewModelScope.launch {
+                        val raw = withContext(Dispatchers.IO) {
+                                lyricsManager.readRawLrc(path, File(path).name)
+                        }
+                        onLoaded(raw)
+                }
+        }
+
+        fun saveCurrentRawLrc(rawLrc: String) {
+                val path = _uiState.value.currentTrackPath
+                if (path.isEmpty()) return
+                viewModelScope.launch {
+                        val fn = File(path).name
+                        val ok = withContext(Dispatchers.IO) {
+                                lyricsManager.saveRawLrc(fn, rawLrc)
+                        }
+                        if (ok) {
+                                val reloaded = withContext(Dispatchers.IO) {
+                                        lyricsManager.loadLyrics(path, fn)
+                                }
+                                _uiState.update {
+                                        it.copy(
+                                                currentLyrics = reloaded,
+                                                showLyricsInNowPlaying = true,
+                                                statusText = "已保存应用内编辑的同步歌词",
+                                        )
+                                }
+                                val title = _uiState.value.tracks
+                                        .firstOrNull { it.path == path }?.title
+                                        ?: File(path).nameWithoutExtension
+                                DesktopLyricsOverlay.updateTrackLyrics(
+                                        getApplication(),
+                                        path,
+                                        title,
+                                        reloaded,
+                                )
+                        } else {
+                                setStatus("保存歌词失败")
+                        }
+                }
+        }
+
+        fun exportLyricsPoster(pal: MonetPalette) {
+                val st = _uiState.value
+                val trk = st.tracks.firstOrNull { it.path == st.currentTrackPath } ?: return
+                viewModelScope.launch {
+                        val file = withContext(Dispatchers.IO) {
+                                val fn = File(trk.path).name
+                                val cov = coverStore.getCoverPath(fn)
+                                val lines = if (st.currentLyrics.isNotEmpty()) {
+                                        val ai = LyricsManager.activeIndex(
+                                                st.currentLyrics,
+                                                st.positionMs,
+                                        )
+                                        val start = (ai - 1).coerceAtLeast(0)
+                                        st.currentLyrics.drop(start).take(4).map { it.text }
+                                } else {
+                                        listOf(trk.title)
+                                }
+                                PosterGenerator.generateLyricsCard(
+                                        getApplication(),
+                                        trk.title,
+                                        cov,
+                                        lines,
+                                        pal,
+                                )
+                        }
+                        if (file != null) {
+                                _uiState.update {
+                                        it.copy(
+                                                generatedPosterPath = file.absolutePath,
+                                                statusText = "已生成 M3 莫奈歌词卡片 PNG",
+                                        )
+                                }
+                        } else {
+                                setStatus("生成歌词卡片失败")
+                        }
+                }
+        }
+
+        fun exportStatsPoster(pal: MonetPalette) {
+                viewModelScope.launch {
+                        flushListeningStats()
+                        val file = withContext(Dispatchers.IO) {
+                                val summary = metaStore.getSummary()
+                                PosterGenerator.generateStatsPoster(
+                                        getApplication(),
+                                        summary,
+                                        pal,
+                                )
+                        }
+                        if (file != null) {
+                                _uiState.update {
+                                        it.copy(
+                                                generatedPosterPath = file.absolutePath,
+                                                statusText = "已生成 M3 莫奈听歌足迹海报 PNG",
+                                        )
+                                }
+                        } else {
+                                setStatus("生成听歌足迹海报失败")
+                        }
+                }
+        }
+
+        fun clearGeneratedPosterSignal() {
+                _uiState.update { it.copy(generatedPosterPath = "") }
+        }
+
+        fun importLocalFolder(treeUri: Uri) {
+                setStatus("正在递归扫描所选文件夹音频…")
+                viewModelScope.launch {
+                        val added = withContext(Dispatchers.IO) {
+                                scanAndImportDocumentTree(treeUri)
+                        }
+                        if (added > 0) {
+                                val (refreshed, snap) = withContext(Dispatchers.IO) {
+                                        library.scanTracks(store.loadTrackOrder()) to
+                                                coverStore.snapshotMap()
+                                }
+                                syncNavigatorPreservingScope(refreshed)
+                                _uiState.update {
+                                        it.copy(
+                                                tracks = refreshed,
+                                                trackCovers = snap,
+                                                statusText = "整夹扫描导入完成：新增 $added 首本地音频",
+                                        )
+                                }
+                                if (_uiState.value.settings.optimizeAudio) {
+                                        scheduleLibraryOptimization()
+                                }
+                        } else {
+                                setStatus("所选文件夹未发现可导入的新音频文件")
+                        }
+                }
+        }
+
+        private fun scanAndImportDocumentTree(treeUri: Uri): Int {
+                val cr = getApplication<Application>().contentResolver
+                val rootDocId = runCatching {
+                        DocumentsContract.getTreeDocumentId(treeUri)
+                }.getOrNull() ?: return 0
+                val existing = library.audioDir().listFiles()
+                        ?.map { it.name.lowercase() }
+                        ?.toHashSet()
+                        ?: HashSet()
+                var added = 0
+
+                fun walk(docId: String, depth: Int) {
+                        if (depth > 3 || added >= 300) return
+                        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                                treeUri,
+                                docId,
+                        )
+                        val proj = arrayOf(
+                                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        )
+                        runCatching {
+                                cr.query(childrenUri, proj, null, null, null)?.use { c ->
+                                        while (c.moveToNext() && added < 300) {
+                                                val cid = c.getString(0) ?: continue
+                                                val cname = c.getString(1) ?: continue
+                                                val mime = c.getString(2).orEmpty()
+                                                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                                        walk(cid, depth + 1)
+                                                } else if (TrackLibrary.isSupportedAudio(cname) &&
+                                                        cname.lowercase() !in existing
+                                                ) {
+                                                        val docUri = DocumentsContract
+                                                                .buildDocumentUriUsingTree(
+                                                                        treeUri,
+                                                                        cid,
+                                                                )
+                                                        val item = library.importLocalAudio(docUri)
+                                                                .getOrNull()
+                                                        if (item != null) {
+                                                                val fn = File(item.path).name
+                                                                existing.add(fn.lowercase())
+                                                                coverStore
+                                                                        .extractEmbeddedCoverIfMissing(
+                                                                                item.path,
+                                                                                fn,
+                                                                        )
+                                                                added++
+                                                        }
+                                                }
+                                        }
+                                }
+                        }
+                }
+
+                walk(rootDocId, 0)
+                return added
         }
 
         fun exportBackupToUri(uri: Uri, includeAudio: Boolean) {
@@ -1286,6 +1864,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 backupManager.importFromUri(uri)
                         }
                         val boot = withContext(Dispatchers.IO) {
+                                audioFx.reloadCache()
                                 val tr = library.scanTracks(store.loadTrackOrder())
                                 val pl = playlistStore.loadPlaylists()
                                 val fv = playlistStore.loadFavorites()
@@ -1294,7 +1873,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                                 val tg = metaStore.loadAllTagsMap()
                                 BootstrapData(tr, pl, fv, hc, tc, tg)
                         }
-                        nav.updateTracks(boot.tracks)
+                        syncNavigatorPreservingScope(boot.tracks, boot.playlists, boot.favorites)
                         val msg = res.fold(
                                 onSuccess = { n -> "迁移包恢复完成（已同步 $n 个文件）" },
                                 onFailure = { e -> "恢复迁移包失败：${e.message.orEmpty()}" },
@@ -1431,6 +2010,7 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
 
         fun cancelAutoUpdateDownload() {
                 updateDownloadCancelled = true
+                backupManager.cancelActiveDownload()
                 updateDownloadJob?.cancel()
                 updateDownloadJob = null
                 _uiState.update {
@@ -1638,56 +2218,68 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 DesktopLyricsOverlay.updatePosition(getApplication(), clamped)
         }
 
-        /* ---------- 歌单 / 收藏 / 首页三大封面 ---------- */
+        /* ---------- 歌单 / 收藏 / 首页三大封面（全部落盘 IO 下沉至 Dispatchers.IO） ---------- */
 
         fun createPlaylist(name: String) {
-                val (updated, created) = playlistStore.createPlaylist(
-                        _uiState.value.playlists,
-                        name,
-                )
-                if (created == null) {
-                        setStatus("歌单名称不能为空")
-                        return
-                }
-                _uiState.update {
-                        it.copy(
-                                playlists = updated,
-                                statusText = "已创建歌单“${created.name}”",
-                        )
+                viewModelScope.launch {
+                        val (updated, created) = withContext(Dispatchers.IO) {
+                                playlistStore.createPlaylist(
+                                        _uiState.value.playlists,
+                                        name,
+                                )
+                        }
+                        if (created == null) {
+                                setStatus("歌单名称不能为空")
+                                return@launch
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        playlists = updated,
+                                        statusText = "已创建歌单“${created.name}”",
+                                )
+                        }
                 }
         }
 
         fun renamePlaylist(playlistId: String, newName: String) {
-                val updated = playlistStore.renamePlaylist(
-                        _uiState.value.playlists,
-                        playlistId,
-                        newName,
-                )
-                if (updated == null) {
-                        setStatus("歌单名称不能为空")
-                        return
-                }
-                _uiState.update {
-                        it.copy(playlists = updated, statusText = "已更新歌单名称")
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.renamePlaylist(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                        newName,
+                                )
+                        }
+                        if (updated == null) {
+                                setStatus("歌单名称不能为空")
+                                return@launch
+                        }
+                        _uiState.update {
+                                it.copy(playlists = updated, statusText = "已更新歌单名称")
+                        }
                 }
         }
 
         fun deletePlaylist(playlistId: String) {
-                val updated = playlistStore.deletePlaylist(
-                        _uiState.value.playlists,
-                        playlistId,
-                )
-                _uiState.update { st ->
-                        val backToList = st.page == AppPage.PLAYLIST_DETAIL &&
-                                st.activePlaylistId == playlistId
-                        st.copy(
-                                playlists = updated,
-                                page = if (backToList) AppPage.PLAYLISTS else st.page,
-                                activePlaylistId = if (backToList) "" else st.activePlaylistId,
-                                statusText = "已删除歌单",
-                        )
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.deletePlaylist(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                )
+                        }
+                        _uiState.update { st ->
+                                val backToList = st.page == AppPage.PLAYLIST_DETAIL &&
+                                        st.activePlaylistId == playlistId
+                                st.copy(
+                                        playlists = updated,
+                                        page = if (backToList) AppPage.PLAYLISTS else st.page,
+                                        activePlaylistId = if (backToList) "" else st.activePlaylistId,
+                                        statusText = "已删除歌单",
+                                )
+                        }
+                        refreshTempCacheSize()
                 }
-                refreshTempCacheSize()
         }
 
         fun setPlaylistCover(playlistId: String, uri: Uri) {
@@ -1714,28 +2306,36 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         fun addTracksToPlaylist(playlistId: String, trackFileNames: List<String>) {
-                val (updated, added) = playlistStore.addTracksToPlaylist(
-                        _uiState.value.playlists,
-                        playlistId,
-                        trackFileNames,
-                )
-                val plName = updated.firstOrNull { it.id == playlistId }?.name.orEmpty()
-                val msg = if (added > 0) {
-                        "已添加 $added 首曲目到“$plName”"
-                } else {
-                        "所选曲目已在歌单中"
+                viewModelScope.launch {
+                        val (updated, added) = withContext(Dispatchers.IO) {
+                                playlistStore.addTracksToPlaylist(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                        trackFileNames,
+                                )
+                        }
+                        val plName = updated.firstOrNull { it.id == playlistId }?.name.orEmpty()
+                        val msg = if (added > 0) {
+                                "已添加 $added 首曲目到“$plName”"
+                        } else {
+                                "所选曲目已在歌单中"
+                        }
+                        _uiState.update { it.copy(playlists = updated, statusText = msg) }
                 }
-                _uiState.update { it.copy(playlists = updated, statusText = msg) }
         }
 
         fun removeTrackFromPlaylist(playlistId: String, trackFileName: String) {
-                val updated = playlistStore.removeTrackFromPlaylist(
-                        _uiState.value.playlists,
-                        playlistId,
-                        trackFileName,
-                )
-                _uiState.update {
-                        it.copy(playlists = updated, statusText = "已从歌单移除曲目")
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.removeTrackFromPlaylist(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                        trackFileName,
+                                )
+                        }
+                        _uiState.update {
+                                it.copy(playlists = updated, statusText = "已从歌单移除曲目")
+                        }
                 }
         }
 
@@ -1744,23 +2344,31 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
                 fromIndex: Int,
                 toIndex: Int,
         ) {
-                val updated = playlistStore.moveTrackInPlaylist(
-                        _uiState.value.playlists,
-                        playlistId,
-                        fromIndex,
-                        toIndex,
-                )
-                _uiState.update { it.copy(playlists = updated) }
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.moveTrackInPlaylist(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                        fromIndex,
+                                        toIndex,
+                                )
+                        }
+                        _uiState.update { it.copy(playlists = updated) }
+                }
         }
 
         fun toggleFavorite(track: TrackItem) {
-                val fname = File(track.path).name
-                val (next, added) = playlistStore.toggleFavorite(
-                        _uiState.value.favorites,
-                        fname,
-                )
-                val msg = if (added) "已收藏“${track.title}”" else "已取消收藏“${track.title}”"
-                _uiState.update { it.copy(favorites = next, statusText = msg) }
+                viewModelScope.launch {
+                        val fname = File(track.path).name
+                        val (next, added) = withContext(Dispatchers.IO) {
+                                playlistStore.toggleFavorite(
+                                        _uiState.value.favorites,
+                                        fname,
+                                )
+                        }
+                        val msg = if (added) "已收藏“${track.title}”" else "已取消收藏“${track.title}”"
+                        _uiState.update { it.copy(favorites = next, statusText = msg) }
+                }
         }
 
         fun setHomeCardCover(kind: HomeCardKind, uri: Uri) {
@@ -1787,59 +2395,75 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         fun setPlaylistCoverNone(playlistId: String) {
-                val updated = playlistStore.setPlaylistCoverNone(
-                        _uiState.value.playlists,
-                        playlistId,
-                )
-                _uiState.update {
-                        it.copy(
-                                playlists = updated,
-                                statusText = "已切换为初始无图歌单封面",
-                        )
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.setPlaylistCoverNone(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                )
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        playlists = updated,
+                                        statusText = "已切换为初始无图歌单封面",
+                                )
+                        }
+                        refreshTempCacheSize()
                 }
-                refreshTempCacheSize()
         }
 
         fun clearPlaylistCover(playlistId: String) {
-                val (updated, changed) = playlistStore.clearPlaylistCover(
-                        _uiState.value.playlists,
-                        playlistId,
-                )
-                val msg = if (changed) {
-                        "已恢复自动跟随歌单曲目封面"
-                } else {
-                        "当前已处于自动跟随封面模式"
+                viewModelScope.launch {
+                        val (updated, changed) = withContext(Dispatchers.IO) {
+                                playlistStore.clearPlaylistCover(
+                                        _uiState.value.playlists,
+                                        playlistId,
+                                )
+                        }
+                        val msg = if (changed) {
+                                "已恢复自动跟随歌单曲目封面"
+                        } else {
+                                "当前已处于自动跟随封面模式"
+                        }
+                        _uiState.update { it.copy(playlists = updated, statusText = msg) }
+                        refreshTempCacheSize()
                 }
-                _uiState.update { it.copy(playlists = updated, statusText = msg) }
-                refreshTempCacheSize()
         }
 
         fun setHomeCardCoverNone(kind: HomeCardKind) {
-                val updated = playlistStore.setHomeCoverNone(
-                        _uiState.value.homeCovers,
-                        kind,
-                )
-                _uiState.update {
-                        it.copy(
-                                homeCovers = updated,
-                                statusText = "已将“${kind.label}”切换为初始无图封面",
-                        )
+                viewModelScope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                                playlistStore.setHomeCoverNone(
+                                        _uiState.value.homeCovers,
+                                        kind,
+                                )
+                        }
+                        _uiState.update {
+                                it.copy(
+                                        homeCovers = updated,
+                                        statusText = "已将“${kind.label}”切换为初始无图封面",
+                                )
+                        }
+                        refreshTempCacheSize()
                 }
-                refreshTempCacheSize()
         }
 
         fun clearHomeCardCover(kind: HomeCardKind) {
-                val (updated, changed) = playlistStore.clearHomeCover(
-                        _uiState.value.homeCovers,
-                        kind,
-                )
-                val msg = if (changed) {
-                        "已恢复“${kind.label}”自动跟随封面"
-                } else {
-                        "当前已处于自动跟随封面模式"
+                viewModelScope.launch {
+                        val (updated, changed) = withContext(Dispatchers.IO) {
+                                playlistStore.clearHomeCover(
+                                        _uiState.value.homeCovers,
+                                        kind,
+                                )
+                        }
+                        val msg = if (changed) {
+                                "已恢复“${kind.label}”自动跟随封面"
+                        } else {
+                                "当前已处于自动跟随封面模式"
+                        }
+                        _uiState.update { it.copy(homeCovers = updated, statusText = msg) }
+                        refreshTempCacheSize()
                 }
-                _uiState.update { it.copy(homeCovers = updated, statusText = msg) }
-                refreshTempCacheSize()
         }
 
         /* ---------- 歌曲封面与同步歌词 ---------- */
@@ -2098,33 +2722,30 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         fun setSleepTimerMinutes(minutes: Int) {
                 sleepJob?.cancel()
                 sleepJob = null
+                if (minutes == -1) {
+                        PlaybackRuntime.requestSleepTimer(0, stopAfterCurrent = true)
+                        _uiState.update {
+                                it.copy(
+                                        sleepRemainingSec = 0,
+                                        sleepSelectedMinutes = -1,
+                                        statusText = "已设置：播完当前曲目后自动停止",
+                                )
+                        }
+                        return
+                }
                 if (minutes <= 0) {
+                        PlaybackRuntime.requestSleepTimer(0, stopAfterCurrent = false)
                         clearSleepTimer("已关闭定时停止")
                         return
                 }
-                val totalSec = minutes * 60
+                PlaybackRuntime.requestSleepTimer(minutes, stopAfterCurrent = false)
                 _uiState.update {
                         it.copy(
-                                sleepRemainingSec = totalSec,
+                                sleepRemainingSec = minutes * 60,
                                 sleepSelectedMinutes = minutes,
-                                statusText = "已设置 ${minutes} 分钟后自动暂停",
+                                statusText = "已设置 ${minutes} 分钟后自动暂停（后台服务常驻）",
                         )
                 }
-                sleepJob = viewModelScope.launch { runSleepCountdown(totalSec) }
-        }
-
-        private suspend fun runSleepCountdown(totalSec: Int) {
-                var left = totalSec
-                while (left > 0 && sleepJob?.isActive == true) {
-                        delay(1000L)
-                        left--
-                        _uiState.update { it.copy(sleepRemainingSec = left) }
-                }
-                if (sleepJob?.isActive != true) {
-                        return
-                }
-                controller?.pause()
-                clearSleepTimer("定时停止已触发，已暂停播放")
         }
 
         private fun clearSleepTimer(status: String) {
@@ -2669,6 +3290,8 @@ class LumiViewModel(app: Application) : AndroidViewModel(app) {
         override fun onCleared() {
                 flushListeningStats()
                 persistPlaybackCheckpoint()
+                PlaybackRuntime.onSleepTick = null
+                backupManager.cancelActiveDownload()
                 lanSync.stopServer()
                 importer.cancelActive()
                 importJob?.cancel()

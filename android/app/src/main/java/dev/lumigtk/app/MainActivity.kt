@@ -87,6 +87,10 @@ class MainActivity : ComponentActivity() {
                 ActivityResultContracts.OpenDocument(),
         ) { uri -> uri?.let(vm::importLocalAudio) }
 
+        private val pickFolderLauncher = registerForActivityResult(
+                ActivityResultContracts.OpenDocumentTree(),
+        ) { uri -> uri?.let(vm::importLocalFolder) }
+
         private val pickLyricsLauncher = registerForActivityResult(
                 ActivityResultContracts.OpenDocument(),
         ) { uri ->
@@ -176,6 +180,13 @@ class MainActivity : ComponentActivity() {
                                         installVerifiedUpdateApk(apkPath)
                                 }
                         }
+                        LaunchedEffect(state.generatedPosterPath) {
+                                val posterPath = state.generatedPosterPath
+                                if (posterPath.isNotEmpty()) {
+                                        vm.clearGeneratedPosterSignal()
+                                        sharePosterFile(posterPath)
+                                }
+                        }
                         LumiAppScreen(
                                 state = state,
                                 onReadClipboard = ::readClipboardText,
@@ -183,6 +194,7 @@ class MainActivity : ComponentActivity() {
                                 onConsumePendingShare = vm::clearPendingShareText,
                                 onCancelImport = vm::cancelImport,
                                 onPickLocalAudio = ::launchAudioPicker,
+                                onPickLocalFolder = { pickFolderLauncher.launch(null) },
                                 onPickWallpaper = ::launchWallpaperPicker,
                                 onCropWallpaper = {
                                         vm.stageCropFromExistingFile(
@@ -257,12 +269,32 @@ class MainActivity : ComponentActivity() {
                                 onSetTrackTags = vm::setTrackTags,
                                 onTrimTrack = vm::trimTrackLossless,
                                 onReplayGainChange = vm::setReplayGain,
+                                onEqEnabledChange = vm::setEqEnabled,
+                                onEqPresetSelect = vm::selectEqPreset,
                                 onAudioReactiveChange = vm::setAudioReactive,
                                 onCrossfadeMsChange = vm::setCrossfadeMs,
                                 onFloatingLyricBarChange = ::handleFloatingLyricToggle,
                                 onFloatingLyricLockedChange = vm::setFloatingLyricLocked,
                                 onLoadStats = vm::loadListeningStats,
                                 onDismissStats = vm::dismissListeningStats,
+                                onExportLyricsPoster = vm::exportLyricsPoster,
+                                onExportStatsPoster = vm::exportStatsPoster,
+                                onSetAbA = vm::setAbPointA,
+                                onSetAbB = vm::setAbPointB,
+                                onTrimAb = vm::trimAbRange,
+                                onCycleSmartFilter = vm::cycleSmartFilter,
+                                onToggleMultiSelect = vm::toggleMultiSelectMode,
+                                onToggleSelectTrack = vm::toggleSelectTrack,
+                                onToggleSelectAllVisible = { list ->
+                                        vm.toggleSelectAllVisible(list.map { it.path })
+                                },
+                                onBatchAddToPlaylist = vm::batchAddSelectedToPlaylist,
+                                onBatchSetTags = vm::batchSetSelectedTags,
+                                onBatchFetchLyrics = vm::batchFetchLyricsForSelected,
+                                onBatchDelete = vm::batchDeleteSelected,
+                                onReadCurrentRawLrc = vm::readCurrentRawLrc,
+                                onSaveCurrentRawLrc = vm::saveCurrentRawLrc,
+                                onDiscoverLanPeers = vm::discoverLanPeers,
                                 onToggleLanSyncServer = vm::toggleLanSyncServer,
                                 onPullFromLanPeer = vm::pullFromLanPeer,
                                 onExportBackupMeta = {
@@ -574,6 +606,37 @@ class MainActivity : ComponentActivity() {
                         "已复制目录路径：$path",
                         Toast.LENGTH_LONG,
                 ).show()
+        }
+
+        private fun sharePosterFile(posterPath: String) {
+                val posterDir = File(cacheDir, "posters")
+                val file = File(posterPath)
+                if (!file.isFile || !SafeFileOps.isWithinDir(posterDir, file)) {
+                        vm.setStatus("海报文件不存在或路径非法")
+                        return
+                }
+                val uri = runCatching {
+                        FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                file,
+                        )
+                }.getOrNull()
+                if (uri == null) {
+                        vm.setStatus("无法生成海报分享链接")
+                        return
+                }
+                val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/png"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val ok = runCatching {
+                        startActivity(Intent.createChooser(send, "分享 M3 莫奈海报"))
+                }.isSuccess
+                if (!ok) {
+                        vm.setStatus("未找到可用的图片分享应用")
+                }
         }
 
         private fun shareTrackFile(track: TrackItem) {

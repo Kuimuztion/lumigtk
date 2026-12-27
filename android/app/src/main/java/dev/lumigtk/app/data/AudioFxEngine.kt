@@ -21,6 +21,7 @@ import kotlin.math.sqrt
  */
 class AudioFxEngine(private val context: Context) {
         private val lock = Any()
+        private var gainCache: MutableMap<String, Float>? = null
         @Volatile
         private var activeTrackName: String = ""
         @Volatile
@@ -40,11 +41,46 @@ class AudioFxEngine(private val context: Context) {
                 return File(envelopesDir(), name)
         }
 
+        private fun ensureGainCacheLocked(): MutableMap<String, Float> {
+                val existing = gainCache
+                if (existing != null) return existing
+                val loaded = loadGainMapLocked()
+                gainCache = loaded
+                return loaded
+        }
+
+        fun reloadCache() {
+                synchronized(lock) {
+                        gainCache = null
+                }
+        }
+
         fun getGainDb(trackFileName: String): Float? {
                 if (trackFileName.isEmpty()) return null
                 synchronized(lock) {
-                        return loadGainMapLocked()[trackFileName]
+                        return ensureGainCacheLocked()[trackFileName]
                 }
+        }
+
+        /**
+         * 将当前活跃 10Hz 包络重采样为固定条数波形柱 [0f, 1f]，供波形进度条零开销渲染。
+         */
+        fun sampleWaveform(barCount: Int): List<Float> {
+                val env = activeEnvelope ?: return emptyList()
+                if (env.isEmpty() || barCount <= 0) return emptyList()
+                val out = ArrayList<Float>(barCount)
+                val n = env.size
+                for (i in 0 until barCount) {
+                        val s0 = ((i.toLong() * n) / barCount).toInt().coerceIn(0, n - 1)
+                        val s1 = (((i + 1L) * n) / barCount).toInt().coerceIn(s0 + 1, n)
+                        var peak = 0
+                        for (k in s0 until s1) {
+                                val v = env[k].toInt() and 0xFF
+                                if (v > peak) peak = v
+                        }
+                        out.add(peak / 255f)
+                }
+                return out
         }
 
         fun loadEnvelope(trackFileName: String): Boolean {
@@ -113,7 +149,7 @@ class AudioFxEngine(private val context: Context) {
                         decodeAndMeasure(File(audioPath), envFile)
                 }.getOrNull() ?: return null
                 synchronized(lock) {
-                        val map = loadGainMapLocked()
+                        val map = ensureGainCacheLocked()
                         map[trackFileName] = result
                         saveGainMapLocked(map)
                 }
@@ -198,36 +234,100 @@ class AudioFxEngine(private val context: Context) {
                                                         outEos = true
                                                 }
                                                 val obuf = dec.getOutputBuffer(outIdx)
-                                                if (obuf != null && info.size > 0 &&
-                                                        pcmEnc == AudioFormat.ENCODING_PCM_16BIT
-                                                ) {
+                                                if (obuf != null && info.size > 0) {
                                                         obuf.position(info.offset)
                                                         obuf.limit(info.offset + info.size)
-                                                        val sbuf = obuf.slice()
+                                                        val slice = obuf.slice()
                                                                 .order(ByteOrder.LITTLE_ENDIAN)
-                                                                .asShortBuffer()
-                                                        // 步长 4 降采样加速 4x，精准保留响度与能量包络
-                                                        val lim = sbuf.remaining()
-                                                        var i = 0
-                                                        while (i < lim) {
-                                                                val v = sbuf.get(i) / 32768.0
-                                                                val sq = v * v
-                                                                binSq += sq
-                                                                totalSq += sq
-                                                                binCnt += 4
-                                                                totalN += 1L
-                                                                if (binCnt >= samplesPerBin) {
-                                                                        val rms = sqrt(
-                                                                                binSq / (binCnt / 4.0).coerceAtLeast(1.0),
-                                                                        ).toFloat()
-                                                                        if (rms > peakRms) peakRms = rms
-                                                                        if (rmsList.size < MAX_ENV_SAMPLES) {
-                                                                                rmsList.add(rms)
+                                                        val step = 4
+                                                        when (pcmEnc) {
+                                                                AudioFormat.ENCODING_PCM_16BIT -> {
+                                                                        val sbuf = slice.asShortBuffer()
+                                                                        val lim = sbuf.remaining()
+                                                                        var i = 0
+                                                                        while (i < lim) {
+                                                                                val v = sbuf.get(i) / 32768.0
+                                                                                val sq = v * v
+                                                                                binSq += sq
+                                                                                totalSq += sq
+                                                                                binCnt += step
+                                                                                totalN += 1L
+                                                                                if (binCnt >= samplesPerBin) {
+                                                                                        val rms = sqrt(binSq / (binCnt / 4.0).coerceAtLeast(1.0)).toFloat()
+                                                                                        if (rms > peakRms) peakRms = rms
+                                                                                        if (rmsList.size < MAX_ENV_SAMPLES) rmsList.add(rms)
+                                                                                        binSq = 0.0
+                                                                                        binCnt = 0
+                                                                                }
+                                                                                i += step
                                                                         }
-                                                                        binSq = 0.0
-                                                                        binCnt = 0
                                                                 }
-                                                                i += 4
+                                                                AudioFormat.ENCODING_PCM_FLOAT -> {
+                                                                        val fbuf = slice.asFloatBuffer()
+                                                                        val lim = fbuf.remaining()
+                                                                        var i = 0
+                                                                        while (i < lim) {
+                                                                                val v = fbuf.get(i).toDouble().coerceIn(-1.0, 1.0)
+                                                                                val sq = v * v
+                                                                                binSq += sq
+                                                                                totalSq += sq
+                                                                                binCnt += step
+                                                                                totalN += 1L
+                                                                                if (binCnt >= samplesPerBin) {
+                                                                                        val rms = sqrt(binSq / (binCnt / 4.0).coerceAtLeast(1.0)).toFloat()
+                                                                                        if (rms > peakRms) peakRms = rms
+                                                                                        if (rmsList.size < MAX_ENV_SAMPLES) rmsList.add(rms)
+                                                                                        binSq = 0.0
+                                                                                        binCnt = 0
+                                                                                }
+                                                                                i += step
+                                                                        }
+                                                                }
+                                                                AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                                                                        val lim = slice.remaining()
+                                                                        var pos = 0
+                                                                        while (pos + 2 < lim) {
+                                                                                val b0 = slice.get(pos).toInt() and 0xFF
+                                                                                val b1 = slice.get(pos + 1).toInt() and 0xFF
+                                                                                val b2 = slice.get(pos + 2).toInt()
+                                                                                val s24 = (b2 shl 16) or (b1 shl 8) or b0
+                                                                                val v = s24 / 8388608.0
+                                                                                val sq = v * v
+                                                                                binSq += sq
+                                                                                totalSq += sq
+                                                                                binCnt += step
+                                                                                totalN += 1L
+                                                                                if (binCnt >= samplesPerBin) {
+                                                                                        val rms = sqrt(binSq / (binCnt / 4.0).coerceAtLeast(1.0)).toFloat()
+                                                                                        if (rms > peakRms) peakRms = rms
+                                                                                        if (rmsList.size < MAX_ENV_SAMPLES) rmsList.add(rms)
+                                                                                        binSq = 0.0
+                                                                                        binCnt = 0
+                                                                                }
+                                                                                pos += 3 * step
+                                                                        }
+                                                                }
+                                                                AudioFormat.ENCODING_PCM_32BIT -> {
+                                                                        val ibuf = slice.asIntBuffer()
+                                                                        val lim = ibuf.remaining()
+                                                                        var i = 0
+                                                                        while (i < lim) {
+                                                                                val v = ibuf.get(i) / 2147483648.0
+                                                                                val sq = v * v
+                                                                                binSq += sq
+                                                                                totalSq += sq
+                                                                                binCnt += step
+                                                                                totalN += 1L
+                                                                                if (binCnt >= samplesPerBin) {
+                                                                                        val rms = sqrt(binSq / (binCnt / 4.0).coerceAtLeast(1.0)).toFloat()
+                                                                                        if (rms > peakRms) peakRms = rms
+                                                                                        if (rmsList.size < MAX_ENV_SAMPLES) rmsList.add(rms)
+                                                                                        binSq = 0.0
+                                                                                        binCnt = 0
+                                                                                }
+                                                                                i += step
+                                                                        }
+                                                                }
                                                         }
                                                 }
                                                 dec.releaseOutputBuffer(outIdx, false)
@@ -351,7 +451,7 @@ class AudioFxEngine(private val context: Context) {
                         mx.release()
                         muxer = null
                         extractor.release()
-                        if (written <= 0 || !tmp.isFile || tmp.length() == 0L) {
+                        if (written <= 0 || !tmp.isFile || tmp.length() < 1024L) {
                                 tmp.delete()
                                 return Result.failure(IllegalStateException("裁剪区间无有效音频数据"))
                         }
@@ -375,7 +475,7 @@ class AudioFxEngine(private val context: Context) {
                 if (oldFileName.isEmpty() || newFileName.isEmpty()) return
                 envelopeFileFor(oldFileName).delete()
                 synchronized(lock) {
-                        val map = loadGainMapLocked()
+                        val map = ensureGainCacheLocked()
                         val v = map.remove(oldFileName)
                         if (v != null) {
                                 map[newFileName] = v
@@ -392,7 +492,7 @@ class AudioFxEngine(private val context: Context) {
                                 activeTrackName = ""
                                 activeEnvelope = null
                         }
-                        val map = loadGainMapLocked()
+                        val map = ensureGainCacheLocked()
                         if (map.remove(trackFileName) != null) {
                                 saveGainMapLocked(map)
                         }

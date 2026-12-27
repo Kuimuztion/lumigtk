@@ -126,7 +126,6 @@ fun PolarWavyCoverRing(
         val coverFile = remember(coverPath) {
                 coverPath.takeIf { it.isNotEmpty() }
                         ?.let(::File)
-                        ?.takeIf { it.isFile }
         }
 
         Box(

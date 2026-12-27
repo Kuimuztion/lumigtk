@@ -17,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -106,12 +107,14 @@ import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import dev.lumigtk.app.data.LyricsManager
 import dev.lumigtk.app.data.PlaylistStore
+import dev.lumigtk.app.data.TrackStatRecord
 import dev.lumigtk.app.model.AppPage
 import dev.lumigtk.app.model.CropTarget
 import dev.lumigtk.app.model.HomeCardKind
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.PlaylistItem
 import dev.lumigtk.app.model.RgbColor
+import dev.lumigtk.app.model.SmartPlaylistFilter
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.LumiUiState
 import dev.lumigtk.app.theme.MonetEngine
@@ -133,6 +136,7 @@ fun LumiAppScreen(
         onConsumePendingShare: () -> Unit,
         onCancelImport: () -> Unit,
         onPickLocalAudio: () -> Unit,
+        onPickLocalFolder: () -> Unit,
         onPickWallpaper: () -> Unit,
         onCropWallpaper: () -> Unit,
         onClearWallpaper: () -> Unit,
@@ -202,12 +206,30 @@ fun LumiAppScreen(
         onSetTrackTags: (TrackItem, String) -> Unit,
         onTrimTrack: (TrackItem, Double, Double) -> Unit,
         onReplayGainChange: (Boolean) -> Unit,
+        onEqEnabledChange: (Boolean) -> Unit,
+        onEqPresetSelect: (Int) -> Unit,
         onAudioReactiveChange: (Boolean) -> Unit,
         onCrossfadeMsChange: (Int) -> Unit,
         onFloatingLyricBarChange: (Boolean) -> Unit,
         onFloatingLyricLockedChange: (Boolean) -> Unit,
         onLoadStats: () -> Unit,
         onDismissStats: () -> Unit,
+        onExportLyricsPoster: (MonetPalette) -> Unit,
+        onExportStatsPoster: (MonetPalette) -> Unit,
+        onSetAbA: () -> Unit,
+        onSetAbB: () -> Unit,
+        onTrimAb: () -> Unit,
+        onCycleSmartFilter: () -> Unit,
+        onToggleMultiSelect: () -> Unit,
+        onToggleSelectTrack: (String) -> Unit,
+        onToggleSelectAllVisible: (List<TrackItem>) -> Unit,
+        onBatchAddToPlaylist: (String) -> Unit,
+        onBatchSetTags: (String) -> Unit,
+        onBatchFetchLyrics: () -> Unit,
+        onBatchDelete: () -> Unit,
+        onReadCurrentRawLrc: ((String) -> Unit) -> Unit,
+        onSaveCurrentRawLrc: (String) -> Unit,
+        onDiscoverLanPeers: () -> Unit,
         onToggleLanSyncServer: () -> Unit,
         onPullFromLanPeer: (String, String) -> Unit,
         onExportBackupMeta: () -> Unit,
@@ -259,6 +281,11 @@ fun LumiAppScreen(
         var trimTrackTarget by remember { mutableStateOf<TrackItem?>(null) }
         var showUpNextDialog by remember { mutableStateOf(false) }
         var showLanSyncDialog by remember { mutableStateOf(false) }
+        var showLyricsEditor by remember { mutableStateOf(false) }
+        var lyricsEditorInitial by remember { mutableStateOf("") }
+        var showBatchPlaylistDialog by remember { mutableStateOf(false) }
+        var showBatchTagsDialog by remember { mutableStateOf(false) }
+        var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
         val activePlaylist = remember(state.playlists, state.activePlaylistId) {
                 state.playlists.firstOrNull { it.id == state.activePlaylistId }
@@ -288,6 +315,14 @@ fun LumiAppScreen(
                                 onReorderLibrary = onReorderLibrary,
                                 onReorderPlaylist = onReorderPlaylist,
                                 onOpenTrackMenu = { actionTrack = it },
+                                onCycleSmartFilter = onCycleSmartFilter,
+                                onToggleMultiSelect = onToggleMultiSelect,
+                                onToggleSelectTrack = onToggleSelectTrack,
+                                onToggleSelectAllVisible = onToggleSelectAllVisible,
+                                onOpenBatchPlaylist = { showBatchPlaylistDialog = true },
+                                onOpenBatchTags = { showBatchTagsDialog = true },
+                                onBatchFetchLyrics = onBatchFetchLyrics,
+                                onOpenBatchDelete = { showBatchDeleteConfirm = true },
                                 onOpenNowPlaying = onOpenNowPlaying,
                                 onTogglePlay = onTogglePlay,
                                 onPrev = onPrev,
@@ -318,6 +353,16 @@ fun LumiAppScreen(
                                 onFetchOnlineLyrics = onFetchOnlineLyrics,
                                 onClearLyrics = onClearLyrics,
                                 onShiftLyricsOffset = onShiftLyricsOffset,
+                                onSetAbA = onSetAbA,
+                                onSetAbB = onSetAbB,
+                                onTrimAb = onTrimAb,
+                                onExportLyricsPoster = onExportLyricsPoster,
+                                onOpenLyricsEditor = {
+                                        onReadCurrentRawLrc { raw ->
+                                                lyricsEditorInitial = raw
+                                                showLyricsEditor = true
+                                        }
+                                },
                         )
                 }
 
@@ -362,6 +407,8 @@ fun LumiAppScreen(
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onReplayGainChange = onReplayGainChange,
+                                onEqEnabledChange = onEqEnabledChange,
+                                onEqPresetSelect = onEqPresetSelect,
                                 onCrossfadeMsChange = onCrossfadeMsChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
                                 onOptimizeAudioChange = onOptimizeAudioChange,
@@ -369,6 +416,10 @@ fun LumiAppScreen(
                                 onImportLocalAudio = {
                                         showSettings = false
                                         onPickLocalAudio()
+                                },
+                                onImportLocalFolder = {
+                                        showSettings = false
+                                        onPickLocalFolder()
                                 },
                                 onOpenAudioDir = onOpenAudioDir,
                                 onRefreshCacheSize = onRefreshCacheSize,
@@ -379,6 +430,10 @@ fun LumiAppScreen(
                                 onOpenStats = {
                                         showSettings = false
                                         onLoadStats()
+                                },
+                                onExportStatsPoster = {
+                                        showSettings = false
+                                        onExportStatsPoster(basePal)
                                 },
                                 onOpenLanSync = {
                                         showSettings = false
@@ -632,11 +687,72 @@ fun LumiAppScreen(
                 if (showLanSyncDialog) {
                         LanSyncDialog(
                                 serverState = state.lanSyncState,
+                                discoveredPeers = state.discoveredPeers,
                                 busy = state.lanSyncBusy,
                                 pal = basePal,
+                                onDiscoverPeers = onDiscoverLanPeers,
                                 onToggleServer = onToggleLanSyncServer,
                                 onPullFromPeer = onPullFromLanPeer,
                                 onDismiss = { showLanSyncDialog = false },
+                        )
+                }
+
+                if (showLyricsEditor) {
+                        val curTitle = state.tracks
+                                .firstOrNull { it.path == state.currentTrackPath }
+                                ?.title ?: "当前曲目"
+                        LyricsEditorDialog(
+                                trackTitle = curTitle,
+                                initialRawLrc = lyricsEditorInitial,
+                                pal = basePal,
+                                onSave = { raw ->
+                                        onSaveCurrentRawLrc(raw)
+                                        showLyricsEditor = false
+                                },
+                                onDismiss = { showLyricsEditor = false },
+                        )
+                }
+
+                if (showBatchPlaylistDialog) {
+                        BatchTextInputDialog(
+                                title = "批量加入歌单 (${state.selectedTrackPaths.size} 首)",
+                                placeholder = "输入已有或新建歌单名称",
+                                confirmLabel = "加入",
+                                pal = basePal,
+                                onConfirm = { plName ->
+                                        if (plName.isNotBlank()) {
+                                                onBatchAddToPlaylist(plName)
+                                        }
+                                        showBatchPlaylistDialog = false
+                                },
+                                onDismiss = { showBatchPlaylistDialog = false },
+                        )
+                }
+
+                if (showBatchTagsDialog) {
+                        BatchTextInputDialog(
+                                title = "批量设置标签 (${state.selectedTrackPaths.size} 首)",
+                                placeholder = "多个标签以逗号分隔，例如：纯音乐, 深夜",
+                                confirmLabel = "应用",
+                                pal = basePal,
+                                onConfirm = { rawTags ->
+                                        onBatchSetTags(rawTags)
+                                        showBatchTagsDialog = false
+                                },
+                                onDismiss = { showBatchTagsDialog = false },
+                        )
+                }
+
+                if (showBatchDeleteConfirm) {
+                        ConfirmDeleteDialog(
+                                title = "批量删除曲目",
+                                message = "确定要永久删除已选中的 ${state.selectedTrackPaths.size} 首本地曲目吗？此操作无法撤销。",
+                                pal = basePal,
+                                onConfirm = {
+                                        onBatchDelete()
+                                        showBatchDeleteConfirm = false
+                                },
+                                onDismiss = { showBatchDeleteConfirm = false },
                         )
                 }
 
@@ -684,6 +800,14 @@ private fun LumiMainScaffold(
         onReorderLibrary: (Int, Int) -> Unit,
         onReorderPlaylist: (String, Int, Int) -> Unit,
         onOpenTrackMenu: (TrackItem) -> Unit,
+        onCycleSmartFilter: () -> Unit,
+        onToggleMultiSelect: () -> Unit,
+        onToggleSelectTrack: (String) -> Unit,
+        onToggleSelectAllVisible: (List<TrackItem>) -> Unit,
+        onOpenBatchPlaylist: () -> Unit,
+        onOpenBatchTags: () -> Unit,
+        onBatchFetchLyrics: () -> Unit,
+        onOpenBatchDelete: () -> Unit,
         onOpenNowPlaying: () -> Unit,
         onTogglePlay: () -> Unit,
         onPrev: () -> Unit,
@@ -818,6 +942,14 @@ private fun LumiMainScaffold(
                                                 onPlayInScope = onPlayInScope,
                                                 onReorderLibrary = onReorderLibrary,
                                                 onOpenTrackMenu = onOpenTrackMenu,
+                                                onCycleSmartFilter = onCycleSmartFilter,
+                                                onToggleMultiSelect = onToggleMultiSelect,
+                                                onToggleSelectTrack = onToggleSelectTrack,
+                                                onToggleSelectAllVisible = onToggleSelectAllVisible,
+                                                onOpenBatchPlaylist = onOpenBatchPlaylist,
+                                                onOpenBatchTags = onOpenBatchTags,
+                                                onBatchFetchLyrics = onBatchFetchLyrics,
+                                                onOpenBatchDelete = onOpenBatchDelete,
                                         )
                                 }
                         }
@@ -1106,7 +1238,7 @@ private fun HomeEntryCoverCard(
         onOpenMenu: () -> Unit,
 ) {
         val shape = RoundedCornerShape(24.dp)
-        val hasCover = coverPath.isNotEmpty() && File(coverPath).isFile
+        val hasCover = coverPath.isNotEmpty()
 
         Box(
                 modifier = Modifier
@@ -1626,11 +1758,25 @@ private fun LibraryPage(
         onPlayInScope: (List<TrackItem>, Int) -> Unit,
         onReorderLibrary: (Int, Int) -> Unit,
         onOpenTrackMenu: (TrackItem) -> Unit,
+        onCycleSmartFilter: () -> Unit,
+        onToggleMultiSelect: () -> Unit,
+        onToggleSelectTrack: (String) -> Unit,
+        onToggleSelectAllVisible: (List<TrackItem>) -> Unit,
+        onOpenBatchPlaylist: () -> Unit,
+        onOpenBatchTags: () -> Unit,
+        onBatchFetchLyrics: () -> Unit,
+        onOpenBatchDelete: () -> Unit,
 ) {
         val searching = state.searchQuery.trim().isNotEmpty()
-        val shown = remember(state.tracks, state.searchQuery, state.trackTags) {
-                filterTracksByQueryAndTag(state.tracks, state.searchQuery, state.trackTags)
+        val smartOrdered = remember(state.tracks, state.smartFilter, state.trackStats) {
+                applySmartPlaylistFilter(state.tracks, state.smartFilter, state.trackStats)
         }
+        val shown = remember(smartOrdered, state.searchQuery, state.trackTags) {
+                filterTracksByQueryAndTag(smartOrdered, state.searchQuery, state.trackTags)
+        }
+        val allowDrag = !searching &&
+                state.smartFilter == SmartPlaylistFilter.ALL &&
+                !state.multiSelectMode
 
         Column(
                 modifier = Modifier
@@ -1645,11 +1791,110 @@ private fun LibraryPage(
                                 .padding(horizontal = 4.dp, vertical = 4.dp),
                 ) {
                         Text(
-                                text = "本地曲库 (${state.tracks.size})",
+                                text = "本地曲库 (${shown.size})",
                                 color = pal.onSurface,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                         )
+                        Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                                Surface(
+                                        onClick = onCycleSmartFilter,
+                                        shape = CircleShape,
+                                        color = if (state.smartFilter == SmartPlaylistFilter.ALL) {
+                                                pal.surfaceContainer.copy(alpha = 0.72f)
+                                        } else {
+                                                pal.secondaryContainer
+                                        },
+                                        contentColor = if (state.smartFilter == SmartPlaylistFilter.ALL) {
+                                                pal.onSurface
+                                        } else {
+                                                pal.onSecondaryContainer
+                                        },
+                                ) {
+                                        Text(
+                                                text = state.smartFilter.label,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(
+                                                        horizontal = 12.dp,
+                                                        vertical = 6.dp,
+                                                ),
+                                        )
+                                }
+                                Surface(
+                                        onClick = onToggleMultiSelect,
+                                        shape = CircleShape,
+                                        color = if (state.multiSelectMode) {
+                                                pal.primary
+                                        } else {
+                                                pal.surfaceContainer.copy(alpha = 0.72f)
+                                        },
+                                        contentColor = if (state.multiSelectMode) {
+                                                pal.onPrimary
+                                        } else {
+                                                pal.onSurface
+                                        },
+                                ) {
+                                        Text(
+                                                text = if (state.multiSelectMode) "完成" else "多选",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                modifier = Modifier.padding(
+                                                        horizontal = 12.dp,
+                                                        vertical = 6.dp,
+                                                ),
+                                        )
+                                }
+                        }
+                }
+                if (state.multiSelectMode) {
+                        val hasSel = state.selectedTrackPaths.isNotEmpty()
+                        Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(vertical = 4.dp),
+                        ) {
+                                BatchActionPill(
+                                        label = "全选 (${state.selectedTrackPaths.size}/${shown.size})",
+                                        enabled = shown.isNotEmpty(),
+                                        bg = pal.secondaryContainer,
+                                        fg = pal.onSecondaryContainer,
+                                        onClick = { onToggleSelectAllVisible(shown) },
+                                )
+                                BatchActionPill(
+                                        label = "+歌单",
+                                        enabled = hasSel,
+                                        bg = pal.surfaceContainer,
+                                        fg = pal.onSurface,
+                                        onClick = onOpenBatchPlaylist,
+                                )
+                                BatchActionPill(
+                                        label = "+标签",
+                                        enabled = hasSel,
+                                        bg = pal.surfaceContainer,
+                                        fg = pal.onSurface,
+                                        onClick = onOpenBatchTags,
+                                )
+                                BatchActionPill(
+                                        label = "匹词",
+                                        enabled = hasSel,
+                                        bg = pal.surfaceContainer,
+                                        fg = pal.onSurface,
+                                        onClick = onBatchFetchLyrics,
+                                )
+                                BatchActionPill(
+                                        label = "删除",
+                                        enabled = hasSel,
+                                        bg = pal.error.copy(alpha = 0.18f),
+                                        fg = pal.error,
+                                        onClick = onOpenBatchDelete,
+                                )
+                        }
                 }
                 CompactSearchBar(
                         query = state.searchQuery,
@@ -1661,9 +1906,12 @@ private fun LibraryPage(
                         tracks = shown,
                         trackCovers = state.trackCovers,
                         currentPath = state.currentTrackPath,
-                        emptyText = "曲库为空：复制 B 站 / 抖音 / 快手链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
+                        emptyText = "曲库为空：复制 B 站 / 抖音 / 快手 / YouTube / TikTok 链接后点击右上角“导入”，或在对应 App 中直接分享到 LumiGTK",
                         pal = pal,
-                        allowDragReorder = !searching,
+                        allowDragReorder = allowDrag,
+                        multiSelectMode = state.multiSelectMode,
+                        selectedPaths = state.selectedTrackPaths,
+                        onToggleSelect = onToggleSelectTrack,
                         onPlayTrackAt = { idx -> onPlayInScope(shown, idx) },
                         onReorderTracks = onReorderLibrary,
                         onOpenTrackMenu = onOpenTrackMenu,
@@ -1671,6 +1919,49 @@ private fun LibraryPage(
                                 .weight(1f)
                                 .fillMaxWidth(),
                 )
+        }
+}
+
+@Composable
+private fun BatchActionPill(
+        label: String,
+        enabled: Boolean,
+        bg: Color,
+        fg: Color,
+        onClick: () -> Unit,
+) {
+        Surface(
+                onClick = onClick,
+                enabled = enabled,
+                shape = CircleShape,
+                color = if (enabled) bg else bg.copy(alpha = 0.4f),
+                contentColor = if (enabled) fg else fg.copy(alpha = 0.45f),
+        ) {
+                Text(
+                        text = label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+        }
+}
+
+private fun applySmartPlaylistFilter(
+        tracks: List<TrackItem>,
+        filter: SmartPlaylistFilter,
+        stats: Map<String, TrackStatRecord>,
+): List<TrackItem> {
+        return when (filter) {
+                SmartPlaylistFilter.ALL -> tracks
+                SmartPlaylistFilter.MOST_PLAYED -> tracks
+                        .filter { (stats[File(it.path).name]?.playCount ?: 0) > 0 }
+                        .sortedByDescending { stats[File(it.path).name]?.playCount ?: 0 }
+                SmartPlaylistFilter.RECENTLY_PLAYED -> tracks
+                        .filter { (stats[File(it.path).name]?.lastPlayedEpoch ?: 0L) > 0L }
+                        .sortedByDescending { stats[File(it.path).name]?.lastPlayedEpoch ?: 0L }
+                SmartPlaylistFilter.RECENTLY_ADDED -> tracks.asReversed()
+                SmartPlaylistFilter.NEVER_PLAYED -> tracks
+                        .filter { (stats[File(it.path).name]?.playCount ?: 0) == 0 }
         }
 }
 
@@ -1767,6 +2058,9 @@ private fun FramelessTrackList(
         emptyText: String,
         pal: MonetPalette,
         allowDragReorder: Boolean,
+        multiSelectMode: Boolean = false,
+        selectedPaths: Set<String> = emptySet(),
+        onToggleSelect: (String) -> Unit = {},
         onPlayTrackAt: (Int) -> Unit,
         onReorderTracks: (Int, Int) -> Unit,
         onOpenTrackMenu: (TrackItem) -> Unit,
@@ -1819,16 +2113,31 @@ private fun FramelessTrackList(
                 ) { idx, track ->
                         val isDragged = draggedKey == track.path
                         val cov = trackCovers[File(track.path).name].orEmpty()
+                        val isSelected = multiSelectMode && track.path in selectedPaths
                         TrackRow(
                                 track = track,
                                 coverPath = cov,
                                 active = track.path == currentPath,
+                                multiSelectMode = multiSelectMode,
+                                selected = isSelected,
                                 isDragged = isDragged,
                                 dragOffsetY = if (isDragged) dragDeltaY else 0f,
-                                allowDragReorder = allowDragReorder,
+                                allowDragReorder = allowDragReorder && !multiSelectMode,
                                 pal = pal,
-                                onClick = { onPlayTrackAt(idx) },
-                                onMenu = { onOpenTrackMenu(track) },
+                                onClick = {
+                                        if (multiSelectMode) {
+                                                onToggleSelect(track.path)
+                                        } else {
+                                                onPlayTrackAt(idx)
+                                        }
+                                },
+                                onMenu = {
+                                        if (multiSelectMode) {
+                                                onToggleSelect(track.path)
+                                        } else {
+                                                onOpenTrackMenu(track)
+                                        }
+                                },
                                 onDragStart = {
                                         haptic.performHapticFeedback(
                                                 HapticFeedbackType.LongPress,
@@ -1857,6 +2166,8 @@ private fun TrackRow(
         track: TrackItem,
         coverPath: String,
         active: Boolean,
+        multiSelectMode: Boolean = false,
+        selected: Boolean = false,
         isDragged: Boolean,
         dragOffsetY: Float,
         allowDragReorder: Boolean,
@@ -1870,10 +2181,15 @@ private fun TrackRow(
 ) {
         val bg = when {
                 isDragged -> pal.surfaceHigh.copy(alpha = 0.92f)
+                selected -> pal.primaryContainer.copy(alpha = 0.72f)
                 active -> pal.secondaryContainer.copy(alpha = 0.78f)
                 else -> Color.Transparent
         }
-        val fg = if (active && !isDragged) pal.onSecondaryContainer else pal.onSurface
+        val fg = when {
+                selected -> pal.onPrimaryContainer
+                active && !isDragged -> pal.onSecondaryContainer
+                else -> pal.onSurface
+        }
         val dragBorder = if (isDragged) {
                 Modifier.border(1.5.dp, pal.primary, CircleShape)
         } else {
@@ -1898,6 +2214,31 @@ private fun TrackRow(
                         .combinedClickable(onClick = onClick, onLongClick = onMenu)
                         .padding(start = 8.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
         ) {
+                if (multiSelectMode) {
+                        Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                                if (selected) pal.primary else Color.Transparent,
+                                        )
+                                        .border(
+                                                1.5.dp,
+                                                if (selected) pal.primary else pal.outlineVariant,
+                                                CircleShape,
+                                        ),
+                        ) {
+                                if (selected) {
+                                        Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "已选中",
+                                                tint = pal.onPrimary,
+                                                modifier = Modifier.size(14.dp),
+                                        )
+                                }
+                        }
+                }
                 CircleCoverAvatar(
                         coverPath = coverPath,
                         size = 38.dp,
@@ -1954,7 +2295,7 @@ private fun CircleCoverAvatar(
                         .background(pal.primaryContainer.copy(alpha = 0.85f))
                         .then(clickableMod),
         ) {
-                if (coverPath.isNotEmpty() && File(coverPath).isFile) {
+                if (coverPath.isNotEmpty()) {
                         AsyncImage(
                                 model = File(coverPath),
                                 contentDescription = null,
@@ -2133,12 +2474,34 @@ private fun FramelessBottomPlayer(
                         )
                 }
 
+                val waveArr = remember(state.waveformBars) {
+                        if (state.waveformBars.isNotEmpty()) {
+                                state.waveformBars.toFloatArray()
+                        } else {
+                                null
+                        }
+                }
+                val abAF = if (dur > 0L && state.abAMs >= 0L) {
+                        (state.abAMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                } else {
+                        -1f
+                }
+                val abBF = if (dur > 0L && state.abBMs > state.abAMs) {
+                        (state.abBMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+                } else {
+                        -1f
+                }
+
                 WavyScrubber(
                         fraction = frac,
                         isPlaying = state.isPlaying && !state.nowPlayingOpen,
                         enabled = curTrack != null && dur > 0L,
                         activeColor = pal.primary,
                         inactiveColor = pal.onSurface.copy(alpha = 0.22f),
+                        waveformBars = waveArr,
+                        abAFraction = abAF,
+                        abBFraction = abBF,
+                        abAccentColor = pal.tertiary,
                         onDragStart = { onSeekMute(true) },
                         onDragFraction = { dragPreviewFrac = it },
                         onSeekCommit = { f ->

@@ -148,4 +148,10 @@ void win_player_set_gain_linear(float gain);
  */
 void win_player_set_fade_factor(float factor);
 
+/*
+ * win_player_set_eq - 设置原生 5 段参数均衡器开关与频段增益 [-12, +12] dB
+ * 频段中心频率：60Hz / 230Hz / 910Hz / 3.6kHz / 14kHz。
+ */
+void win_player_set_eq(bool enabled, const int bands_db[5]);
+
 #endif /* LUMIGTK_WIN_PLAYER_H */

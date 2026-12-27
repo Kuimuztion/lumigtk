@@ -49,6 +49,23 @@ static int normalize_bitrate(int kbps)
 	return 128;
 }
 
+void settings_eq_preset_gains(int preset, int out_bands[5])
+{
+	static const int presets[6][5] = {
+		{  0,  0,  0,  0,  0 },	/* 原声 */
+		{  2,  1,  0,  2,  3 },	/* 流行 */
+		{ -2,  1,  4,  3,  0 },	/* 人声 */
+		{  6,  4,  0, -1,  1 },	/* 重低音 */
+		{  3,  1,  2,  4,  4 },	/* ACG */
+		{ -3,  0,  2,  1, -4 },	/* 深夜 */
+	};
+	int idx = (preset >= 0 && preset < 6) ? preset : 0;
+	int i;
+
+	for (i = 0; i < 5; ++i)
+		out_bands[i] = presets[idx][i];
+}
+
 void settings_load(struct app_settings *s)
 {
 	GKeyFile *kf = g_key_file_new();
@@ -72,6 +89,9 @@ void settings_load(struct app_settings *s)
 	s->wavy_ring_enabled = true;
 	s->remember_playback = true;
 	s->replay_gain = true;
+	s->eq_enabled = false;
+	s->eq_preset = 0;
+	settings_eq_preset_gains(0, s->eq_bands);
 	s->audio_reactive = true;
 	s->crossfade_ms = 600;
 	s->desktop_lyrics = false;
@@ -156,6 +176,33 @@ void settings_load(struct app_settings *s)
 		if (g_key_file_has_key(kf, "player", "replay_gain", NULL))
 			s->replay_gain = g_key_file_get_boolean(
 				kf, "player", "replay_gain", NULL);
+		if (g_key_file_has_key(kf, "player", "eq_enabled", NULL))
+			s->eq_enabled = g_key_file_get_boolean(
+				kf, "player", "eq_enabled", NULL);
+		if (g_key_file_has_key(kf, "player", "eq_preset", NULL)) {
+			int ep = g_key_file_get_integer(
+				kf, "player", "eq_preset", NULL);
+
+			if (ep < 0 || ep > 5)
+				ep = 0;
+			s->eq_preset = ep;
+			settings_eq_preset_gains(ep, s->eq_bands);
+		}
+		for (i = 0; i < 5; ++i) {
+			char ek[16];
+
+			g_snprintf(ek, sizeof(ek), "eq_band%d", i);
+			if (g_key_file_has_key(kf, "player", ek, NULL)) {
+				int v = g_key_file_get_integer(
+					kf, "player", ek, NULL);
+
+				if (v < -12)
+					v = -12;
+				if (v > 12)
+					v = 12;
+				s->eq_bands[i] = v;
+			}
+		}
 		if (g_key_file_has_key(kf, "player", "crossfade_ms", NULL)) {
 			int cf = g_key_file_get_integer(
 				kf, "player", "crossfade_ms", NULL);
@@ -233,6 +280,14 @@ void settings_save(const struct app_settings *s)
 	g_key_file_set_boolean(kf, "player", "remember_playback",
 			       s->remember_playback);
 	g_key_file_set_boolean(kf, "player", "replay_gain", s->replay_gain);
+	g_key_file_set_boolean(kf, "player", "eq_enabled", s->eq_enabled);
+	g_key_file_set_integer(kf, "player", "eq_preset", s->eq_preset);
+	for (i = 0; i < 5; ++i) {
+		char ek[16];
+
+		g_snprintf(ek, sizeof(ek), "eq_band%d", i);
+		g_key_file_set_integer(kf, "player", ek, s->eq_bands[i]);
+	}
 	g_key_file_set_integer(kf, "player", "crossfade_ms", s->crossfade_ms);
 	if (s->last_track && *s->last_track)
 		g_key_file_set_string(kf, "player", "last_track",

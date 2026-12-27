@@ -196,5 +196,12 @@ void float_lyrics_shutdown(void)
 		gtk_window_destroy(GTK_WINDOW(flrc_win));
 		flrc_win = NULL;
 	}
-	g_clear_object(&flrc_css);
+	if (flrc_css) {
+		GdkDisplay *disp = gdk_display_get_default();
+
+		if (disp)
+			gtk_style_context_remove_provider_for_display(
+				disp, GTK_STYLE_PROVIDER(flrc_css));
+		g_clear_object(&flrc_css);
+	}
 }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import dev.lumigtk.app.importer.VideoImporter
 import dev.lumigtk.app.model.LyricLine
+import dev.lumigtk.app.model.LyricWord
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -254,6 +255,21 @@ class LyricsManager(private val context: Context) {
                         }
                 }
                 return if (writeLrcAtomic(dst, sb.toString())) newOff else null
+        }
+
+        fun readRawLrc(audioPath: String, trackFileName: String): String {
+                val f = resolveReadableLrc(audioPath, trackFileName) ?: return ""
+                return runCatching {
+                        f.inputStream().use {
+                                SafeFileOps.readTextBounded(it, SafeFileOps.MAX_TEXT_BYTES)
+                                        .orEmpty()
+                        }
+                }.getOrDefault("")
+        }
+
+        fun saveRawLrc(trackFileName: String, rawLrc: String): Boolean {
+                val dst = managedLrcFile(trackFileName) ?: return false
+                return writeLrcAtomic(dst, rawLrc)
         }
 
         private fun resolveReadableLrc(audioPath: String, trackFileName: String): File? {
@@ -893,7 +909,67 @@ class LyricsManager(private val context: Context) {
 
         companion object {
                 private val LRC_TAG = Regex("\\[(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]")
+                private val ELRC_WORD_TAG = Regex("<(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?>")
                 private val OFFSET_TAG = Regex("^\\[offset:\\s*([+-]?\\d+)\\s*\\]", RegexOption.IGNORE_CASE)
+
+                private fun stripElrcWords(raw: String, offsetMs: Long): Pair<String, List<LyricWord>> {
+                        if (!raw.contains('<')) return Pair(raw, emptyList())
+                        val sb = StringBuilder(raw.length)
+                        val words = ArrayList<LyricWord>()
+                        var cursor = 0
+                        for (m in ELRC_WORD_TAG.findAll(raw)) {
+                                if (m.range.first > cursor) {
+                                        sb.append(raw, cursor, m.range.first)
+                                }
+                                val min = m.groupValues[1].toLongOrNull()
+                                val sec = m.groupValues[2].toLongOrNull()
+                                if (min != null && sec != null &&
+                                        min in 0L..99_999L && sec in 0L..99L &&
+                                        words.size < 48
+                                ) {
+                                        val fracRaw = m.groupValues[3]
+                                        val ms = when (fracRaw.length) {
+                                                0 -> 0L
+                                                1 -> (fracRaw.toLongOrNull() ?: 0L) * 100L
+                                                2 -> (fracRaw.toLongOrNull() ?: 0L) * 10L
+                                                else -> fracRaw.take(3).toLongOrNull() ?: 0L
+                                        }
+                                        val tMs = (min * 60_000L + sec * 1000L + ms - offsetMs)
+                                                .coerceAtLeast(0L)
+                                        words.add(LyricWord(timeMs = tMs, charPos = sb.length))
+                                }
+                                cursor = m.range.last + 1
+                        }
+                        if (cursor < raw.length) {
+                                sb.append(raw, cursor, raw.length)
+                        }
+                        return Pair(sb.toString().trim(), words)
+                }
+
+                fun lineProgress(lines: List<LyricLine>, idx: Int, posMs: Long): Float {
+                        if (idx !in lines.indices) return 0f
+                        val ln = lines[idx]
+                        val nextMs = lines.getOrNull(idx + 1)?.timeMs ?: (ln.timeMs + 4000L)
+                        val endMs = if (nextMs > ln.timeMs + 100L) nextMs else (ln.timeMs + 3000L)
+                        if (posMs <= ln.timeMs) return 0f
+                        if (posMs >= endMs) return 1f
+                        if (ln.words.isNotEmpty() && ln.text.isNotEmpty()) {
+                                val tlen = ln.text.length.toFloat()
+                                for (k in ln.words.indices) {
+                                        val t0 = ln.words[k].timeMs
+                                        val t1 = ln.words.getOrNull(k + 1)?.timeMs ?: endMs
+                                        val p0 = ln.words[k].charPos
+                                        val p1 = ln.words.getOrNull(k + 1)?.charPos ?: ln.text.length
+                                        if (posMs < t0) return (p0 / tlen).coerceIn(0f, 1f)
+                                        if (posMs <= t1) {
+                                                val f = if (t1 > t0) (posMs - t0).toFloat() / (t1 - t0) else 1f
+                                                return ((p0 + (p1 - p0) * f) / tlen).coerceIn(0f, 1f)
+                                        }
+                                }
+                                return 1f
+                        }
+                        return ((posMs - ln.timeMs).toFloat() / (endMs - ln.timeMs)).coerceIn(0f, 1f)
+                }
 
                 fun parseOffsetMs(raw: String): Int {
                         val cleaned = raw.removePrefix("\uFEFF")
@@ -946,11 +1022,13 @@ class LyricsManager(private val context: Context) {
                                                 else -> fracRaw.take(3).toLongOrNull() ?: 0L
                                         }
                                         val rawMs = min * 60_000L + sec * 1000L + ms
+                                        val (cleanMain, words) = stripElrcWords(mainTxt, offsetMs)
                                         out.add(
                                                 LyricLine(
                                                         timeMs = (rawMs - offsetMs).coerceAtLeast(0L),
-                                                        text = mainTxt,
+                                                        text = cleanMain,
                                                         trans = inlineTrans,
+                                                        words = words,
                                                 ),
                                         )
                                 }

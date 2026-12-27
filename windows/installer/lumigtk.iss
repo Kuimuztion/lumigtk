@@ -2,7 +2,7 @@
 ; LUMIGTK Windows 10/11 标准安装程序脚本 (Inno Setup 6)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.4"
+  #define MyAppVersion "1.5.0"
 #endif
 #ifndef MyAppExe
   #define MyAppExe "..\lumigtk.exe"

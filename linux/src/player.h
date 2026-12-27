@@ -33,5 +33,6 @@ void player_set_speed(double speed);
 double player_get_speed(void);
 void player_set_gain_linear(double gain);
 void player_set_fade_factor(double factor);
+void player_set_eq(bool enabled, const int bands[5]);
 
 #endif /* LUMIGTK_PLAYER_H */

@@ -4,10 +4,12 @@
 #include <glib/gstdio.h>
 #include <gio/gio.h>
 #include <netdb.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "common.h"
 
@@ -551,6 +553,28 @@ out:
 	return ok;
 }
 
+static void child_setup_pgroup(gpointer user_data)
+{
+	(void)user_data;
+	setpgid(0, 0);
+}
+
+static void kill_proc_group(GSubprocess *proc)
+{
+	const char *id;
+
+	if (!proc)
+		return;
+	id = g_subprocess_get_identifier(proc);
+	if (id && *id) {
+		pid_t pid = (pid_t)strtol(id, NULL, 10);
+
+		if (pid > 1)
+			kill(-pid, SIGKILL);
+	}
+	g_subprocess_force_exit(proc);
+}
+
 bool run_command_cancelable(const char **argv, char **out, char **err)
 {
 	GSubprocessLauncher *launcher;
@@ -572,6 +596,8 @@ bool run_command_cancelable(const char **argv, char **out, char **err)
 	g_subprocess_launcher_setenv(launcher, "PYTHONUTF8", "1", TRUE);
 	g_subprocess_launcher_setenv(launcher, "PYTHONIOENCODING", "utf-8",
 				     TRUE);
+	g_subprocess_launcher_set_child_setup(launcher, child_setup_pgroup,
+					      NULL, NULL);
 	proc = g_subprocess_launcher_spawnv(launcher, argv, &error);
 	g_object_unref(launcher);
 	if (!proc) {
@@ -586,7 +612,7 @@ bool run_command_cancelable(const char **argv, char **out, char **err)
 	g_clear_object(&active_proc);
 	active_proc = g_object_ref(proc);
 	if (active_cancel_req)
-		g_subprocess_force_exit(proc);
+		kill_proc_group(proc);
 	g_mutex_unlock(&active_proc_lock);
 
 	if (g_subprocess_communicate_utf8(proc, NULL, NULL, &sout, &serr,
@@ -632,6 +658,8 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	g_subprocess_launcher_setenv(launcher, "PYTHONUTF8", "1", TRUE);
 	g_subprocess_launcher_setenv(launcher, "PYTHONIOENCODING", "utf-8",
 				     TRUE);
+	g_subprocess_launcher_set_child_setup(launcher, child_setup_pgroup,
+					      NULL, NULL);
 	proc = g_subprocess_launcher_spawnv(launcher, argv, &error);
 	g_object_unref(launcher);
 	if (!proc) {
@@ -645,7 +673,7 @@ bool run_streamed(const char **argv, line_fn on_line, void *data, char **tail)
 	g_clear_object(&active_proc);
 	active_proc = g_object_ref(proc);
 	if (active_cancel_req)
-		g_subprocess_force_exit(proc);
+		kill_proc_group(proc);
 	g_mutex_unlock(&active_proc_lock);
 
 	din = g_data_input_stream_new(g_subprocess_get_stdout_pipe(proc));
@@ -699,7 +727,7 @@ void run_cancel_active(void)
 	g_mutex_lock(&active_proc_lock);
 	active_cancel_req = true;
 	if (active_proc)
-		g_subprocess_force_exit(active_proc);
+		kill_proc_group(active_proc);
 	g_mutex_unlock(&active_proc_lock);
 }
 

@@ -10,6 +10,7 @@
 #include "player.h"
 
 static GstElement *playbin;
+static GstElement *eq_elem;
 static guint bus_watch_id;
 static player_eos_fn eos_fn;
 static void *eos_data;
@@ -116,10 +117,46 @@ bool player_init(player_eos_fn on_eos, void *data)
 	if (vsink)
 		g_object_set(playbin, "video-sink", vsink, NULL);
 
-	/* 尝试挂载 scaletempo 以在倍速播放时保持原声调 */
-	tempo = gst_element_factory_make("scaletempo", "tempo");
-	if (tempo)
-		g_object_set(playbin, "audio-filter", tempo, NULL);
+	/* 尝试构建 scaletempo ! equalizer-10bands 音频滤镜链（缺插件时自动降级） */
+	{
+		GstElement *eq = gst_element_factory_make(
+			"equalizer-10bands", "eq10");
+
+		tempo = gst_element_factory_make("scaletempo", "tempo");
+		if (tempo && eq) {
+			GstElement *bin = gst_bin_new("audio-fx-bin");
+			GstPad *sink_pad;
+			GstPad *src_pad;
+
+			gst_bin_add_many(GST_BIN(bin), tempo, eq, NULL);
+			if (gst_element_link(tempo, eq)) {
+				sink_pad = gst_element_get_static_pad(
+					tempo, "sink");
+				src_pad = gst_element_get_static_pad(eq, "src");
+				gst_element_add_pad(
+					bin, gst_ghost_pad_new("sink",
+							       sink_pad));
+				gst_element_add_pad(
+					bin, gst_ghost_pad_new("src", src_pad));
+				gst_object_unref(sink_pad);
+				gst_object_unref(src_pad);
+				g_object_set(playbin, "audio-filter", bin,
+					     NULL);
+				eq_elem = eq;
+			} else {
+				gst_object_unref(bin);
+				eq_elem = NULL;
+			}
+		} else if (eq) {
+			g_object_set(playbin, "audio-filter", eq, NULL);
+			eq_elem = eq;
+			if (tempo)
+				gst_object_unref(tempo);
+		} else if (tempo) {
+			g_object_set(playbin, "audio-filter", tempo, NULL);
+			eq_elem = NULL;
+		}
+	}
 
 	g_object_set(playbin, "volume", effective_volume(), NULL);
 	sync_mute();
@@ -141,6 +178,7 @@ void player_shutdown(void)
 	gst_element_set_state(playbin, GST_STATE_NULL);
 	gst_object_unref(playbin);
 	playbin = NULL;
+	eq_elem = NULL;
 	want_play = false;
 }
 
@@ -318,4 +356,40 @@ void player_set_fade_factor(double factor)
 	fade_factor = factor;
 	if (playbin)
 		g_object_set(playbin, "volume", effective_volume(), NULL);
+}
+
+void player_set_eq(bool enabled, const int bands[5])
+{
+	/* 将 5 段 (60/230/910/3600/14000 Hz) 平滑映射到 GStreamer 10 段均衡器 */
+	static const char *const props[10] = {
+		"band0", "band1", "band2", "band3", "band4",
+		"band5", "band6", "band7", "band8", "band9",
+	};
+	double g[10];
+	int i;
+
+	if (!eq_elem)
+		return;
+	if (!enabled || !bands) {
+		for (i = 0; i < 10; ++i)
+			g_object_set(eq_elem, props[i], 0.0, NULL);
+		return;
+	}
+	g[0] = (double)bands[0];
+	g[1] = (double)bands[0];
+	g[2] = (double)(bands[0] + bands[1]) * 0.5;
+	g[3] = (double)bands[1];
+	g[4] = (double)(bands[1] + bands[2]) * 0.5;
+	g[5] = (double)bands[2];
+	g[6] = (double)(bands[2] + bands[3]) * 0.5;
+	g[7] = (double)bands[3];
+	g[8] = (double)(bands[3] + bands[4]) * 0.5;
+	g[9] = (double)bands[4];
+	for (i = 0; i < 10; ++i) {
+		if (g[i] < -12.0)
+			g[i] = -12.0;
+		if (g[i] > 12.0)
+			g[i] = 12.0;
+		g_object_set(eq_elem, props[i], g[i], NULL);
+	}
 }

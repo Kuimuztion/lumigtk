@@ -17,6 +17,7 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,6 +61,13 @@ class BackupAndUpdateManager(
         private val coverStore: CoverStore,
         private val lyricsManager: LyricsManager,
 ) {
+        private val activeConns = Collections.synchronizedList(ArrayList<HttpURLConnection>())
+
+        fun cancelActiveDownload() {
+                val snap = synchronized(activeConns) { activeConns.toList() }
+                snap.forEach { conn -> runCatching { conn.disconnect() } }
+        }
+
         private fun playlistsDir(): File =
                 File(context.filesDir, "playlists").apply { mkdirs() }
 
@@ -114,14 +122,14 @@ class BackupAndUpdateManager(
                                 while (rem > 0L) {
                                         val want = minOf(rem, buf.size.toLong()).toInt()
                                         val n = fis.read(buf, 0, want)
-                                        if (n <= 0) break
+                                        if (n < 0) break
+                                        if (n == 0) continue
                                         dos.write(buf, 0, n)
                                         rem -= n.toLong()
                                 }
                         }
-                        while (rem > 0L) {
-                                dos.writeByte(0)
-                                rem--
+                        if (rem != 0L) {
+                                throw IllegalStateException("导出期间源文件发生变化，请重试")
                         }
                 }
                 dos.write(BAK_EOF)
@@ -172,14 +180,34 @@ class BackupAndUpdateManager(
                                                         rem -= want.toLong()
                                                 }
                                         }
-                                        if (!tmp.renameTo(dst)) {
-                                                tmp.copyTo(dst, overwrite = true)
+                                        val isImg = rel.startsWith("covers/") ||
+                                                rel.startsWith("playlists/")
+                                        if (isImg && !SafeFileOps.isSafeImageFile(tmp)) {
                                                 tmp.delete()
+                                        } else {
+                                                if (!tmp.renameTo(dst)) {
+                                                        tmp.copyTo(dst, overwrite = true)
+                                                        tmp.delete()
+                                                }
+                                                restored++
                                         }
-                                        restored++
                                 } catch (t: Throwable) {
                                         tmp.delete()
                                         throw t
+                                }
+                        } else if (rel == "meta/favorites.tsv" || rel == "meta/playlists.tsv") {
+                                // 兼容桌面端导出的 TSV 收藏与歌单，实现真正三端 .lumibak 互通
+                                if (dlen <= 2L * 1024L * 1024L) {
+                                        val raw = ByteArray(dlen.toInt())
+                                        dis.readFully(raw)
+                                        val text = String(raw, Charsets.UTF_8)
+                                        if (importDesktopTsvMeta(rel, text)) restored++
+                                } else {
+                                        while (rem > 0L) {
+                                                val want = minOf(rem, buf.size.toLong()).toInt()
+                                                dis.readFully(buf, 0, want)
+                                                rem -= want.toLong()
+                                        }
                                 }
                         } else {
                                 while (rem > 0L) {
@@ -196,6 +224,60 @@ class BackupAndUpdateManager(
                 return restored
         }
 
+        private fun importDesktopTsvMeta(rel: String, text: String): Boolean {
+                val pStore = PlaylistStore(context)
+                return if (rel == "meta/favorites.tsv") {
+                        var cur = pStore.loadFavorites()
+                        var changed = false
+                        text.lineSequence().forEach { line ->
+                                val s = line.trim()
+                                if (s.isNotEmpty() && !s.startsWith("#") &&
+                                        SafeFileOps.isSafeBaseName(s) && s !in cur
+                                ) {
+                                        val (next, added) = pStore.toggleFavorite(cur, s)
+                                        cur = next
+                                        if (added) changed = true
+                                }
+                        }
+                        changed
+                } else {
+                        var changed = false
+                        text.lineSequence().forEach { line ->
+                                val s = line.trim()
+                                if (s.isEmpty() || s.startsWith("#")) return@forEach
+                                val cols = s.split('\t')
+                                if (cols.size >= 2 && cols[1].isNotBlank()) {
+                                        val name = cols[1].trim()
+                                        val tracks = if (cols.size >= 4 && cols[3].isNotBlank()) {
+                                                cols[3].split('|').map { it.trim() }
+                                                        .filter { SafeFileOps.isSafeBaseName(it) }
+                                        } else {
+                                                emptyList()
+                                        }
+                                        val existing = pStore.loadPlaylists()
+                                        val match = existing.firstOrNull { it.name == name }
+                                        if (match == null) {
+                                                val (plList, created) = pStore.createPlaylist(
+                                                        existing, name,
+                                                )
+                                                if (created != null && tracks.isNotEmpty()) {
+                                                        pStore.addTracksToPlaylist(
+                                                                plList, created.id, tracks,
+                                                        )
+                                                }
+                                                changed = true
+                                        } else if (tracks.isNotEmpty()) {
+                                                pStore.addTracksToPlaylist(
+                                                        existing, match.id, tracks,
+                                                )
+                                                changed = true
+                                        }
+                                }
+                        }
+                        changed
+                }
+        }
+
         private fun collectDir(
                 out: MutableList<Pair<String, File>>,
                 dir: File,
@@ -203,6 +285,7 @@ class BackupAndUpdateManager(
                 audioOnly: Boolean,
         ) {
                 dir.listFiles()?.forEach { f ->
+                        if (out.size >= MAX_ENTRIES) return@forEach
                         if (!f.isFile || !SafeFileOps.isSafeBaseName(f.name)) return@forEach
                         if (f.name.contains(".tmp") || f.length() > MAX_ENTRY_BYTES) return@forEach
                         if (audioOnly && !TrackLibrary.isSupportedAudio(f.name)) return@forEach
@@ -262,6 +345,7 @@ class BackupAndUpdateManager(
                 } catch (_: Throwable) {
                         null
                 } finally {
+                        activeConns.remove(conn)
                         conn.disconnect()
                 }
         }
@@ -479,6 +563,10 @@ class BackupAndUpdateManager(
                         return Result.failure(IllegalArgumentException("更新包校验元数据不完整，请改用网页下载"))
                 }
                 val updDir = File(context.cacheDir, "updates").apply { mkdirs() }
+                // 清理旧版本残留安装包，防止长期占用存储
+                updDir.listFiles()?.forEach { old ->
+                        if (old.isFile) runCatching { old.delete() }
+                }
                 val dstFile = SafeFileOps.safeChildFile(updDir, info.assetName)
                         ?: return Result.failure(IllegalArgumentException("非法安装包文件名"))
                 val tmpFile = File(updDir, "${info.assetName}.dl.tmp")
@@ -600,6 +688,8 @@ class BackupAndUpdateManager(
                                                                 setRequestProperty("Range", "bytes=$start-$end")
                                                                 setRequestProperty("Accept-Encoding", "identity")
                                                         }
+                                                        activeConns.add(conn)
+                                                        if (isCancelled()) throw CancellationMarker()
                                                         val code = conn.responseCode
                                                         if (code == 200) {
                                                                 rangeUnsupported.set(true)
@@ -645,7 +735,10 @@ class BackupAndUpdateManager(
                                                         firstErr.compareAndSet(null, t)
                                                         aborted.set(true)
                                                 } finally {
-                                                        conn?.disconnect()
+                                                        conn?.let {
+                                                                activeConns.remove(it)
+                                                                runCatching { it.disconnect() }
+                                                        }
                                                         latch.countDown()
                                                 }
                                         }
@@ -685,6 +778,7 @@ class BackupAndUpdateManager(
                         requestMethod = "GET"
                         setRequestProperty("Accept-Encoding", "identity")
                 }
+                activeConns.add(conn)
                 try {
                         val code = conn.responseCode
                         if (code != 200) {
@@ -728,6 +822,7 @@ class BackupAndUpdateManager(
                                 throw IllegalStateException("安装包体积不匹配，已拒绝安装")
                         }
                 } finally {
+                        activeConns.remove(conn)
                         conn.disconnect()
                 }
         }

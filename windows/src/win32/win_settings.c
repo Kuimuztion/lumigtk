@@ -23,6 +23,21 @@ static const int default_colors[3][3] = {
 	{ 255, 209, 102 },	/* 黄 */
 };
 
+void win_eq_preset_gains(int preset, int out_bands[5])
+{
+	static const int presets[6][5] = {
+		{ 0, 0, 0, 0, 0 },	/* 0: 原声 */
+		{ -1, 2, 4, 2, -1 },	/* 1: 流行 */
+		{ -2, 0, 4, 3, 1 },	/* 2: 清晰人声 */
+		{ 6, 4, 0, 1, 2 },	/* 3: 重低音 */
+		{ 3, 1, 2, 4, 5 },	/* 4: ACG 动漫 */
+		{ -3, -1, 1, 0, -2 },	/* 5: 深夜轻听 */
+	};
+	int idx = (preset >= 0 && preset < 6) ? preset : 0;
+
+	memcpy(out_bands, presets[idx], sizeof(presets[0]));
+}
+
 static void set_default_colors(struct win_settings *s)
 {
 	memcpy(s->colors, default_colors, sizeof(default_colors));
@@ -35,7 +50,7 @@ static bool settings_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\settings.ini", dir);
+	n = win_swprintf(out, cap, L"%ls\\settings.ini", dir);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -128,7 +143,7 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 			wp = win_utf8_to_wide(unesc);
 			if (wp && is_safe_local_wp_path(wp) &&
 			    win_is_regular_file(wp)) {
-				_snwprintf(s->wallpaper, WIN_PATH_CAP,
+				win_swprintf(s->wallpaper, WIN_PATH_CAP,
 					   L"%ls", wp);
 				s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
 			}
@@ -220,6 +235,29 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 			if (cf > 3000)
 				cf = 3000;
 			s->crossfade_ms = cf;
+		} else if (strcmp(k, "eq_enabled") == 0) {
+			s->eq_enabled = strcmp(v, "true") == 0 ||
+					strcmp(v, "1") == 0;
+		} else if (strcmp(k, "eq_preset") == 0) {
+			int pr = atoi(v);
+
+			if (pr >= 0 && pr <= 6)
+				s->eq_preset = pr;
+		} else if (strcmp(k, "eq_bands") == 0) {
+			int b[5] = { 0, 0, 0, 0, 0 };
+
+			if (sscanf(v, "%d,%d,%d,%d,%d", &b[0], &b[1], &b[2],
+				   &b[3], &b[4]) == 5) {
+				int j;
+
+				for (j = 0; j < 5; ++j) {
+					if (b[j] < -12)
+						b[j] = -12;
+					if (b[j] > 12)
+						b[j] = 12;
+					s->eq_bands[j] = b[j];
+				}
+			}
 		} else if (strcmp(k, "last_track") == 0) {
 			char unesc[WIN_PATH_CAP * 3];
 			wchar_t *wt;
@@ -227,7 +265,7 @@ static void apply_ini_kv(struct win_settings *s, const char *sec,
 			unescape_keyfile_value(v, unesc, sizeof(unesc));
 			wt = win_utf8_to_wide(unesc);
 			if (wt) {
-				_snwprintf(s->last_track, WIN_PATH_CAP,
+				win_swprintf(s->last_track, WIN_PATH_CAP,
 					   L"%ls", wt);
 				s->last_track[WIN_PATH_CAP - 1] = L'\0';
 				free(wt);
@@ -325,7 +363,7 @@ void win_settings_save(const struct win_settings *s)
 
 	if (!settings_path(path, WIN_PATH_CAP))
 		return;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
@@ -375,6 +413,7 @@ void win_settings_save(const struct win_settings *s)
 		"playback_speed=%.2f\nkeep_screen_on=%s\noptimize_audio=%s\n"
 		"audio_bitrate_kbps=%d\nvolume=%.3f\nmuted=%s\n"
 		"remember_playback=%s\nreplay_gain=%s\ncrossfade_ms=%d\n"
+		"eq_enabled=%s\neq_preset=%d\neq_bands=%d,%d,%d,%d,%d\n"
 		"last_position_sec=%.2f\n",
 		s->play_mode, s->autoplay_import ? "true" : "false",
 		speed, s->keep_screen_on ? "true" : "false",
@@ -386,6 +425,10 @@ void win_settings_save(const struct win_settings *s)
 		s->remember_playback ? "true" : "false",
 		s->replay_gain ? "true" : "false",
 		s->crossfade_ms,
+		s->eq_enabled ? "true" : "false",
+		s->eq_preset,
+		s->eq_bands[0], s->eq_bands[1], s->eq_bands[2],
+		s->eq_bands[3], s->eq_bands[4],
 		s->last_position_sec > 0.0 ? s->last_position_sec : 0.0);
 	if (s->last_track[0]) {
 		char *u8 = win_wide_to_utf8(s->last_track);
@@ -414,7 +457,7 @@ static bool track_order_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(dir, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\track_order.txt", dir);
+	n = win_swprintf(out, cap, L"%ls\\track_order.txt", dir);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -472,7 +515,7 @@ void win_track_order_save(const wchar_t *const *names, int count)
 
 	if (!track_order_path(path, WIN_PATH_CAP))
 		return;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
@@ -852,7 +895,7 @@ void win_settings_set_wallpaper(struct win_settings *s, const wchar_t *path)
 		set_default_colors(s);
 		return;
 	}
-	_snwprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path);
+	win_swprintf(s->wallpaper, WIN_PATH_CAP, L"%ls", path);
 	s->wallpaper[WIN_PATH_CAP - 1] = L'\0';
 	if (win_palette_from_image(s->wallpaper, colors))
 		memcpy(s->colors, colors, sizeof(colors));

@@ -88,4 +88,16 @@ void win_meta_on_delete(const wchar_t *track_fname);
  */
 int win_meta_merge_tags_tsv(const char *tsv_utf8);
 
+/*
+ * win_meta_reload_cache - 备份恢复后强制失效内存中的标签与统计缓存
+ */
+void win_meta_reload_cache(void);
+
+/*
+ * win_meta_get_track_stat - 查询单曲播放次数与最近播放时间戳（走内存缓存）
+ */
+bool win_meta_get_track_stat(const wchar_t *track_fname,
+			     uint32_t *out_plays,
+			     int64_t *out_last_epoch);
+
 #endif /* LUMIGTK_WIN_META_H */

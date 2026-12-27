@@ -171,6 +171,41 @@ internal object SafeFileOps {
         }
 
         /**
+         * 校验文件头部魔数为受支持的图像格式（JPEG/PNG/WebP/GIF/BMP/AVIF），
+         * 拒绝伪装扩展名的 HTML/脚本/#EXTM3U 播放列表。
+         */
+        fun isSafeImageFile(file: File): Boolean {
+                if (!file.isFile || file.length() < 12L) return false
+                val hdr = ByteArray(16)
+                val n = runCatching {
+                        file.inputStream().use { it.read(hdr) }
+                }.getOrDefault(0)
+                if (n < 12) return false
+                val b0 = hdr[0].toInt() and 0xFF
+                val b1 = hdr[1].toInt() and 0xFF
+                val b2 = hdr[2].toInt() and 0xFF
+                val b3 = hdr[3].toInt() and 0xFF
+                // JPEG
+                if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+                // PNG
+                if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+                // GIF
+                if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true
+                // BMP
+                if (b0 == 0x42 && b1 == 0x4D) return true
+                // WebP (RIFF....WEBP)
+                if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+                        hdr[8] == 'W'.code.toByte() && hdr[9] == 'E'.code.toByte() &&
+                        hdr[10] == 'B'.code.toByte() && hdr[11] == 'P'.code.toByte()
+                ) return true
+                // AVIF / HEIF (....ftyp)
+                if (hdr[4] == 'f'.code.toByte() && hdr[5] == 't'.code.toByte() &&
+                        hdr[6] == 'y'.code.toByte() && hdr[7] == 'p'.code.toByte()
+                ) return true
+                return false
+        }
+
+        /**
          * 按归一化裁剪区域 [cropX, cropY, cropW, cropH] 安全解码、裁切并保存为高质量 JPEG。
          */
         fun saveCroppedImageFile(

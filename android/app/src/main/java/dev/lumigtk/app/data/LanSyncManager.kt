@@ -2,13 +2,17 @@
 package dev.lumigtk.app.data
 
 import android.content.Context
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
@@ -16,7 +20,14 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
+
+data class LanSyncPeer(
+        val name: String,
+        val endpoint: String,
+        val port: Int,
+)
 
 data class LanSyncServerState(
         val running: Boolean = false,
@@ -42,13 +53,18 @@ class LanSyncManager(
         private val coverStore: CoverStore,
         private val lyricsManager: LyricsManager,
         private val metaStore: TrackMetaStore,
+        private val playlistStore: PlaylistStore? = null,
 ) {
         private val lock = Any()
         @Volatile
         private var running = false
+        private val activeClients = AtomicInteger(0)
         private var serverSocket: ServerSocket? = null
+        private var discSocket: DatagramSocket? = null
         private var curEndpoint = ""
         private var curPin = ""
+        private var curPort = 0
+        private var curIp = ""
         private var pinFailStreak = 0
         private var pinLockUntilMs = 0L
 
@@ -63,6 +79,8 @@ class LanSyncManager(
                         val ip = detectLanIpv4()
                         val pin = String.format("%06d", SecureRandom().nextInt(1_000_000))
                         serverSocket = ss
+                        curIp = ip
+                        curPort = ss.localPort
                         curEndpoint = "$ip:${ss.localPort}"
                         curPin = pin
                         pinFailStreak = 0
@@ -71,6 +89,7 @@ class LanSyncManager(
                         thread(name = "lumi-lan-sync", isDaemon = true) {
                                 acceptLoop(ss, pin)
                         }
+                        startDiscoveryResponder(ss.localPort)
                         return LanSyncServerState(true, curEndpoint, curPin)
                 }
         }
@@ -80,9 +99,80 @@ class LanSyncManager(
                         running = false
                         runCatching { serverSocket?.close() }
                         serverSocket = null
+                        runCatching { discSocket?.close() }
+                        discSocket = null
                         curEndpoint = ""
                         curPin = ""
+                        curPort = 0
+                        curIp = ""
                 }
+        }
+
+        private fun startDiscoveryResponder(port: Int) {
+                val ds = runCatching {
+                        DatagramSocket(null).apply {
+                                reuseAddress = true
+                                bind(InetSocketAddress(SYNC_DISC_PORT))
+                        }
+                }.getOrNull() ?: return
+                discSocket = ds
+                val devName = (Build.MODEL ?: "Android").replace(Regex("[\\r\\n]"), " ").take(40)
+                thread(name = "lumi-lan-disc", isDaemon = true) {
+                        val buf = ByteArray(128)
+                        while (running) {
+                                val pkt = DatagramPacket(buf, buf.size)
+                                val ok = runCatching { ds.receive(pkt); true }.getOrDefault(false)
+                                if (!ok) break
+                                val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII)
+                                if (msg.startsWith(SYNC_DISC_REQ)) {
+                                        val rep = "LUMISYNC_HERE_V1 $port $devName"
+                                                .toByteArray(Charsets.UTF_8)
+                                        val outPkt = DatagramPacket(
+                                                rep, rep.size, pkt.address, pkt.port,
+                                        )
+                                        runCatching { ds.send(outPkt) }
+                                }
+                        }
+                }
+        }
+
+        /**
+         * 发送局域网 UDP 广播探测并收集附近在线 LumiSync 设备列表。
+         */
+        fun discoverPeers(waitMs: Int = 600): List<LanSyncPeer> {
+                val out = ArrayList<LanSyncPeer>()
+                val seen = HashSet<String>()
+                val myEp = synchronized(lock) { curEndpoint }
+                runCatching {
+                        DatagramSocket().use { s ->
+                                s.broadcast = true
+                                s.soTimeout = 180
+                                val req = SYNC_DISC_REQ.toByteArray(Charsets.US_ASCII)
+                                val bcast = InetAddress.getByName("255.255.255.255")
+                                s.send(DatagramPacket(req, req.size, bcast, SYNC_DISC_PORT))
+                                val deadline = System.currentTimeMillis() + waitMs.coerceIn(200, 1500)
+                                val buf = ByteArray(256)
+                                while (System.currentTimeMillis() < deadline && out.size < 8) {
+                                        val pkt = DatagramPacket(buf, buf.size)
+                                        val got = runCatching { s.receive(pkt); true }.getOrDefault(false)
+                                        if (!got) continue
+                                        val txt = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                                        if (!txt.startsWith("LUMISYNC_HERE_V1 ")) continue
+                                        val rest = txt.removePrefix("LUMISYNC_HERE_V1 ").trim()
+                                        val sp = rest.indexOf(' ')
+                                        val portStr = if (sp > 0) rest.substring(0, sp) else rest
+                                        val name = if (sp > 0) rest.substring(sp + 1).trim() else "LumiGTK"
+                                        val port = portStr.toIntOrNull() ?: continue
+                                        if (port !in 1..65535) continue
+                                        val ip = pkt.address?.hostAddress.orEmpty()
+                                        if (!isPrivateLanIpv4(ip)) continue
+                                        val ep = "$ip:$port"
+                                        if (ep == myEp || !seen.add(ep)) continue
+                                        out.add(LanSyncPeer(name.ifBlank { "LumiGTK" }, ep, port))
+                                }
+                        }
+                }
+                return out
         }
 
         private fun bindRandomPort(): ServerSocket? {
@@ -103,9 +193,29 @@ class LanSyncManager(
         private fun acceptLoop(ss: ServerSocket, pin: String) {
                 while (running) {
                         val cli = runCatching { ss.accept() }.getOrNull() ?: break
-                        runCatching {
-                                cli.soTimeout = 10_000
-                                cli.use { handleClient(it, pin) }
+                        if (activeClients.incrementAndGet() > MAX_CONCURRENT_CLIENTS) {
+                                activeClients.decrementAndGet()
+                                runCatching {
+                                        cli.use {
+                                                sendText(
+                                                        it.getOutputStream(),
+                                                        503,
+                                                        "Busy",
+                                                        "text/plain",
+                                                        "busy",
+                                                )
+                                        }
+                                }
+                                continue
+                        }
+                        thread(name = "lumi-lan-cli", isDaemon = true) {
+                                try {
+                                        cli.soTimeout = 10_000
+                                        cli.use { handleClient(it, pin) }
+                                } catch (_: Throwable) {
+                                } finally {
+                                        activeClients.decrementAndGet()
+                                }
                         }
                 }
         }
@@ -138,6 +248,8 @@ class LanSyncManager(
                                         curPin = ""
                                         runCatching { serverSocket?.close() }
                                         serverSocket = null
+                                        runCatching { discSocket?.close() }
+                                        discSocket = null
                                         stopped = true
                                 } else if (pinFailStreak >= 5) {
                                         pinLockUntilMs = System.currentTimeMillis() + 30_000L
@@ -166,6 +278,17 @@ class LanSyncManager(
                                 val params = parseQuery(uri.substringAfter('?'))
                                 val cat = params["cat"].orEmpty()
                                 val name = params["name"].orEmpty()
+                                if (cat == "meta" && (name == "playlists.tsv" || name == "favorites.tsv") &&
+                                        playlistStore != null
+                                ) {
+                                        val txt = if (name == "favorites.tsv") {
+                                                buildFavoritesTsv()
+                                        } else {
+                                                buildPlaylistsTsv()
+                                        }
+                                        sendText(out, 200, "OK", "text/plain; charset=utf-8", txt)
+                                        return
+                                }
                                 val f = resolveCatFile(cat, name)
                                 if (f == null || !f.isFile) {
                                         sendText(out, 404, "Not Found", "text/plain", "nf")
@@ -190,8 +313,97 @@ class LanSyncManager(
                 obj.put("audio", listDirArray(library.audioDir(), true))
                 obj.put("covers", listDirArray(coverStore.coversDir(), false))
                 obj.put("lyrics", listDirArray(lyricsManager.lyricsDir(), false))
-                obj.put("meta", JSONArray(listOf("tags.tsv")))
+                obj.put("meta", JSONArray(listOf("tags.tsv", "playlists.tsv", "favorites.tsv")))
                 return obj.toString()
+        }
+
+        private fun buildFavoritesTsv(): String {
+                val favs = playlistStore?.loadFavorites().orEmpty()
+                val sb = StringBuilder("# lumigtk-favorites v1\n")
+                favs.forEach { sb.append(it).append('\n') }
+                return sb.toString()
+        }
+
+        private fun buildPlaylistsTsv(): String {
+                val pls = playlistStore?.loadPlaylists().orEmpty()
+                val sb = StringBuilder("# lumigtk-playlists v1\n")
+                for (pl in pls) {
+                        sb.append("P\t").append(pl.id).append('\t')
+                                .append(pl.name.replace('\t', ' ').replace('\n', ' '))
+                                .append('\t').append('\n')
+                        for (tr in pl.trackNames) {
+                                sb.append("T\t").append(pl.id).append('\t')
+                                        .append(tr).append('\n')
+                        }
+                }
+                return sb.toString()
+        }
+
+        private fun mergeRemoteFavoritesTsv(tsv: String): Int {
+                val ps = playlistStore ?: return 0
+                val cur = ps.loadFavorites().toMutableList()
+                var added = 0
+                tsv.removePrefix("\uFEFF").lineSequence().forEach { raw ->
+                        val fn = raw.trim()
+                        if (fn.isNotEmpty() && !fn.startsWith("#") &&
+                                SafeFileOps.isSafeBaseName(fn) &&
+                                cur.none { it.equals(fn, ignoreCase = true) }
+                        ) {
+                                cur.add(fn)
+                                added++
+                        }
+                }
+                if (added > 0) ps.saveFavorites(cur)
+                return added
+        }
+
+        private fun mergeRemotePlaylistsTsv(tsv: String): Int {
+                val ps = playlistStore ?: return 0
+                val cur = ps.loadPlaylists().toMutableList()
+                val idToName = HashMap<String, String>()
+                var curName = ""
+                var added = 0
+                tsv.removePrefix("\uFEFF").lineSequence().forEach { raw ->
+                        val line = raw.trimEnd('\r', '\n')
+                        if (line.isBlank() || line.startsWith("#")) return@forEach
+                        if (line.startsWith("P\t")) {
+                                val cols = line.substring(2).split('\t')
+                                if (cols.size >= 2 && cols[0].isNotBlank() && cols[1].isNotBlank()) {
+                                        val rid = cols[0].trim()
+                                        val rname = cols[1].trim()
+                                        curName = rname
+                                        idToName[rid] = rname
+                                        if (cur.none { it.name.equals(rname, ignoreCase = true) }) {
+                                                val created = ps.createPlaylist(cur, rname)
+                                                cur.clear()
+                                                cur.addAll(created.first)
+                                        }
+                                }
+                        } else if (line.startsWith("T\t")) {
+                                val cols = line.substring(2).split('\t')
+                                val (tname, trk) = when {
+                                        cols.size >= 2 -> (idToName[cols[0].trim()].orEmpty()) to cols[1].trim()
+                                        cols.size == 1 -> curName to cols[0].trim()
+                                        else -> "" to ""
+                                }
+                                if (tname.isNotEmpty() && SafeFileOps.isSafeBaseName(trk)) {
+                                        val idx = cur.indexOfFirst {
+                                                it.name.equals(tname, ignoreCase = true)
+                                        }
+                                        if (idx >= 0 && cur[idx].trackNames.none {
+                                                        it.equals(trk, ignoreCase = true)
+                                                }
+                                        ) {
+                                                cur[idx] = cur[idx].copy(
+                                                        trackNames = cur[idx].trackNames + trk,
+                                                )
+                                                added++
+                                        }
+                                }
+                        }
+                }
+                if (added > 0) ps.savePlaylists(cur)
+                return added
         }
 
         private fun listDirArray(dir: File, audioOnly: Boolean): JSONArray {
@@ -213,8 +425,16 @@ class LanSyncManager(
                         } else {
                                 null
                         }
-                        "covers" -> SafeFileOps.safeChildFile(coverStore.coversDir(), name)
-                        "lyrics" -> SafeFileOps.safeChildFile(lyricsManager.lyricsDir(), name)
+                        "covers" -> if (SafeFileOps.isAllowedImageExt(name)) {
+                                SafeFileOps.safeChildFile(coverStore.coversDir(), name)
+                        } else {
+                                null
+                        }
+                        "lyrics" -> if (SafeFileOps.isAllowedLrcExt(name)) {
+                                SafeFileOps.safeChildFile(lyricsManager.lyricsDir(), name)
+                        } else {
+                                null
+                        }
                         "meta" -> if (name == "tags.tsv") {
                                 SafeFileOps.safeChildFile(context.filesDir, name)
                         } else {
@@ -256,12 +476,16 @@ class LanSyncManager(
                 if (!tagsTsv.isNullOrBlank()) {
                         metaStore.mergeTagsTsv(tagsTsv)
                 }
+                val favTsv = httpGetText(host, port, pin, "/api/file?cat=meta&name=favorites.tsv")
+                val nf = if (!favTsv.isNullOrBlank()) mergeRemoteFavoritesTsv(favTsv) else 0
+                val plTsv = httpGetText(host, port, pin, "/api/file?cat=meta&name=playlists.tsv")
+                val np = if (!plTsv.isNullOrBlank()) mergeRemotePlaylistsTsv(plTsv) else 0
                 return LanSyncPullResult(
                         ok = true,
                         audioAdded = na,
                         coversAdded = nc,
                         lyricsAdded = nl,
-                        message = "局域网同步完成：新增 $na 首曲目、$nc 张封面、$nl 份歌词",
+                        message = "局域网同步完成：+$na 曲目、+$nc 封面、+$nl 歌词、+$nf 收藏、+$np 歌单条目",
                 )
         }
 
@@ -280,7 +504,13 @@ class LanSyncManager(
                         val dst = resolveCatFile(cat, name) ?: continue
                         if (dst.exists()) continue
                         val enc = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
-                        if (httpGetToFile(host, port, pin, "/api/file?cat=$cat&name=$enc", dst)) {
+                        if (httpGetToFile(
+                                        host, port, pin,
+                                        "/api/file?cat=$cat&name=$enc",
+                                        dst,
+                                        verifyImage = (cat == "covers"),
+                                )
+                        ) {
                                 added++
                         }
                 }
@@ -303,12 +533,20 @@ class LanSyncManager(
                 }.getOrNull()
         }
 
+        private fun parseContentLength(hdrs: List<String>): Long? {
+                val line = hdrs.firstOrNull {
+                        it.startsWith("Content-Length:", ignoreCase = true)
+                } ?: return null
+                return line.substringAfter(':').trim().toLongOrNull()
+        }
+
         private fun httpGetToFile(
                 host: String,
                 port: Int,
                 pin: String,
                 path: String,
                 dst: File,
+                verifyImage: Boolean = false,
         ): Boolean {
                 val tmp = File(dst.parentFile, "${dst.name}.sync_tmp")
                 return runCatching {
@@ -321,11 +559,20 @@ class LanSyncManager(
                                 val ins = BufferedInputStream(s.getInputStream())
                                 val hdrs = readHttpHeaders(ins)
                                 if (hdrs.isEmpty() || !hdrs[0].contains(" 200 ")) return false
+                                val expectLen = parseContentLength(hdrs) ?: return false
+                                if (expectLen < 0L || expectLen > MAX_SYNC_FILE_BYTES) return false
                                 dst.parentFile?.mkdirs()
                                 val ok = SafeFileOps.copyStreamBounded(
                                         ins, tmp, MAX_SYNC_FILE_BYTES,
                                 )
-                                if (!ok) return false
+                                if (!ok || tmp.length() != expectLen) {
+                                        tmp.delete()
+                                        return false
+                                }
+                                if (verifyImage && !SafeFileOps.isSafeImageFile(tmp)) {
+                                        tmp.delete()
+                                        return false
+                                }
                         }
                         if (!tmp.renameTo(dst)) {
                                 tmp.copyTo(dst, overwrite = true)
@@ -409,6 +656,9 @@ class LanSyncManager(
 
         companion object {
                 private const val MAX_SYNC_FILE_BYTES = 256L * 1024L * 1024L
+                private const val SYNC_DISC_PORT = 38499
+                private const val SYNC_DISC_REQ = "LUMISYNC_DISC_V1"
+                private const val MAX_CONCURRENT_CLIENTS = 8
 
                 fun isPrivateLanIpv4(ip: String): Boolean {
                         val p = ip.split('.')

@@ -175,6 +175,10 @@ struct wavy_scrubber_data {
 	bool			playing;
 	bool			enabled;
 	bool			dragging;
+	float			wf_bars[64];
+	int			wf_count;
+	double			ab_a_frac;
+	double			ab_b_frac;
 	struct monet_palette	pal;
 	scrubber_drag_fn	on_drag;
 	scrubber_seek_fn	on_seek;
@@ -236,6 +240,66 @@ static void scrubber_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 	if (f > 1.0)
 		f = 1.0;
 	hx = x0 + span * f;
+
+	if (d->wf_count > 4) {
+		double step = span / (double)d->wf_count;
+		double bw = step * 0.62;
+		double max_h = (double)height - 8.0;
+		int i;
+
+		if (bw < 2.0)
+			bw = 2.0;
+		if (bw > 4.5)
+			bw = 4.5;
+		if (d->ab_a_frac >= 0.0 && d->ab_b_frac > d->ab_a_frac) {
+			double ax = x0 + span * d->ab_a_frac;
+			double bx = x0 + span * d->ab_b_frac;
+
+			cairo_set_source_rgba(cr, d->pal.tertiary.r,
+					      d->pal.tertiary.g,
+					      d->pal.tertiary.b, 0.22);
+			cairo_rounded_rect(cr, ax, 3.0, bx - ax,
+					   (double)height - 6.0, 6.0);
+			cairo_fill(cr);
+		}
+		for (i = 0; i < d->wf_count; ++i) {
+			double bf = ((double)i + 0.5) / (double)d->wf_count;
+			double v = d->wf_bars[i];
+			double bh;
+			double bx = x0 + (double)i * step + (step - bw) * 0.5;
+			bool in_ab = d->ab_a_frac >= 0.0 &&
+				     d->ab_b_frac > d->ab_a_frac &&
+				     bf >= d->ab_a_frac && bf <= d->ab_b_frac;
+
+			if (v < 0.08)
+				v = 0.08;
+			if (v > 1.0)
+				v = 1.0;
+			bh = max_h * (0.20 + 0.80 * v);
+			if (bf <= f)
+				cairo_set_source_rgba(cr, d->pal.primary.r,
+						      d->pal.primary.g,
+						      d->pal.primary.b, 0.96);
+			else if (in_ab)
+				cairo_set_source_rgba(cr, d->pal.tertiary.r,
+						      d->pal.tertiary.g,
+						      d->pal.tertiary.b, 0.72);
+			else
+				cairo_set_source_rgba(cr,
+						      d->pal.on_surface_variant.r,
+						      d->pal.on_surface_variant.g,
+						      d->pal.on_surface_variant.b,
+						      0.34);
+			cairo_rounded_rect(cr, bx, cy - bh * 0.5, bw, bh,
+					   bw * 0.5);
+			cairo_fill(cr);
+		}
+		cairo_set_source_rgba(cr, d->pal.primary.r, d->pal.primary.g,
+				      d->pal.primary.b, 1.0);
+		cairo_rounded_rect(cr, hx - 2.2, cy - 12.0, 4.4, 24.0, 2.2);
+		cairo_fill(cr);
+		return;
+	}
 
 	cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 	cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
@@ -369,6 +433,8 @@ GtkWidget *lumi_wavy_scrubber_new(scrubber_drag_fn on_drag,
 	d->on_drag = on_drag;
 	d->on_seek = on_seek;
 	d->user_data = data;
+	d->ab_a_frac = -1.0;
+	d->ab_b_frac = -1.0;
 
 	gtk_widget_set_hexpand(da, TRUE);
 	gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(da), 32);
@@ -415,6 +481,38 @@ void lumi_wavy_scrubber_set_palette(GtkWidget *w,
 	if (!d || !pal)
 		return;
 	d->pal = *pal;
+	gtk_widget_queue_draw(w);
+}
+
+void lumi_wavy_scrubber_set_waveform(GtkWidget *w, const float *bars, int count)
+{
+	struct wavy_scrubber_data *d = g_object_get_data(G_OBJECT(w),
+							 "wavy-data");
+	int i;
+
+	if (!d)
+		return;
+	if (!bars || count <= 0) {
+		d->wf_count = 0;
+	} else {
+		if (count > 64)
+			count = 64;
+		for (i = 0; i < count; ++i)
+			d->wf_bars[i] = bars[i];
+		d->wf_count = count;
+	}
+	gtk_widget_queue_draw(w);
+}
+
+void lumi_wavy_scrubber_set_ab(GtkWidget *w, double ab_a_frac, double ab_b_frac)
+{
+	struct wavy_scrubber_data *d = g_object_get_data(G_OBJECT(w),
+							 "wavy-data");
+
+	if (!d)
+		return;
+	d->ab_a_frac = ab_a_frac;
+	d->ab_b_frac = ab_b_frac;
 	gtk_widget_queue_draw(w);
 }
 

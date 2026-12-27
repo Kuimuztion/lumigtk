@@ -23,6 +23,7 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "win_common.h"
 #include "win_messages.h"
 #include "win_smtc.h"
 
@@ -278,7 +279,8 @@ create_thumb_ref(const wchar_t *cover_path)
 
 	if (!cover_path || !*cover_path)
 		return NULL;
-	wcscpy(uri_buf, L"file:///");
+	win_swprintf(uri_buf, sizeof(uri_buf) / sizeof(uri_buf[0]),
+		     L"file:///");
 	o = wcslen(uri_buf);
 	for (p = cover_path; *p && o + 4 < 1400; ++p) {
 		if (*p == L'\\') {

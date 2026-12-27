@@ -1536,3 +1536,123 @@ void win_draw_icon_library_big(ID2D1HwndRenderTarget *rt,
 					  2.2f, g->stroke_round);
 	ID2D1HwndRenderTarget_FillEllipse(rt, &dot, (ID2D1Brush *)br);
 }
+
+void win_draw_waveform_slider(ID2D1HwndRenderTarget *rt,
+			      ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
+			      const float *bars, int bar_count, double frac,
+			      double ab_a_frac, double ab_b_frac,
+			      bool active, const struct win_palette *pal)
+{
+	float w = rc.right - rc.left;
+	float h = rc.bottom - rc.top;
+	float cy = (rc.top + rc.bottom) * 0.5f;
+	float step;
+	float bw;
+	int i;
+
+	if (!bars || bar_count <= 0 || w <= 8.0f || h <= 4.0f)
+		return;
+	if (frac < 0.0)
+		frac = 0.0;
+	if (frac > 1.0)
+		frac = 1.0;
+
+	/* 若设置了 A-B 区间，先绘制柔和区间底带 */
+	if (ab_a_frac >= 0.0 && ab_b_frac > ab_a_frac) {
+		float x0 = rc.left + (float)(ab_a_frac * w);
+		float x1 = rc.left + (float)(ab_b_frac * w);
+		D2D1_COLOR_F bg = pal->primary_container;
+		D2D1_ROUNDED_RECT abr = {
+			{ x0, rc.top + 2.0f, x1, rc.bottom - 2.0f },
+			6.0f, 6.0f,
+		};
+
+		bg.a = 0.42f;
+		ID2D1SolidColorBrush_SetColor(br, &bg);
+		ID2D1HwndRenderTarget_FillRoundedRectangle(
+			rt, &abr, (ID2D1Brush *)br);
+	}
+
+	step = w / (float)bar_count;
+	bw = step * 0.58f;
+	if (bw < 2.0f)
+		bw = 2.0f;
+	if (bw > 5.0f)
+		bw = 5.0f;
+
+	for (i = 0; i < bar_count; ++i) {
+		float amp = bars[i];
+		float bh;
+		float bx = rc.left + ((float)i + 0.5f) * step;
+		double bfrac = ((double)i + 0.5) / (double)bar_count;
+		bool played = bfrac <= frac;
+		bool in_ab = ab_a_frac >= 0.0 && ab_b_frac > ab_a_frac &&
+			     bfrac >= ab_a_frac && bfrac <= ab_b_frac;
+		D2D1_COLOR_F col;
+		D2D1_ROUNDED_RECT r;
+
+		if (amp < 0.08f)
+			amp = 0.08f;
+		if (amp > 1.0f)
+			amp = 1.0f;
+		bh = (h - 6.0f) * (0.18f + 0.82f * amp);
+		if (active && fabsf((float)(bfrac - frac)) < 0.03f)
+			bh = (h - 4.0f) > bh ? (bh * 1.12f) : bh;
+		if (bh > h - 4.0f)
+			bh = h - 4.0f;
+		r.rect.left = bx - bw * 0.5f;
+		r.rect.right = bx + bw * 0.5f;
+		r.rect.top = cy - bh * 0.5f;
+		r.rect.bottom = cy + bh * 0.5f;
+		r.radiusX = bw * 0.5f;
+		r.radiusY = bw * 0.5f;
+
+		if (played) {
+			col = pal->primary;
+			col.a = 1.0f;
+		} else if (in_ab) {
+			col = pal->primary;
+			col.a = 0.52f;
+		} else {
+			col = pal->on_surface_variant;
+			col.a = 0.34f;
+		}
+		ID2D1SolidColorBrush_SetColor(br, &col);
+		ID2D1HwndRenderTarget_FillRoundedRectangle(
+			rt, &r, (ID2D1Brush *)br);
+	}
+
+	/* 绘制 A/B 端点细标线 */
+	if (ab_a_frac >= 0.0) {
+		float xa = rc.left + (float)(ab_a_frac * w);
+		D2D1_POINT_2F p0 = { xa, rc.top + 1.0f };
+		D2D1_POINT_2F p1 = { xa, rc.bottom - 1.0f };
+
+		ID2D1SolidColorBrush_SetColor(br, &pal->primary);
+		ID2D1HwndRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)br,
+					       2.0f, NULL);
+	}
+	if (ab_b_frac >= 0.0) {
+		float xb = rc.left + (float)(ab_b_frac * w);
+		D2D1_POINT_2F p0 = { xb, rc.top + 1.0f };
+		D2D1_POINT_2F p1 = { xb, rc.bottom - 1.0f };
+
+		ID2D1SolidColorBrush_SetColor(br, &pal->primary);
+		ID2D1HwndRenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)br,
+					       2.0f, NULL);
+	}
+
+	/* 播放进度垂直滑柄 */
+	{
+		float x = rc.left + (float)(frac * w);
+		D2D1_ROUNDED_RECT pill = {
+			{ x - (active ? 2.8f : 2.0f), rc.top + 2.0f,
+			  x + (active ? 2.8f : 2.0f), rc.bottom - 2.0f },
+			2.5f, 2.5f,
+		};
+
+		ID2D1SolidColorBrush_SetColor(br, &pal->primary);
+		ID2D1HwndRenderTarget_FillRoundedRectangle(
+			rt, &pill, (ID2D1Brush *)br);
+	}
+}

@@ -98,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.lumigtk.app.model.EqPresets
 import dev.lumigtk.app.model.LumiSettings
 import dev.lumigtk.app.model.OptimizationUiState
 import dev.lumigtk.app.model.RgbColor
@@ -153,11 +154,14 @@ fun SettingsSheet(
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onReplayGainChange: (Boolean) -> Unit,
+        onEqEnabledChange: (Boolean) -> Unit,
+        onEqPresetSelect: (Int) -> Unit,
         onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
         onOptimizeAudioChange: (Boolean) -> Unit,
         onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
+        onImportLocalFolder: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onRefreshCacheSize: () -> Unit,
         onClearTempCache: () -> Unit,
@@ -165,6 +169,7 @@ fun SettingsSheet(
         onClearCookies: () -> Unit,
         onUpdateYtdl: () -> Unit,
         onOpenStats: () -> Unit,
+        onExportStatsPoster: () -> Unit,
         onOpenLanSync: () -> Unit,
         onExportBackupMeta: () -> Unit,
         onExportBackupFull: () -> Unit,
@@ -238,17 +243,21 @@ fun SettingsSheet(
                                 onRememberPlaybackChange = onRememberPlaybackChange,
                                 onKeepScreenOnChange = onKeepScreenOnChange,
                                 onReplayGainChange = onReplayGainChange,
+                                onEqEnabledChange = onEqEnabledChange,
+                                onEqPresetSelect = onEqPresetSelect,
                                 onCrossfadeMsChange = onCrossfadeMsChange,
                                 onSleepTimerSelect = onSleepTimerSelect,
                                 onOptimizeAudioChange = onOptimizeAudioChange,
                                 onAudioBitrateChange = onAudioBitrateChange,
                                 onImportLocalAudio = onImportLocalAudio,
+                                onImportLocalFolder = onImportLocalFolder,
                                 onOpenAudioDir = onOpenAudioDir,
                                 onClearTempCache = onClearTempCache,
                                 onImportCookies = onImportCookies,
                                 onClearCookies = onClearCookies,
                                 onUpdateYtdl = onUpdateYtdl,
                                 onOpenStats = onOpenStats,
+                                onExportStatsPoster = onExportStatsPoster,
                                 onOpenLanSync = onOpenLanSync,
                                 onExportBackupMeta = onExportBackupMeta,
                                 onExportBackupFull = onExportBackupFull,
@@ -386,17 +395,21 @@ private fun SettingsContentColumn(
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onReplayGainChange: (Boolean) -> Unit,
+        onEqEnabledChange: (Boolean) -> Unit,
+        onEqPresetSelect: (Int) -> Unit,
         onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
         onOptimizeAudioChange: (Boolean) -> Unit,
         onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
+        onImportLocalFolder: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
         onImportCookies: () -> Unit,
         onClearCookies: () -> Unit,
         onUpdateYtdl: () -> Unit,
         onOpenStats: () -> Unit,
+        onExportStatsPoster: () -> Unit,
         onOpenLanSync: () -> Unit,
         onExportBackupMeta: () -> Unit,
         onExportBackupFull: () -> Unit,
@@ -450,6 +463,8 @@ private fun SettingsContentColumn(
                         onRememberPlaybackChange = onRememberPlaybackChange,
                         onKeepScreenOnChange = onKeepScreenOnChange,
                         onReplayGainChange = onReplayGainChange,
+                        onEqEnabledChange = onEqEnabledChange,
+                        onEqPresetSelect = onEqPresetSelect,
                         onCrossfadeMsChange = onCrossfadeMsChange,
                         onSleepTimerSelect = onSleepTimerSelect,
                 )
@@ -464,6 +479,7 @@ private fun SettingsContentColumn(
                         onOptimizeAudioChange = onOptimizeAudioChange,
                         onAudioBitrateChange = onAudioBitrateChange,
                         onImportLocalAudio = onImportLocalAudio,
+                        onImportLocalFolder = onImportLocalFolder,
                         onOpenAudioDir = onOpenAudioDir,
                         onClearTempCache = onClearTempCache,
                 )
@@ -481,6 +497,7 @@ private fun SettingsContentColumn(
                         backupBusy = backupBusy,
                         lanSyncRunning = lanSyncRunning,
                         onOpenStats = onOpenStats,
+                        onExportStatsPoster = onExportStatsPoster,
                         onOpenLanSync = onOpenLanSync,
                         onExportBackupMeta = onExportBackupMeta,
                         onExportBackupFull = onExportBackupFull,
@@ -1120,6 +1137,8 @@ private fun PlaybackExperienceCard(
         onRememberPlaybackChange: (Boolean) -> Unit,
         onKeepScreenOnChange: (Boolean) -> Unit,
         onReplayGainChange: (Boolean) -> Unit,
+        onEqEnabledChange: (Boolean) -> Unit,
+        onEqPresetSelect: (Int) -> Unit,
         onCrossfadeMsChange: (Int) -> Unit,
         onSleepTimerSelect: (Int) -> Unit,
 ) {
@@ -1132,6 +1151,44 @@ private fun PlaybackExperienceCard(
                         pal = pal,
                         onCheckedChange = onReplayGainChange,
                 )
+                SwitchRow(
+                        title = "原生 5 段均衡器 (EQ)",
+                        subtitle = "直连系统 AudioEffect 均衡器，6 种音效预设即时生效",
+                        checked = settings.eqEnabled,
+                        pal = pal,
+                        onCheckedChange = onEqEnabledChange,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                                EqPresets.labels.take(3).forEachIndexed { idx, lbl ->
+                                        OptionPillChip(
+                                                label = lbl,
+                                                selected = settings.eqEnabled && settings.eqPreset == idx,
+                                                pal = pal,
+                                                onClick = { onEqPresetSelect(idx) },
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                }
+                        }
+                        Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                                EqPresets.labels.drop(3).forEachIndexed { idx, lbl ->
+                                        val pi = idx + 3
+                                        OptionPillChip(
+                                                label = lbl,
+                                                selected = settings.eqEnabled && settings.eqPreset == pi,
+                                                pal = pal,
+                                                onClick = { onEqPresetSelect(pi) },
+                                                modifier = Modifier.weight(1f),
+                                        )
+                                }
+                        }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(text = "切歌柔和淡入", fontSize = 14.sp, color = pal.onSurface)
                         Row(
@@ -1186,14 +1243,20 @@ private fun SleepTimerSection(
         pal: MonetPalette,
         onSleepTimerSelect: (Int) -> Unit,
 ) {
-        val timers = listOf(0 to "关闭", 15 to "15分", 30 to "30分", 60 to "60分")
+        val timers = listOf(0 to "关闭", -1 to "播完本首", 15 to "15分", 30 to "30分", 60 to "60分")
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                         Text(text = "睡眠定时关闭", fontSize = 14.sp, color = pal.onSurface)
-                        if (sleepRemainingSec > 0) {
+                        if (sleepSelectedMinutes == -1) {
+                                Text(
+                                        text = "播完本首暂停",
+                                        fontSize = 13.sp,
+                                        color = pal.primary,
+                                )
+                        } else if (sleepRemainingSec > 0) {
                                 val m = sleepRemainingSec / 60
                                 val s = sleepRemainingSec % 60
                                 Text(
@@ -1206,14 +1269,13 @@ private fun SleepTimerSection(
                 }
                 Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                         timers.forEach { (mins, label) ->
-                                val active = if (mins == 0) {
-                                        sleepRemainingSec == 0
-                                } else {
-                                        sleepRemainingSec > 0 &&
-                                                sleepSelectedMinutes == mins
+                                val active = when (mins) {
+                                        0 -> sleepRemainingSec == 0 && sleepSelectedMinutes == 0
+                                        -1 -> sleepSelectedMinutes == -1
+                                        else -> sleepRemainingSec > 0 && sleepSelectedMinutes == mins
                                 }
                                 OptionPillChip(
                                         label = label,
@@ -1310,6 +1372,7 @@ private fun LibraryStorageCard(
         onOptimizeAudioChange: (Boolean) -> Unit,
         onAudioBitrateChange: (Int) -> Unit,
         onImportLocalAudio: () -> Unit,
+        onImportLocalFolder: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
 ) {
@@ -1362,6 +1425,7 @@ private fun LibraryStorageCard(
                         pal = pal,
                         tempCacheBytes = tempCacheBytes,
                         onImportLocalAudio = onImportLocalAudio,
+                        onImportLocalFolder = onImportLocalFolder,
                         onOpenAudioDir = onOpenAudioDir,
                         onClearTempCache = onClearTempCache,
                 )
@@ -1450,6 +1514,7 @@ private fun StorageActionButtons(
         pal: MonetPalette,
         tempCacheBytes: Long,
         onImportLocalAudio: () -> Unit,
+        onImportLocalFolder: () -> Unit,
         onOpenAudioDir: () -> Unit,
         onClearTempCache: () -> Unit,
 ) {
@@ -1462,22 +1527,47 @@ private fun StorageActionButtons(
         )
         val border = BorderStroke(1.dp, pal.outlineVariant)
         val cacheSizeText = formatCacheSize(tempCacheBytes)
-
-        FilledTonalButton(
-                onClick = onImportLocalAudio,
-                shape = CircleShape,
-                colors = tonalColors,
-                modifier = Modifier.fillMaxWidth(),
-        ) {
-                Icon(
-                        Icons.Rounded.AudioFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                )
-                Spacer(Modifier.width(6.dp))
-                Text("导入本地音频")
-        }
         val compactPad = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+
+        Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+                FilledTonalButton(
+                        onClick = onImportLocalAudio,
+                        shape = CircleShape,
+                        colors = tonalColors,
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                ) {
+                        Icon(
+                                Icons.Rounded.AudioFile,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("导入单曲", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                }
+                FilledTonalButton(
+                        onClick = onImportLocalFolder,
+                        shape = CircleShape,
+                        colors = tonalColors,
+                        contentPadding = compactPad,
+                        modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp),
+                ) {
+                        Icon(
+                                Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("整夹扫描导入", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                }
+        }
         Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1679,6 +1769,7 @@ private fun EcosystemMaintenanceCard(
         backupBusy: Boolean,
         lanSyncRunning: Boolean,
         onOpenStats: () -> Unit,
+        onExportStatsPoster: () -> Unit,
         onOpenLanSync: () -> Unit,
         onExportBackupMeta: () -> Unit,
         onExportBackupFull: () -> Unit,
@@ -1694,7 +1785,7 @@ private fun EcosystemMaintenanceCard(
         )
         val border = BorderStroke(1.dp, pal.outlineVariant)
 
-        val compactPad = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+        val compactPad = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
 
         SettingsCard(title = "跨端生态、统计与维护", pal = pal) {
                 Row(
@@ -1713,12 +1804,28 @@ private fun EcosystemMaintenanceCard(
                                 Icon(
                                         Icons.Rounded.BarChart,
                                         contentDescription = null,
-                                        modifier = Modifier.size(17.dp),
+                                        modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(Modifier.width(5.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
                                         text = "听歌足迹",
-                                        fontSize = 13.sp,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                )
+                        }
+                        FilledTonalButton(
+                                onClick = onExportStatsPoster,
+                                shape = CircleShape,
+                                colors = tonalColors,
+                                contentPadding = compactPad,
+                                modifier = Modifier
+                                        .weight(1f)
+                                        .height(42.dp),
+                        ) {
+                                Text(
+                                        text = "足迹海报",
+                                        fontSize = 12.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                 )
@@ -1735,12 +1842,12 @@ private fun EcosystemMaintenanceCard(
                                 Icon(
                                         Icons.Rounded.Sync,
                                         contentDescription = null,
-                                        modifier = Modifier.size(17.dp),
+                                        modifier = Modifier.size(16.dp),
                                 )
-                                Spacer(Modifier.width(5.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text(
-                                        text = if (lanSyncRunning) "同步运行中" else "局域网同步",
-                                        fontSize = 13.sp,
+                                        text = if (lanSyncRunning) "同步中" else "局域网同步",
+                                        fontSize = 12.sp,
                                         maxLines = 1,
                                         softWrap = false,
                                 )

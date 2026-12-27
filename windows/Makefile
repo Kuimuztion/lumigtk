@@ -16,7 +16,8 @@ SRCS := src/win32/win_main.c src/win32/win_common.c \
 	src/win32/win_lyrics.c src/win32/win_smtc.c \
 	src/win32/win_playlists.c src/win32/win_audio_fx.c \
 	src/win32/win_meta.c src/win32/win_backup.c \
-	src/win32/win_sync.c src/win32/win_desktop.c
+	src/win32/win_sync.c src/win32/win_desktop.c \
+	src/win32/win_poster.c
 OBJS := $(patsubst src/win32/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 RES := $(BUILD_DIR)/lumigtk.res
 

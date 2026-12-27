@@ -14,9 +14,11 @@ import dev.lumigtk.app.data.TrackMetaStore
 import dev.lumigtk.app.data.convertPcmTo16Bit
 import dev.lumigtk.app.data.isSupportedAacSampleRate
 import dev.lumigtk.app.importer.VideoImporter
+import dev.lumigtk.app.model.EqPresets
 import dev.lumigtk.app.model.LumiSettings
 import dev.lumigtk.app.model.PlayMode
 import dev.lumigtk.app.model.RgbColor
+import dev.lumigtk.app.model.SmartPlaylistFilter
 import dev.lumigtk.app.model.TrackItem
 import dev.lumigtk.app.player.QueueNavigator
 import dev.lumigtk.app.theme.MonetEngine
@@ -744,5 +746,46 @@ class LumiCoreTest {
                 assertFalse(badHostRes.canAutoUpdate)
                 val noShaRes = goodRes.copy(assetSha256 = "")
                 assertFalse(noShaRes.canAutoUpdate)
+        }
+
+        @Test
+        fun elrcWordLevelParsingAndLineProgressWorkAccurately() {
+                val elrc = """
+                        [00:10.00]<00:10.00>星<00:10.50>光<00:11.00>坠<00:11.50>落
+                        [00:14.00]普通歌词行
+                """.trimIndent()
+                val lines = LyricsManager.parseLrcText(elrc)
+                assertEquals(2, lines.size)
+                assertEquals("星光坠落", lines[0].text)
+                assertEquals(4, lines[0].words.size)
+                assertEquals(10_000L, lines[0].words[0].timeMs)
+                assertEquals(0, lines[0].words[0].charPos)
+                assertEquals(11_500L, lines[0].words[3].timeMs)
+                assertEquals(3, lines[0].words[3].charPos)
+
+                // 逐字卡拉 OK 进度应在 [0, 1] 内单调递增
+                val p0 = LyricsManager.lineProgress(lines, 0, 10_000L)
+                val pMid = LyricsManager.lineProgress(lines, 0, 10_750L)
+                val pEnd = LyricsManager.lineProgress(lines, 0, 13_900L)
+                assertTrue(p0 in 0f..0.1f)
+                assertTrue(pMid > p0 && pMid < pEnd)
+                assertTrue(pEnd in 0.9f..1.0f)
+
+                // 普通行均匀线性插值
+                assertEquals(0.5f, LyricsManager.lineProgress(lines, 1, 16_000L), 0.1f)
+        }
+
+        @Test
+        fun eqPresetsAndSmartFiltersHaveValidBounds() {
+                assertEquals(6, EqPresets.labels.size)
+                assertEquals(6, EqPresets.bands.size)
+                for (b in EqPresets.bands) {
+                        assertEquals(5, b.size)
+                        for (db in b) {
+                                assertTrue(db in -12..12)
+                        }
+                }
+                assertEquals(5, SmartPlaylistFilter.entries.size)
+                assertEquals(SmartPlaylistFilter.ALL, SmartPlaylistFilter.entries.first())
         }
 }

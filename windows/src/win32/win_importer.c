@@ -633,7 +633,7 @@ static bool safe_https_url(const char *raw, wchar_t *out, size_t cap)
 		free(w);
 		return false;
 	}
-	_snwprintf(out, cap, L"%ls", w);
+	win_swprintf(out, cap, L"%ls", w);
 	out[cap - 1] = L'\0';
 	free(w);
 	return true;
@@ -695,7 +695,7 @@ static void on_curl_prog_line(const char *line, void *data)
 	if (pct > 100.0)
 		pct = 100.0;
 	frac = 0.14 + 0.72 * (pct / 100.0);
-	_snwprintf(text, 128, L"下载音频 %.1f%%", pct);
+	win_swprintf(text, 128, L"下载音频 %.1f%%", pct);
 	post_progress(job, frac, text);
 }
 
@@ -1057,7 +1057,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	has_cookies = win_cookies_path(cookies, WIN_PATH_CAP);
 
 	post_progress(job, 0.06, L"极速解析 B 站音轨");
-	_snwprintf(api_url, 512,
+	win_swprintf(api_url, 512,
 		   L"https://api.bilibili.com/x/web-interface/view?bvid=%ls",
 		   bvid);
 	if (!curl_fetch_text(api_url, BILI_UA_W, BILI_REF_W,
@@ -1106,7 +1106,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 			goto out;
 	}
 
-	_snwprintf(api_url, 512,
+	win_swprintf(api_url, 512,
 		   L"https://api.bilibili.com/x/player/playurl"
 		   L"?bvid=%ls&cid=%lld&fnval=16&fnver=0&fourk=1",
 		   bvid, (long long)cid);
@@ -1119,7 +1119,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 				  &audio_urls))
 		goto out;
 
-	_snwprintf(out_media, mcap, L"%ls\\bili_%ls_%08lx.m4s", vdir, bvid,
+	win_swprintf(out_media, mcap, L"%ls\\bili_%ls_%08lx.m4s", vdir, bvid,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
 	for (ui = 0; ui < audio_urls.count; ++ui) {
@@ -1141,7 +1141,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	/* 尝试顺带拉取 B 站 CC 字幕 JSON（非裁剪模式，失败静默跳过） */
 	if (out_bili_sub_json && job->start_sec <= 0.0 && !win_run_is_cancelled()) {
 		if (!extract_first_bili_sub_url(view_json, sub_url, 1024)) {
-			_snwprintf(api_url, 512,
+			win_swprintf(api_url, 512,
 				   L"https://api.bilibili.com/x/player/v2"
 				   L"?bvid=%ls&cid=%lld",
 				   bvid, (long long)cid);
@@ -1166,7 +1166,7 @@ static bool try_bilibili_fast_import(struct import_job *job,
 	if (wtitle)
 		win_sanitize_filename(wtitle, out_name, ncap);
 	if (!out_name[0])
-		_snwprintf(out_name, ncap, L"%ls", bvid);
+		win_swprintf(out_name, ncap, L"%ls", bvid);
 	ok = true;
 out:
 	if (!ok && !win_run_is_cancelled() && out_media[0]) {
@@ -1274,7 +1274,7 @@ static bool try_douyin_fast_import(struct import_job *job,
 		return false;
 
 	post_progress(job, 0.08, L"解析抖音视频流");
-	_snwprintf(page_url, 256,
+	win_swprintf(page_url, 256,
 		   L"https://www.iesdouyin.com/share/video/%ls/", dy_id);
 	if (!curl_fetch_text(page_url, MOBILE_UA_W, DY_REF_W, NULL, &html))
 		goto out;
@@ -1320,7 +1320,7 @@ static bool try_douyin_fast_import(struct import_job *job,
 		extract_first_array_str(cov, oend, "url_list", pic_u8,
 					sizeof(pic_u8));
 
-	_snwprintf(out_media, mcap, L"%ls\\dy_%ls_%08lx.mp4", vdir, dy_id,
+	win_swprintf(out_media, mcap, L"%ls\\dy_%ls_%08lx.mp4", vdir, dy_id,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
 	for (ui = 0; ui < media_urls.count; ++ui) {
@@ -1342,7 +1342,7 @@ static bool try_douyin_fast_import(struct import_job *job,
 	if (wtitle)
 		win_sanitize_filename(wtitle, out_name, ncap);
 	if (!out_name[0])
-		_snwprintf(out_name, ncap, L"抖音_%ls", dy_id);
+		win_swprintf(out_name, ncap, L"抖音_%ls", dy_id);
 	ok = true;
 out:
 	if (!ok && !win_run_is_cancelled() && out_media[0]) {
@@ -1420,7 +1420,7 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 		return false;
 
 	post_progress(job, 0.08, L"解析快手视频流");
-	_snwprintf(page_url, 256,
+	win_swprintf(page_url, 256,
 		   L"https://m.gifshow.com/fw/photo/%ls", ks_id);
 	if (!curl_fetch_text(page_url, MOBILE_UA_W, KS_REF_W, NULL, &html))
 		goto out;
@@ -1471,7 +1471,7 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 			json_find_str(arr, aend, "url", pic_u8, sizeof(pic_u8));
 	}
 
-	_snwprintf(out_media, mcap, L"%ls\\ks_%ls_%08lx.mp4", vdir, ks_id,
+	win_swprintf(out_media, mcap, L"%ls\\ks_%ls_%08lx.mp4", vdir, ks_id,
 		   (unsigned long)GetTickCount());
 	out_media[mcap - 1] = L'\0';
 	for (ui = 0; ui < media_urls.count; ++ui) {
@@ -1493,7 +1493,7 @@ static bool try_kuaishou_fast_import(struct import_job *job,
 	if (wtitle)
 		win_sanitize_filename(wtitle, out_name, ncap);
 	if (!out_name[0])
-		_snwprintf(out_name, ncap, L"快手_%ls", ks_id);
+		win_swprintf(out_name, ncap, L"快手_%ls", ks_id);
 	ok = true;
 out:
 	if (!ok && !win_run_is_cancelled() && out_media[0]) {
@@ -1530,7 +1530,7 @@ static void on_ytdlp_line(const char *line, void *data)
 		frac = 0.08 + 0.76 * ((idx - 1 + pct / 100.0) / 2.0);
 		if (frac > 0.85)
 			frac = 0.85;
-		_snwprintf(text, 128, L"下载音频 %.1f%%", pct);
+		win_swprintf(text, 128, L"下载音频 %.1f%%", pct);
 		post_progress(job, frac, text);
 	}
 }
@@ -1586,12 +1586,12 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 
 	if (!win_tmp_video_dir(vdir, WIN_PATH_CAP) ||
 	    !win_tmp_work_dir(wdir, WIN_PATH_CAP)) {
-		_snwprintf(job->message, 512, L"无法创建临时目录");
+		win_swprintf(job->message, 512, L"无法创建临时目录");
 		return false;
 	}
-	_snwprintf(tmpl, WIN_PATH_CAP, L"%ls\\%%(title).60s [%%(id)s].%%(ext)s",
+	win_swprintf(tmpl, WIN_PATH_CAP, L"%ls\\%%(title).60s [%%(id)s].%%(ext)s",
 		   vdir);
-	_snwprintf(pathfile, WIN_PATH_CAP, L"%ls\\%08lx_%08lx.path", wdir,
+	win_swprintf(pathfile, WIN_PATH_CAP, L"%ls\\%08lx_%08lx.path", wdir,
 		   (unsigned long)GetCurrentProcessId(),
 		   (unsigned long)GetTickCount());
 	DeleteFileW(pathfile);
@@ -1654,7 +1654,7 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 		if (!run_ok &&
 		    (win_run_is_cancelled() || !win_is_regular_file(pathfile))) {
 			if (win_run_is_cancelled())
-				_snwprintf(job->message, 512, L"已取消导入");
+				win_swprintf(job->message, 512, L"已取消导入");
 			else
 				set_job_error(job, L"下载失败", tail);
 			goto out;
@@ -1662,13 +1662,13 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 	}
 	content = read_file_utf8(pathfile);
 	if (!content) {
-		_snwprintf(job->message, 512, L"下载完成，但未能获取视频路径");
+		win_swprintf(job->message, 512, L"下载完成，但未能获取视频路径");
 		goto out;
 	}
 	vutf8 = win_last_line_utf8(content);
 	vw = vutf8 ? win_utf8_to_wide(vutf8) : NULL;
 	if (!vw || !win_is_regular_file(vw)) {
-		_snwprintf(job->message, 512, L"下载完成，但未找到视频文件");
+		win_swprintf(job->message, 512, L"下载完成，但未找到视频文件");
 		goto out;
 	}
 	{
@@ -1681,11 +1681,11 @@ static bool download_video(struct import_job *job, wchar_t *video, size_t cap)
 		    l2 == 0 || l2 >= WIN_PATH_CAP ||
 		    _wcsnicmp(full_vw, full_vdir, l1) != 0 ||
 		    (full_vw[l1] != L'\\' && full_vw[l1] != L'/')) {
-			_snwprintf(job->message, 512, L"下载产物路径校验失败");
+			win_swprintf(job->message, 512, L"下载产物路径校验失败");
 			goto out;
 		}
 	}
-	_snwprintf(video, cap, L"%ls", vw);
+	win_swprintf(video, cap, L"%ls", vw);
 	ok = true;
 out:
 	DeleteFileW(pathfile);
@@ -1709,7 +1709,7 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 		base = slash1 + 1;
 	if (slash2 && slash2 + 1 > base)
 		base = slash2 + 1;
-	_snwprintf(raw, WIN_PATH_CAP, L"%ls", base);
+	win_swprintf(raw, WIN_PATH_CAP, L"%ls", base);
 	dot = wcsrchr(raw, L'.');
 	if (dot)
 		*dot = L'\0';
@@ -1718,7 +1718,7 @@ static void extract_track_name(const wchar_t *video, wchar_t *out, size_t cap)
 		tag[-1] = L'\0';
 	win_sanitize_filename(raw, out, cap);
 	if (!out[0])
-		_snwprintf(out, cap, L"未命名音频");
+		win_swprintf(out, cap, L"未命名音频");
 }
 
 static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
@@ -1748,14 +1748,14 @@ static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
 	if (slash2 && slash2 + 1 > audio_fname)
 		audio_fname = slash2 + 1;
 
-	_snwprintf(base, WIN_PATH_CAP, L"%ls", video_path);
+	win_swprintf(base, WIN_PATH_CAP, L"%ls", video_path);
 	base[WIN_PATH_CAP - 1] = L'\0';
 	slash1 = wcsrchr(base, L'\\');
 	if (!slash1)
 		return;
-	_snwprintf(dir, WIN_PATH_CAP, L"%.*ls", (int)(slash1 - base), base);
+	win_swprintf(dir, WIN_PATH_CAP, L"%.*ls", (int)(slash1 - base), base);
 	dir[WIN_PATH_CAP - 1] = L'\0';
-	_snwprintf(stem, WIN_PATH_CAP, L"%ls", slash1 + 1);
+	win_swprintf(stem, WIN_PATH_CAP, L"%ls", slash1 + 1);
 	stem[WIN_PATH_CAP - 1] = L'\0';
 	dot = wcsrchr(stem, L'.');
 	if (dot)
@@ -1764,7 +1764,7 @@ static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
 	if (slen == 0)
 		return;
 
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 	h = FindFirstFileW(pat, &fd);
 	if (h == INVALID_HANDLE_VALUE)
@@ -1778,7 +1778,7 @@ static void harvest_sidecars_and_cleanup(const wchar_t *video_path,
 		if (_wcsnicmp(fd.cFileName, stem, slen) != 0 ||
 		    fd.cFileName[slen] != L'.')
 			continue;
-		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
+		win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fd.cFileName);
 		full[WIN_PATH_CAP - 1] = L'\0';
 		if (_wcsicmp(full, video_path) == 0)
 			continue;
@@ -1817,7 +1817,7 @@ static bool convert_audio(struct import_job *job, const wchar_t *video,
 		if (ok)
 			return true;
 		if (win_run_is_cancelled()) {
-			_snwprintf(job->message, 512, L"已取消导入");
+			win_swprintf(job->message, 512, L"已取消导入");
 			return false;
 		}
 	}
@@ -1825,7 +1825,7 @@ static bool convert_audio(struct import_job *job, const wchar_t *video,
 		video, audio, job->start_sec, job->end_sec, &out);
 	if (!ok) {
 		if (win_run_is_cancelled())
-			_snwprintf(job->message, 512, L"已取消导入");
+			win_swprintf(job->message, 512, L"已取消导入");
 		else
 			set_job_error(job, L"转换失败", out);
 	}
@@ -1845,20 +1845,20 @@ static bool run_import(struct import_job *job)
 
 	post_progress(job, 0.02, L"解析链接");
 	if (!host_supported(job->url)) {
-		_snwprintf(job->message, 512, L"不受支持或不安全的视频链接");
+		win_swprintf(job->message, 512, L"不受支持或不安全的视频链接");
 		return false;
 	}
 	if (win_run_is_cancelled()) {
-		_snwprintf(job->message, 512, L"已取消导入");
+		win_swprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 	resolve_short_link(job);
 	if (!host_supported(job->url)) {
-		_snwprintf(job->message, 512, L"短链重定向目标不受支持");
+		win_swprintf(job->message, 512, L"短链重定向目标不受支持");
 		return false;
 	}
 	if (win_run_is_cancelled()) {
-		_snwprintf(job->message, 512, L"已取消导入");
+		win_swprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 
@@ -1877,7 +1877,7 @@ static bool run_import(struct import_job *job)
 	if (win_run_is_cancelled()) {
 		/* 取消导入时保留 tmp\video 残留作为缓存供设置页清理 */
 		free(bili_sub_json);
-		_snwprintf(job->message, 512, L"已取消导入");
+		win_swprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 	if (used_fast) {
@@ -1889,7 +1889,7 @@ static bool run_import(struct import_job *job)
 		}
 		if (win_run_is_cancelled()) {
 			free(bili_sub_json);
-			_snwprintf(job->message, 512, L"已取消导入");
+			win_swprintf(job->message, 512, L"已取消导入");
 			return false;
 		}
 		extract_track_name(video, name, WIN_PATH_CAP);
@@ -1907,7 +1907,7 @@ static bool run_import(struct import_job *job)
 		if (fast_cover[0])
 			DeleteFileW(fast_cover);
 		free(bili_sub_json);
-		_snwprintf(job->message, 512, L"无法创建音频目录");
+		win_swprintf(job->message, 512, L"无法创建音频目录");
 		return false;
 	}
 	win_unique_audio_path(dir, name, L"m4a", job->audio_path,
@@ -1935,7 +1935,7 @@ static bool run_import(struct import_job *job)
 			if (!download_video(job, video, WIN_PATH_CAP))
 				return false;
 			if (win_run_is_cancelled()) {
-				_snwprintf(job->message, 512, L"已取消导入");
+				win_swprintf(job->message, 512, L"已取消导入");
 				return false;
 			}
 			extract_track_name(video, name, WIN_PATH_CAP);
@@ -1972,7 +1972,7 @@ static bool run_import(struct import_job *job)
 		DeleteFileW(job->audio_path);
 		job->audio_path[0] = L'\0';
 		free(bili_sub_json);
-		_snwprintf(job->message, 512, L"已取消导入");
+		win_swprintf(job->message, 512, L"已取消导入");
 		return false;
 	}
 

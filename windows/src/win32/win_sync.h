@@ -48,6 +48,28 @@ void win_sync_server_stop(void);
  */
 void win_sync_server_status(struct win_sync_server_info *out_info);
 
+#define WIN_SYNC_MAX_PEERS	8
+
+/*
+ * struct win_sync_peer - 局域网 UDP 自动发现到的在线 LumiSync 设备
+ */
+struct win_sync_peer {
+	wchar_t		name[64];
+	wchar_t		endpoint[128];
+	uint16_t	port;
+};
+
+/*
+ * win_sync_discover_peers - 发送局域网 UDP 广播探测并收集响应的在线 LumiSync 设备
+ * @out_peers: 输出设备数组
+ * @max_peers: 数组容量（<= WIN_SYNC_MAX_PEERS）
+ * @wait_ms:   等待探测回复毫秒数（建议 450..800）
+ *
+ * 返回值: 实际发现的局域网设备数量。
+ */
+int win_sync_discover_peers(struct win_sync_peer *out_peers, int max_peers,
+			    int wait_ms);
+
 /*
  * win_sync_pull_async - 后台连接目标局域网设备并增量拉取缺失曲目、封面、歌词与标签
  * @hwnd:      接收 WM_APP_LAN_SYNC_DONE 的主窗口句柄

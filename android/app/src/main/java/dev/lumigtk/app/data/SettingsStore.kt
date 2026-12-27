@@ -83,6 +83,9 @@ class SettingsStore(private val context: Context) {
                                 true,
                         ),
                         replayGain = prefs.getBoolean(KEY_REPLAY_GAIN, true),
+                        eqEnabled = prefs.getBoolean(KEY_EQ_ENABLED, false),
+                        eqPreset = prefs.getInt(KEY_EQ_PRESET, 0).coerceIn(0, 5),
+                        eqBands = loadEqBands(),
                         audioReactive = prefs.getBoolean(KEY_AUDIO_REACTIVE, true),
                         crossfadeMs = prefs.getInt(KEY_CROSSFADE_MS, 600)
                                 .coerceIn(0, 3000),
@@ -132,6 +135,12 @@ class SettingsStore(private val context: Context) {
                         .putBoolean(KEY_WAVY_RING, cfg.wavyRingEnabled)
                         .putBoolean(KEY_REMEMBER_PLAYBACK, cfg.rememberPlayback)
                         .putBoolean(KEY_REPLAY_GAIN, cfg.replayGain)
+                        .putBoolean(KEY_EQ_ENABLED, cfg.eqEnabled)
+                        .putInt(KEY_EQ_PRESET, cfg.eqPreset.coerceIn(0, 5))
+                        .putString(
+                                KEY_EQ_BANDS,
+                                cfg.eqBands.take(5).joinToString(","),
+                        )
                         .putBoolean(KEY_AUDIO_REACTIVE, cfg.audioReactive)
                         .putInt(KEY_CROSSFADE_MS, cfg.crossfadeMs.coerceIn(0, 3000))
                         .putBoolean(KEY_FLOATING_LYRIC_BAR, cfg.floatingLyricBar)
@@ -147,6 +156,12 @@ class SettingsStore(private val context: Context) {
                         .putString(KEY_LAST_TRACK, trackName)
                         .putLong(KEY_LAST_POS_MS, posMs.coerceAtLeast(0L))
                         .apply()
+        }
+
+        private fun loadEqBands(): List<Int> {
+                val raw = prefs.getString(KEY_EQ_BANDS, null) ?: return listOf(0, 0, 0, 0, 0)
+                val parsed = raw.split(',').mapNotNull { it.trim().toIntOrNull()?.coerceIn(-12, 12) }
+                return if (parsed.size == 5) parsed else listOf(0, 0, 0, 0, 0)
         }
 
         private fun normalizeBitrate(kbps: Int): Int {
@@ -393,6 +408,9 @@ class SettingsStore(private val context: Context) {
                 private const val KEY_WAVY_RING = "wavy_ring_enabled"
                 private const val KEY_REMEMBER_PLAYBACK = "remember_playback"
                 private const val KEY_REPLAY_GAIN = "replay_gain"
+                private const val KEY_EQ_ENABLED = "eq_enabled"
+                private const val KEY_EQ_PRESET = "eq_preset"
+                private const val KEY_EQ_BANDS = "eq_bands"
                 private const val KEY_AUDIO_REACTIVE = "audio_reactive"
                 private const val KEY_CROSSFADE_MS = "crossfade_ms"
                 private const val KEY_FLOATING_LYRIC_BAR = "floating_lyric_bar"

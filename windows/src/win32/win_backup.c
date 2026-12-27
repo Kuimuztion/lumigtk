@@ -133,6 +133,8 @@ static void bak_add(struct bak_list *l, const wchar_t *src, const char *rel)
 
 	if (!src || !rel || !*rel || strlen(rel) >= 500)
 		return;
+	if ((uint32_t)l->count >= BAK_MAX_ENTRIES)
+		return;
 	if (!GetFileAttributesExW(src, GetFileExInfoStandard, &fad))
 		return;
 	if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
@@ -278,8 +280,10 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 			size_t want = rem > 65536 ? 65536 : (size_t)rem;
 			size_t nr = fread(io_buf, 1, want, sf);
 
-			if (nr == 0)
-				break;
+			if (nr == 0) {
+				fclose(sf);
+				goto write_fail;
+			}
 			if (fwrite(io_buf, 1, nr, fp) != nr) {
 				fclose(sf);
 				goto write_fail;
@@ -287,13 +291,6 @@ bool win_backup_export(const wchar_t *dst_path, bool include_audio,
 			rem -= nr;
 		}
 		fclose(sf);
-		while (rem > 0) {
-			uint8_t zero = 0;
-
-			if (fwrite(&zero, 1, 1, fp) != 1)
-				goto write_fail;
-			--rem;
-		}
 	}
 	if (fwrite(BAK_EOF, 1, 8, fp) != 8)
 		goto write_fail;
@@ -464,8 +461,19 @@ bool win_backup_import(const wchar_t *src_path, int *out_files,
 			rem -= nr;
 		}
 		if (df) {
-			if (win_atomic_fclose_replace(df, tmp, dst))
+			bool is_img = strncmp(rel, "covers/", 7) == 0 ||
+				      strncmp(rel, "playlists/", 10) == 0;
+
+			if (ferror(df) || fflush(df) != 0 || fclose(df) != 0) {
+				DeleteFileW(tmp);
+			} else if (is_img && !win_is_safe_image_file(tmp)) {
+				DeleteFileW(tmp);
+			} else if (MoveFileExW(tmp, dst,
+					       MOVEFILE_REPLACE_EXISTING)) {
 				++restored;
+			} else {
+				DeleteFileW(tmp);
+			}
 		}
 	}
 	if (fread(magic, 1, 8, fp) != 8 || memcmp(magic, BAK_EOF, 8) != 0) {
@@ -554,11 +562,33 @@ static char *parse_json_string_at(const char *quote_start, size_t max_bytes)
 				    isxdigit((unsigned char)p[4])) {
 					char hx[5] = { p[1], p[2], p[3], p[4],
 						       '\0' };
-					unsigned int cp =
-						(unsigned int)strtoul(hx, NULL,
-								      16);
+					uint32_t cp =
+						(uint32_t)strtoul(hx, NULL,
+								  16);
 
 					p += 5;
+					/* 合并 UTF-16 代理对，完整保留 Emoji 与生僻字 */
+					if (cp >= 0xD800U && cp <= 0xDBFFU &&
+					    p[0] == '\\' && p[1] == 'u' &&
+					    isxdigit((unsigned char)p[2]) &&
+					    isxdigit((unsigned char)p[3]) &&
+					    isxdigit((unsigned char)p[4]) &&
+					    isxdigit((unsigned char)p[5])) {
+						char lx[5] = { p[2], p[3],
+							       p[4], p[5],
+							       '\0' };
+						uint32_t lo = (uint32_t)strtoul(
+							lx, NULL, 16);
+
+						if (lo >= 0xDC00U &&
+						    lo <= 0xDFFFU) {
+							cp = 0x10000U +
+							     (((cp - 0xD800U)
+							       << 10) |
+							      (lo - 0xDC00U));
+							p += 6;
+						}
+					}
 					if (cp < 0x80U) {
 						out[o++] = (char)cp;
 					} else if (cp < 0x800U) {
@@ -566,9 +596,26 @@ static char *parse_json_string_at(const char *quote_start, size_t max_bytes)
 								  (cp >> 6));
 						out[o++] = (char)(0x80U |
 								  (cp & 0x3FU));
-					} else {
-						out[o++] = (char)(0xE0U |
-								  (cp >> 12));
+					} else if (cp < 0x10000U) {
+						if (cp < 0xD800U ||
+						    cp > 0xDFFFU) {
+							out[o++] = (char)(
+								0xE0U |
+								(cp >> 12));
+							out[o++] = (char)(
+								0x80U |
+								((cp >> 6) &
+								 0x3FU));
+							out[o++] = (char)(
+								0x80U |
+								(cp & 0x3FU));
+						}
+					} else if (cp <= 0x10FFFFU) {
+						out[o++] = (char)(0xF0U |
+								  (cp >> 18));
+						out[o++] = (char)(0x80U |
+								  ((cp >> 12) &
+								   0x3FU));
 						out[o++] = (char)(0x80U |
 								  ((cp >> 6) &
 								   0x3FU));
@@ -1073,15 +1120,56 @@ static bool build_curl_dl_cmdline(const wchar_t *curl_exe,
 			L"\"%ls\" -fsSL --proto =https --max-redirs 0 "
 			L"--connect-timeout 12 --max-time 600 "
 			L"--speed-limit 1024 --speed-time 20 "
-			L"-r %ls -o \"%ls\" \"%ls\"",
+			L"-r %ls -o \"%ls\" -- \"%ls\"",
 			curl_exe, range_spec, tmp_path, url) > 0;
 	}
 	return win_swprintf(
 		out, cap,
 		L"\"%ls\" -fsSL --proto =https --max-redirs 0 "
 		L"--connect-timeout 12 --max-time 600 "
-		L"--speed-limit 1024 --speed-time 20 -o \"%ls\" \"%ls\"",
+		L"--speed-limit 1024 --speed-time 20 -o \"%ls\" -- \"%ls\"",
 		curl_exe, tmp_path, url) > 0;
+}
+
+static HANDLE create_kill_on_close_job(void)
+{
+	HANDLE job = CreateJobObjectW(NULL, NULL);
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+
+	if (!job)
+		return NULL;
+	memset(&jeli, 0, sizeof(jeli));
+	jeli.BasicLimitInformation.LimitFlags =
+		JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+				&jeli, sizeof(jeli));
+	return job;
+}
+
+static void cleanup_old_updates_dir(const wchar_t *upd_dir,
+				    const wchar_t *keep_name)
+{
+	wchar_t pat[WIN_PATH_CAP];
+	WIN32_FIND_DATAW fd;
+	HANDLE hf;
+
+	if (win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", upd_dir) <= 0)
+		return;
+	hf = FindFirstFileW(pat, &fd);
+	if (hf == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		wchar_t full[WIN_PATH_CAP];
+
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			continue;
+		if (keep_name && _wcsicmp(fd.cFileName, keep_name) == 0)
+			continue;
+		if (win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls",
+				 upd_dir, fd.cFileName) > 0)
+			DeleteFileW(full);
+	} while (FindNextFileW(hf, &fd));
+	FindClose(hf);
 }
 
 static uint64_t get_file_size_u64(const wchar_t *path)
@@ -1127,6 +1215,7 @@ static bool download_parallel_parts(const struct update_dl_job *job,
 				    bool *out_cancelled)
 {
 	HANDLE procs[UPD_PARALLEL_PARTS] = { NULL };
+	HANDLE dl_job = create_kill_on_close_job();
 	wchar_t (*part_paths)[WIN_PATH_CAP] = NULL;
 	uint64_t part_expect[UPD_PARALLEL_PARTS] = { 0 };
 	const size_t cmd_cap = WIN_PATH_CAP * 2 + 1024;
@@ -1175,6 +1264,8 @@ static bool download_parallel_parts(const struct update_dl_job *job,
 		if (!CreateProcessW(curl_exe, cmdline, NULL, NULL, FALSE,
 				    CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
 			goto terminate_all;
+		if (dl_job)
+			AssignProcessToJobObject(dl_job, pi.hProcess);
 		CloseHandle(pi.hThread);
 		procs[n_started++] = pi.hProcess;
 	}
@@ -1239,7 +1330,7 @@ static bool download_parallel_parts(const struct update_dl_job *job,
 			fclose(src);
 		}
 		free(buf);
-		if (fclose(dst) != 0)
+		if (ferror(dst) || fflush(dst) != 0 || fclose(dst) != 0)
 			ok = false;
 	}
 	goto cleanup;
@@ -1252,6 +1343,8 @@ terminate_all:
 		}
 	}
 cleanup:
+	if (dl_job)
+		CloseHandle(dl_job);
 	for (i = 0; i < n_started; ++i) {
 		if (procs[i])
 			CloseHandle(procs[i]);
@@ -1295,6 +1388,7 @@ static DWORD WINAPI update_dl_worker(LPVOID arg)
 		win_swprintf(done->message, 256, L"无法创建更新缓存目录");
 		goto finish;
 	}
+	cleanup_old_updates_dir(upd_dir, NULL);
 	win_swprintf(dst_path, WIN_PATH_CAP, L"%ls\\%ls", upd_dir,
 		     job->asset_name);
 	win_swprintf(tmp_path, WIN_PATH_CAP, L"%ls.dl.tmp", dst_path);

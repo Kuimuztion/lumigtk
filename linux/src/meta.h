@@ -66,4 +66,15 @@ void meta_on_delete(const char *track_fname);
  */
 int meta_merge_tags_tsv(const char *tsv_utf8);
 
+/*
+ * meta_reload_cache - 备份恢复后强制失效内存中的标签与统计缓存
+ */
+void meta_reload_cache(void);
+
+/*
+ * meta_get_track_stat - 查询单曲播放次数与最近播放时间戳（走内存缓存）
+ */
+bool meta_get_track_stat(const char *track_fname, uint32_t *out_plays,
+			 int64_t *out_last_epoch);
+
 #endif /* LUMIGTK_META_H */

@@ -62,6 +62,9 @@ struct win_settings {
 	int			crossfade_ms;
 	bool			desktop_lyrics;
 	bool			desktop_lyrics_locked;
+	bool			eq_enabled;
+	int			eq_preset;
+	int			eq_bands[5];
 	wchar_t			last_track[WIN_PATH_CAP];
 	double			last_position_sec;
 	int			colors[3][3];
@@ -76,6 +79,11 @@ struct win_image_buf {
 	uint32_t	height;
 	uint32_t	stride;
 };
+
+/*
+ * win_eq_preset_gains - 按预设编号（0..5）返回 5 段均衡器增益 [-12, +12] dB
+ */
+void win_eq_preset_gains(int preset, int out_bands[5]);
 
 /*
  * win_settings_load - 读取 %LOCALAPPDATA%\lumigtk\settings.ini（向后兼容旧版）

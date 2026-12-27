@@ -166,7 +166,7 @@ static int move_to_index(struct win_queue_nav *q, int target_idx)
 		return -1;
 	if (q->current[0] && _wcsicmp(q->current, q->paths[target_idx]) != 0)
 		push_history(q, q->current);
-	_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[target_idx]);
+	win_swprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[target_idx]);
 	q->current[WIN_PATH_CAP - 1] = L'\0';
 	return target_idx;
 }
@@ -307,7 +307,7 @@ void win_queue_on_selected(struct win_queue_nav *q, const wchar_t *path)
 	}
 	if (q->current[0] && _wcsicmp(q->current, path) != 0)
 		push_history(q, q->current);
-	_snwprintf(q->current, WIN_PATH_CAP, L"%ls", path);
+	win_swprintf(q->current, WIN_PATH_CAP, L"%ls", path);
 	q->current[WIN_PATH_CAP - 1] = L'\0';
 	bag_remove_path(q, path);
 }
@@ -337,7 +337,7 @@ int win_queue_next(struct win_queue_nav *q, bool natural_end)
 	}
 	/* 单曲曲库：任意模式下自然播完或切歌均持续重播 */
 	if (q->count == 1) {
-		_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
+		win_swprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
 		q->current[WIN_PATH_CAP - 1] = L'\0';
 		return 0;
 	}
@@ -370,7 +370,7 @@ int win_queue_prev(struct win_queue_nav *q)
 	if (!q || q->count <= 0)
 		return -1;
 	if (q->count == 1) {
-		_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
+		win_swprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[0]);
 		q->current[WIN_PATH_CAP - 1] = L'\0';
 		return 0;
 	}
@@ -383,7 +383,7 @@ int win_queue_prev(struct win_queue_nav *q)
 
 			free(p);
 			if (hit >= 0 && diff) {
-				_snwprintf(q->current, WIN_PATH_CAP, L"%ls",
+				win_swprintf(q->current, WIN_PATH_CAP, L"%ls",
 					   q->paths[hit]);
 				q->current[WIN_PATH_CAP - 1] = L'\0';
 				return hit;
@@ -400,7 +400,7 @@ int win_queue_prev(struct win_queue_nav *q)
 		prev = q->count - 1;
 	else
 		prev = 0;
-	_snwprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[prev]);
+	win_swprintf(q->current, WIN_PATH_CAP, L"%ls", q->paths[prev]);
 	q->current[WIN_PATH_CAP - 1] = L'\0';
 	return prev;
 }

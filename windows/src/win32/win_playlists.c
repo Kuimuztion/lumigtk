@@ -25,7 +25,7 @@ bool win_playlists_dir(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(base, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\playlists", base);
+	n = win_swprintf(out, cap, L"%ls\\playlists", base);
 	if (n <= 0 || (size_t)n >= cap)
 		return false;
 	return win_ensure_dir(out);
@@ -38,7 +38,7 @@ static bool playlists_tsv_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(base, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\playlists.tsv", base);
+	n = win_swprintf(out, cap, L"%ls\\playlists.tsv", base);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -131,7 +131,7 @@ static bool playlist_append_track(struct win_playlist *pl,
 		pl->tracks = nt;
 		pl->track_cap = ncap;
 	}
-	_snwprintf(pl->tracks[pl->track_count], WIN_PATH_CAP, L"%ls",
+	win_swprintf(pl->tracks[pl->track_count], WIN_PATH_CAP, L"%ls",
 		   track_fname);
 	pl->tracks[pl->track_count][WIN_PATH_CAP - 1] = L'\0';
 	++pl->track_count;
@@ -197,13 +197,13 @@ void win_playlists_load(struct win_playlist_store *store)
 				pl = store_push(store);
 				if (pl) {
 					cur_idx = store->count - 1;
-					_snwprintf(pl->id, 48, L"%ls", wid);
+					win_swprintf(pl->id, 48, L"%ls", wid);
 					pl->id[47] = L'\0';
 					sanitize_field(pl->name, 128, wname);
 					if (wcov &&
 					    (_wcsicmp(wcov, WIN_COVER_NONE) == 0 ||
 					     win_is_safe_basename(wcov))) {
-						_snwprintf(pl->cover_file, 256,
+						win_swprintf(pl->cover_file, 256,
 							   L"%ls", wcov);
 						pl->cover_file[255] = L'\0';
 					}
@@ -260,7 +260,7 @@ bool win_playlists_save(const struct win_playlist_store *store)
 
 	if (!store || !playlists_tsv_path(path, WIN_PATH_CAP))
 		return false;
-	_snwprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls.tmp", path);
 	tmp[WIN_PATH_CAP - 1] = L'\0';
 	fp = _wfopen(tmp, L"wb");
 	if (!fp)
@@ -308,7 +308,7 @@ static void delete_cover_if_unused(const struct win_playlist_store *store,
 	}
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return;
-	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, cover_file);
+	win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, cover_file);
 	full[WIN_PATH_CAP - 1] = L'\0';
 	DeleteFileW(full);
 }
@@ -331,9 +331,9 @@ int win_playlists_create(struct win_playlist_store *store,
 		return -1;
 	tick = GetTickCount64();
 	++seq;
-	_snwprintf(pl->id, 48, L"pl_%llx_%u", (unsigned long long)tick, seq);
+	win_swprintf(pl->id, 48, L"pl_%llx_%u", (unsigned long long)tick, seq);
 	pl->id[47] = L'\0';
-	_snwprintf(pl->name, 128, L"%ls", clean);
+	win_swprintf(pl->name, 128, L"%ls", clean);
 	pl->name[127] = L'\0';
 	win_playlists_save(store);
 	return store->count - 1;
@@ -349,7 +349,7 @@ bool win_playlists_rename(struct win_playlist_store *store, int idx,
 	sanitize_field(clean, 128, new_name);
 	if (!clean[0])
 		return false;
-	_snwprintf(store->items[idx].name, 128, L"%ls", clean);
+	win_swprintf(store->items[idx].name, 128, L"%ls", clean);
 	store->items[idx].name[127] = L'\0';
 	return win_playlists_save(store);
 }
@@ -361,7 +361,7 @@ bool win_playlists_delete(struct win_playlist_store *store, int idx)
 
 	if (!store || idx < 0 || idx >= store->count)
 		return false;
-	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	win_swprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
 	old_cov[255] = L'\0';
 	playlist_free_one(&store->items[idx]);
 	for (i = idx; i + 1 < store->count; ++i)
@@ -388,7 +388,7 @@ bool win_playlists_set_cover_cropped(struct win_playlist_store *store, int idx,
 		return false;
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.pl_%08lx_%ld.tmp",
+	win_swprintf(tmp_path, WIN_PATH_CAP, L"%ls\\.pl_%08lx_%ld.tmp",
 		   dir, (unsigned long)GetCurrentProcessId(),
 		   (long)InterlockedIncrement(&pl_seq));
 	tmp_path[WIN_PATH_CAP - 1] = L'\0';
@@ -401,9 +401,9 @@ bool win_playlists_set_cover_cropped(struct win_playlist_store *store, int idx,
 		return false;
 	}
 	/* 歌单封面按内容 SHA-256 去重：多个歌单共用同一封面仅存一份 */
-	_snwprintf(fname, 256, L"pl_%ls.jpg", hex);
+	win_swprintf(fname, 256, L"pl_%ls.jpg", hex);
 	fname[255] = L'\0';
-	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fname);
 	dst[WIN_PATH_CAP - 1] = L'\0';
 	if (win_is_regular_file(dst)) {
 		DeleteFileW(tmp_path);
@@ -412,9 +412,9 @@ bool win_playlists_set_cover_cropped(struct win_playlist_store *store, int idx,
 		return false;
 	}
 
-	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	win_swprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
 	old_cov[255] = L'\0';
-	_snwprintf(store->items[idx].cover_file, 256, L"%ls", fname);
+	win_swprintf(store->items[idx].cover_file, 256, L"%ls", fname);
 	store->items[idx].cover_file[255] = L'\0';
 	if (old_cov[0] && _wcsicmp(old_cov, fname) != 0)
 		delete_cover_if_unused(store, old_cov, idx);
@@ -434,9 +434,9 @@ bool win_playlists_set_cover_none(struct win_playlist_store *store, int idx)
 
 	if (!store || idx < 0 || idx >= store->count)
 		return false;
-	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	win_swprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
 	old_cov[255] = L'\0';
-	_snwprintf(store->items[idx].cover_file, 256, L"%ls", WIN_COVER_NONE);
+	win_swprintf(store->items[idx].cover_file, 256, L"%ls", WIN_COVER_NONE);
 	store->items[idx].cover_file[255] = L'\0';
 	if (old_cov[0] && _wcsicmp(old_cov, WIN_COVER_NONE) != 0)
 		delete_cover_if_unused(store, old_cov, idx);
@@ -451,7 +451,7 @@ bool win_playlists_clear_cover(struct win_playlist_store *store, int idx)
 		return false;
 	if (!store->items[idx].cover_file[0])
 		return false;
-	_snwprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
+	win_swprintf(old_cov, 256, L"%ls", store->items[idx].cover_file);
 	old_cov[255] = L'\0';
 	store->items[idx].cover_file[0] = L'\0';
 	if (old_cov[0] && _wcsicmp(old_cov, WIN_COVER_NONE) != 0)
@@ -476,11 +476,11 @@ bool win_playlists_cover_path(const struct win_playlist *pl, wchar_t *out,
 	out[0] = L'\0';
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, pl->cover_file);
+	win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, pl->cover_file);
 	full[WIN_PATH_CAP - 1] = L'\0';
 	if (!win_is_regular_file(full))
 		return false;
-	_snwprintf(out, cap, L"%ls", full);
+	win_swprintf(out, cap, L"%ls", full);
 	out[cap - 1] = L'\0';
 	return true;
 }
@@ -527,7 +527,8 @@ bool win_playlists_remove_track(struct win_playlist_store *store, int idx,
 	for (i = 0; i < pl->track_count; ++i) {
 		if (_wcsicmp(pl->tracks[i], track_fname) == 0) {
 			for (j = i; j + 1 < pl->track_count; ++j)
-				wcscpy(pl->tracks[j], pl->tracks[j + 1]);
+				win_swprintf(pl->tracks[j], WIN_PATH_CAP,
+					     L"%ls", pl->tracks[j + 1]);
 			--pl->track_count;
 			win_playlists_save(store);
 			return true;
@@ -553,7 +554,7 @@ void win_playlists_on_track_rename(struct win_playlist_store *store,
 
 		for (j = 0; j < pl->track_count; ++j) {
 			if (_wcsicmp(pl->tracks[j], old_fname) == 0) {
-				_snwprintf(pl->tracks[j], WIN_PATH_CAP, L"%ls",
+				win_swprintf(pl->tracks[j], WIN_PATH_CAP, L"%ls",
 					   new_fname);
 				pl->tracks[j][WIN_PATH_CAP - 1] = L'\0';
 				dirty = true;
@@ -580,8 +581,9 @@ void win_playlists_on_track_delete(struct win_playlist_store *store,
 		for (j = 0; j < pl->track_count; ) {
 			if (_wcsicmp(pl->tracks[j], track_fname) == 0) {
 				for (k = j; k + 1 < pl->track_count; ++k)
-					wcscpy(pl->tracks[k],
-					       pl->tracks[k + 1]);
+					win_swprintf(pl->tracks[k],
+						     WIN_PATH_CAP, L"%ls",
+						     pl->tracks[k + 1]);
 				--pl->track_count;
 				dirty = true;
 			} else {
@@ -606,15 +608,17 @@ bool win_playlists_move_track(struct win_playlist_store *store, int pl_idx,
 	if (from_idx < 0 || from_idx >= pl->track_count ||
 	    to_idx < 0 || to_idx >= pl->track_count || from_idx == to_idx)
 		return false;
-	wcscpy(tmp, pl->tracks[from_idx]);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls", pl->tracks[from_idx]);
 	if (from_idx < to_idx) {
 		for (i = from_idx; i < to_idx; ++i)
-			wcscpy(pl->tracks[i], pl->tracks[i + 1]);
+			win_swprintf(pl->tracks[i], WIN_PATH_CAP, L"%ls",
+				     pl->tracks[i + 1]);
 	} else {
 		for (i = from_idx; i > to_idx; --i)
-			wcscpy(pl->tracks[i], pl->tracks[i - 1]);
+			win_swprintf(pl->tracks[i], WIN_PATH_CAP, L"%ls",
+				     pl->tracks[i - 1]);
 	}
-	wcscpy(pl->tracks[to_idx], tmp);
+	win_swprintf(pl->tracks[to_idx], WIN_PATH_CAP, L"%ls", tmp);
 	return win_playlists_save(store);
 }
 
@@ -627,7 +631,7 @@ static bool favorites_tsv_path(wchar_t *out, size_t cap)
 
 	if (!win_config_dir(base, WIN_PATH_CAP))
 		return false;
-	n = _snwprintf(out, cap, L"%ls\\favorites.tsv", base);
+	n = win_swprintf(out, cap, L"%ls\\favorites.tsv", base);
 	return n > 0 && (size_t)n < cap;
 }
 
@@ -656,7 +660,7 @@ static bool fav_append(struct win_favorites_store *fav,
 		fav->tracks = nt;
 		fav->cap = ncap;
 	}
-	_snwprintf(fav->tracks[fav->count], WIN_PATH_CAP, L"%ls", track_fname);
+	win_swprintf(fav->tracks[fav->count], WIN_PATH_CAP, L"%ls", track_fname);
 	fav->tracks[fav->count][WIN_PATH_CAP - 1] = L'\0';
 	++fav->count;
 	return true;
@@ -755,7 +759,8 @@ bool win_favorites_toggle(struct win_favorites_store *fav,
 	for (i = 0; i < fav->count; ++i) {
 		if (_wcsicmp(fav->tracks[i], track_fname) == 0) {
 			for (j = i; j + 1 < fav->count; ++j)
-				wcscpy(fav->tracks[j], fav->tracks[j + 1]);
+				win_swprintf(fav->tracks[j], WIN_PATH_CAP,
+					     L"%ls", fav->tracks[j + 1]);
 			--fav->count;
 			win_favorites_save(fav);
 			return false;
@@ -777,15 +782,17 @@ bool win_favorites_move(struct win_favorites_store *fav,
 	if (!fav || from_idx < 0 || from_idx >= fav->count ||
 	    to_idx < 0 || to_idx >= fav->count || from_idx == to_idx)
 		return false;
-	wcscpy(tmp, fav->tracks[from_idx]);
+	win_swprintf(tmp, WIN_PATH_CAP, L"%ls", fav->tracks[from_idx]);
 	if (from_idx < to_idx) {
 		for (i = from_idx; i < to_idx; ++i)
-			wcscpy(fav->tracks[i], fav->tracks[i + 1]);
+			win_swprintf(fav->tracks[i], WIN_PATH_CAP, L"%ls",
+				     fav->tracks[i + 1]);
 	} else {
 		for (i = from_idx; i > to_idx; --i)
-			wcscpy(fav->tracks[i], fav->tracks[i - 1]);
+			win_swprintf(fav->tracks[i], WIN_PATH_CAP, L"%ls",
+				     fav->tracks[i - 1]);
 	}
-	wcscpy(fav->tracks[to_idx], tmp);
+	win_swprintf(fav->tracks[to_idx], WIN_PATH_CAP, L"%ls", tmp);
 	return win_favorites_save(fav);
 }
 
@@ -802,7 +809,7 @@ void win_favorites_on_track_rename(struct win_favorites_store *fav,
 		return;
 	for (i = 0; i < fav->count; ++i) {
 		if (_wcsicmp(fav->tracks[i], old_fname) == 0) {
-			_snwprintf(fav->tracks[i], WIN_PATH_CAP, L"%ls",
+			win_swprintf(fav->tracks[i], WIN_PATH_CAP, L"%ls",
 				   new_fname);
 			fav->tracks[i][WIN_PATH_CAP - 1] = L'\0';
 			dirty = true;
@@ -824,7 +831,8 @@ void win_favorites_on_track_delete(struct win_favorites_store *fav,
 	for (i = 0; i < fav->count; ) {
 		if (_wcsicmp(fav->tracks[i], track_fname) == 0) {
 			for (j = i; j + 1 < fav->count; ++j)
-				wcscpy(fav->tracks[j], fav->tracks[j + 1]);
+				win_swprintf(fav->tracks[j], WIN_PATH_CAP,
+					     L"%ls", fav->tracks[j + 1]);
 			--fav->count;
 			dirty = true;
 		} else {
@@ -979,11 +987,11 @@ bool win_home_cover_get(enum win_home_card card, wchar_t *out, size_t cap)
 			return true;
 		}
 	}
-	_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
+	win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
 	full[WIN_PATH_CAP - 1] = L'\0';
 	if (!win_is_regular_file(full))
 		return false;
-	_snwprintf(out, cap, L"%ls", full);
+	win_swprintf(out, cap, L"%ls", full);
 	out[cap - 1] = L'\0';
 	return true;
 }
@@ -1001,7 +1009,7 @@ bool win_home_cover_set_cropped(enum win_home_card card,
 		return false;
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return false;
-	_snwprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
+	win_swprintf(dst, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
 	dst[WIN_PATH_CAP - 1] = L'\0';
 	if (!win_covers_save_cropped_image(src_image, dst, cx, cy, cw, ch, 960))
 		return false;
@@ -1046,7 +1054,7 @@ bool win_home_cover_clear(enum win_home_card card)
 	if (!fn)
 		return false;
 	if (win_playlists_dir(dir, WIN_PATH_CAP)) {
-		_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
+		win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir, fn);
 		full[WIN_PATH_CAP - 1] = L'\0';
 		if (DeleteFileW(full) != FALSE)
 			changed = true;
@@ -1091,7 +1099,7 @@ static uint64_t scan_orphan_playlist_covers(bool remove_files)
 	if (!win_playlists_dir(dir, WIN_PATH_CAP))
 		return 0;
 	win_playlists_load(&st);
-	_snwprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
+	win_swprintf(pat, WIN_PATH_CAP, L"%ls\\*", dir);
 	pat[WIN_PATH_CAP - 1] = L'\0';
 
 	h = FindFirstFileW(pat, &fd);
@@ -1110,7 +1118,7 @@ static uint64_t scan_orphan_playlist_covers(bool remove_files)
 				bytes += fsz;
 				continue;
 			}
-			_snwprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir,
+			win_swprintf(full, WIN_PATH_CAP, L"%ls\\%ls", dir,
 				   fd.cFileName);
 			full[WIN_PATH_CAP - 1] = L'\0';
 			if (DeleteFileW(full))

@@ -59,6 +59,12 @@ class TrackMetaStore(private val context: Context) {
                 }
         }
 
+        fun loadAllStatsMap(): Map<String, TrackStatRecord> {
+                synchronized(lock) {
+                        return LinkedHashMap(loadStatsLocked())
+                }
+        }
+
         fun mergeTagsTsv(tsvText: String): Int {
                 if (tsvText.isBlank()) return 0
                 var added = 0

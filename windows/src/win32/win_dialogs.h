@@ -38,17 +38,21 @@ struct win_settings_callbacks {
 	void	(*on_tray_changed)(bool enabled, void *ctx);
 	void	(*on_hotkeys_changed)(bool enabled, void *ctx);
 	void	(*on_replay_gain_changed)(bool enabled, void *ctx);
+	void	(*on_eq_changed)(bool enabled, int preset, const int bands[5],
+				 void *ctx);
 	void	(*on_audio_reactive_changed)(bool enabled, void *ctx);
 	void	(*on_crossfade_changed)(int ms, void *ctx);
 	void	(*on_desktop_lyrics_changed)(bool enabled, void *ctx);
 	void	(*on_desktop_lyrics_lock_changed)(bool locked, void *ctx);
 	void	(*on_toggle_mini_mode)(void *ctx);
 	void	(*on_open_stats)(void *ctx);
+	void	(*on_export_stats_poster)(void *ctx);
 	void	(*on_open_lan_sync)(void *ctx);
 	void	(*on_export_backup)(void *ctx);
 	void	(*on_import_backup)(void *ctx);
 	void	(*on_check_update)(void *ctx);
 	void	(*on_import_local_audio)(void *ctx);
+	void	(*on_import_local_folder)(void *ctx);
 	void	(*on_clear_temp_cache)(void *ctx);
 	void	(*on_import_cookies)(void *ctx);
 	void	(*on_clear_cookies)(void *ctx);
@@ -75,6 +79,26 @@ bool win_pick_lrc_file(HWND owner, wchar_t *out, size_t cap);
  * win_pick_local_audio - 弹出系统原生文件选择对话框选取本地音频文件
  */
 bool win_pick_local_audio(HWND owner, wchar_t *out, size_t cap);
+
+/*
+ * win_pick_folder - 弹出系统原生文件夹选择框（用于整夹扫描导入本地音乐）
+ */
+bool win_pick_folder(HWND owner, wchar_t *out, size_t cap);
+
+/*
+ * win_pick_save_png - 弹出系统保存对话框选择 PNG 海报导出路径
+ */
+bool win_pick_save_png(HWND owner, const wchar_t *default_name,
+		       wchar_t *out, size_t cap);
+
+/*
+ * win_open_lyrics_editor - 弹出应用内多行 LRC 歌词编辑模态窗口
+ * @out_text: 输出新分配的 UTF-16 歌词全文（调用者 free），取消时置 NULL
+ */
+bool win_open_lyrics_editor(HWND owner, struct win_gfx *gfx,
+			    const struct win_settings *cfg,
+			    const wchar_t *track_title,
+			    const wchar_t *init_text, wchar_t **out_text);
 
 /*
  * win_pick_cookies_file - 弹出系统原生文件选择对话框选取 cookies.txt

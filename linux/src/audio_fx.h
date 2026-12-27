@@ -47,6 +47,16 @@ void audio_fx_clear_active_envelope(void);
 double audio_fx_sample_energy(int64_t pos_ms);
 
 /*
+ * audio_fx_sample_waveform - 将当前活跃能量包络重采样为固定条数波形柱 [0.0, 1.0]
+ */
+bool audio_fx_sample_waveform(double *out_bars, int bar_count);
+
+/*
+ * audio_fx_reload_cache - 备份恢复后强制失效内存中的响度表缓存
+ */
+void audio_fx_reload_cache(void);
+
+/*
  * audio_fx_trim_async - 后台执行毫秒级无损裁剪（ffmpeg -c copy）并原子替换原文件
  */
 bool audio_fx_trim_async(const char *audio_path, const char *track_fname,

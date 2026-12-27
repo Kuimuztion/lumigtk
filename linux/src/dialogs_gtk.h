@@ -35,6 +35,10 @@ void lumi_open_name_dialog(GtkWindow *parent, const char *title,
 			   const char *confirm_label, name_dialog_cb on_ok,
 			   void *data, GDestroyNotify destroy_data);
 
+void lumi_open_lyrics_editor(GtkWindow *parent, const char *track_title,
+			     const char *init_text, name_dialog_cb on_save,
+			     void *data, GDestroyNotify destroy_data);
+
 void lumi_open_confirm_delete(GtkWindow *parent, const char *title,
 			      const char *message, confirm_dialog_cb on_ok,
 			      void *data, GDestroyNotify destroy_data);
@@ -74,17 +78,21 @@ struct settings_callbacks {
 	void (*on_bitrate_changed)(int kbps, void *data);
 	void (*on_optimize_toggle)(bool enabled, void *data);
 	void (*on_import_local)(GtkWindow *win, void *data);
+	void (*on_import_folder)(GtkWindow *win, void *data);
 	void (*on_open_audio_dir)(void *data);
 	void (*on_clear_cache)(void *data);
 	void (*on_import_cookies)(GtkWindow *win, void *data);
 	void (*on_clear_cookies)(void *data);
 	void (*on_update_ytdl)(void *data);
 	void (*on_replay_gain_toggle)(bool enabled, void *data);
+	void (*on_eq_changed)(bool enabled, int preset, const int bands[5],
+			      void *data);
 	void (*on_audio_reactive_toggle)(bool enabled, void *data);
 	void (*on_crossfade_changed)(int ms, void *data);
 	void (*on_desktop_lyrics_toggle)(bool enabled, void *data);
 	void (*on_toggle_mini_mode)(void *data);
 	void (*on_open_stats)(GtkWindow *win, void *data);
+	void (*on_export_stats_poster)(GtkWindow *win, void *data);
 	void (*on_open_lan_sync)(GtkWindow *win, void *data);
 	void (*on_export_backup)(GtkWindow *win, void *data);
 	void (*on_import_backup)(GtkWindow *win, void *data);

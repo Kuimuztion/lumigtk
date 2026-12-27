@@ -352,9 +352,12 @@ object DesktopLyricsOverlay {
                                                 dragging = true
                                         }
                                         if (dragging) {
-                                                val maxX = dm.widthPixels / 2
-                                                val maxY = (dm.heightPixels -
-                                                        (56f * density).toInt())
+                                                // 动态读取当前屏幕尺寸，适配横竖屏切换与折叠屏展开
+                                                val curDm = appCtx.resources.displayMetrics
+                                                val curDensity = curDm.density
+                                                val maxX = curDm.widthPixels / 2
+                                                val maxY = (curDm.heightPixels -
+                                                        (56f * curDensity).toInt())
                                                         .coerceAtLeast(0)
                                                 lp.x = (startX + dx.toInt())
                                                         .coerceIn(-maxX, maxX)

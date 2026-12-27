@@ -29,14 +29,13 @@ android {
   compileSdk {
     version = release(37)
   }
-  buildToolsVersion = "36.0.0"
 
   defaultConfig {
     applicationId = "dev.lumigtk.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 19
-    versionName = "1.4.4"
+    versionCode = 20
+    versionName = "1.5.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
