@@ -473,13 +473,18 @@ bool audio_fx_sample_waveform(double *out_bars, int bar_count)
 		return false;
 	g_mutex_lock(&fx_lock);
 	if (active_env && active_env_len > 0) {
+		double min_v = 1.0;
+		double max_v = 0.0;
+
 		for (i = 0; i < bar_count; ++i) {
 			uint32_t s0 = (uint32_t)(((uint64_t)i * active_env_len) /
 						 (uint64_t)bar_count);
 			uint32_t s1 = (uint32_t)(((uint64_t)(i + 1) *
 						  active_env_len) /
 						 (uint64_t)bar_count);
-			uint8_t peak = 0;
+			double sum_sq = 0.0;
+			int n = 0;
+			double rms;
 			uint32_t k;
 
 			if (s0 >= active_env_len)
@@ -489,10 +494,33 @@ bool audio_fx_sample_waveform(double *out_bars, int bar_count)
 			if (s1 > active_env_len)
 				s1 = active_env_len;
 			for (k = s0; k < s1; ++k) {
-				if (active_env[k] > peak)
-					peak = active_env[k];
+				double v = (double)active_env[k] / 255.0;
+
+				sum_sq += v * v;
+				++n;
 			}
-			out_bars[i] = (double)peak / 255.0;
+			rms = n > 0 ? sqrt(sum_sq / (double)n) : 0.0;
+			out_bars[i] = rms;
+			if (rms < min_v)
+				min_v = rms;
+			if (rms > max_v)
+				max_v = rms;
+		}
+		{
+			double span = max_v - min_v;
+
+			if (span > 0.03) {
+				for (i = 0; i < bar_count; ++i) {
+					double nv = (out_bars[i] - min_v) / span;
+
+					if (nv < 0.0)
+						nv = 0.0;
+					if (nv > 1.0)
+						nv = 1.0;
+					out_bars[i] = 0.08 +
+						      0.92 * pow(nv, 1.35);
+				}
+			}
 		}
 		ok = true;
 	}

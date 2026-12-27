@@ -561,7 +561,7 @@ fun TrackActionSheet(
                         )
                         ActionSheetRow(
                                 icon = Icons.Rounded.AutoAwesome,
-                                label = "尝试匹配在线歌词",
+                                label = "匹配/翻译双语歌词",
                                 tint = pal.onSurface,
                                 onClick = {
                                         onDismiss()

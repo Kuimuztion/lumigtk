@@ -606,12 +606,17 @@ bool win_audio_fx_sample_waveform(float *out_bars, int bar_count)
 		return false;
 	lock_fx();
 	if (g_active_env && g_active_env_len > 0) {
+		float min_v = 1.0f;
+		float max_v = 0.0f;
+
 		for (i = 0; i < bar_count; ++i) {
 			int s0 = (int)(((int64_t)i * g_active_env_len) /
 				       bar_count);
 			int s1 = (int)(((int64_t)(i + 1) * g_active_env_len) /
 				       bar_count);
-			uint8_t peak = 0;
+			double sum_sq = 0.0;
+			int n = 0;
+			float rms;
 			int k;
 
 			if (s0 < 0)
@@ -623,10 +628,34 @@ bool win_audio_fx_sample_waveform(float *out_bars, int bar_count)
 			if (s1 > g_active_env_len)
 				s1 = g_active_env_len;
 			for (k = s0; k < s1; ++k) {
-				if (g_active_env[k] > peak)
-					peak = g_active_env[k];
+				double v = (double)g_active_env[k] / 255.0;
+
+				sum_sq += v * v;
+				++n;
 			}
-			out_bars[i] = (float)peak / 255.0f;
+			rms = n > 0 ? (float)sqrt(sum_sq / (double)n) : 0.0f;
+			out_bars[i] = rms;
+			if (rms < min_v)
+				min_v = rms;
+			if (rms > max_v)
+				max_v = rms;
+		}
+		/* 动态对比度拉伸 + 轻微伽马曲线：让前奏/副歌起伏清晰分明 */
+		{
+			float span = max_v - min_v;
+
+			if (span > 0.03f) {
+				for (i = 0; i < bar_count; ++i) {
+					float nv = (out_bars[i] - min_v) / span;
+
+					if (nv < 0.0f)
+						nv = 0.0f;
+					if (nv > 1.0f)
+						nv = 1.0f;
+					out_bars[i] = 0.08f +
+						      0.92f * powf(nv, 1.35f);
+				}
+			}
 		}
 		ok = true;
 	}

@@ -282,6 +282,7 @@ struct app_state {
 	bool			fetching_lyrics;
 	float			lyric_scroll_y;
 	float			lyric_target_y;
+	DWORD			lyric_manual_until_ms;
 
 	/* 视图状态与丝滑页面过渡动画 */
 	enum app_view		view;
@@ -528,7 +529,7 @@ static const wchar_t *const track_menu_labels[TRACK_MENU_ITEMS] = {
 	L"更换封面",
 	L"恢复默认封面",
 	L"导入歌词 (.lrc)",
-	L"尝试匹配在线歌词",
+	L"匹配/翻译双语歌词",
 	L"编辑标签 (#标签)",
 	L"无损裁剪片头/片尾",
 	L"重命名曲目",
@@ -1738,6 +1739,7 @@ static void clear_current_cover_and_lyrics(void)
 	win_audio_fx_clear_active_envelope();
 	g_app.lyric_scroll_y = 0.0f;
 	g_app.lyric_target_y = 0.0f;
+	g_app.lyric_manual_until_ms = 0;
 	recompute_active_palette();
 }
 
@@ -5869,7 +5871,7 @@ static void paint_bottom_panel(void)
 
 		win_draw_waveform_slider(
 			g_app.rt, g_app.br, g_app.rc_seek, g_app.wf_bars, 64,
-			frac, ab_a, ab_b,
+			frac, ab_a, ab_b, g_app.wave_phase, g_app.wave_amp,
 			g_app.hover_kind == HIT_SEEK || g_app.seek_dragging,
 			&g_app.pal);
 	} else {
@@ -6012,8 +6014,10 @@ static void paint_now_playing_lyrics(int64_t show_pos)
 			step_h - view_h * 0.42f;
 	if (target_scroll < 0.0f)
 		target_scroll = 0.0f;
-	g_app.lyric_target_y = target_scroll;
-	if (fabsf(g_app.lyric_scroll_y - target_scroll) > 0.35f)
+	/* 用户手动滚轮查阅歌词后 4 秒内暂停自动回中，避免抢滚动条 */
+	if (GetTickCount() >= g_app.lyric_manual_until_ms)
+		g_app.lyric_target_y = target_scroll;
+	if (fabsf(g_app.lyric_scroll_y - g_app.lyric_target_y) > 0.35f)
 		sync_anim_timer();
 
 	{
@@ -6317,7 +6321,7 @@ static void paint_now_playing_page(void)
 
 		win_draw_waveform_slider(
 			g_app.rt, g_app.br, g_app.rc_seek, g_app.wf_bars, 64,
-			frac, ab_a, ab_b,
+			frac, ab_a, ab_b, g_app.wave_phase, g_app.wave_amp,
 			g_app.hover_kind == HIT_SEEK || g_app.seek_dragging,
 			&g_app.pal);
 	} else {
@@ -8085,9 +8089,10 @@ static void step_animations(void)
 	float energy = (playing && g_app.cfg.audio_reactive)
 		       ? win_audio_fx_sample_energy(g_app.last_pos / 1000000LL)
 		       : 0.0f;
+	float energy_dyn = energy > 0.0f ? powf(energy, 1.55f) : 0.0f;
 	float target_amp = playing
 			   ? (g_app.cfg.audio_reactive
-				? (1.5f + energy * 3.3f) : 2.6f)
+				? (0.7f + energy_dyn * 5.6f) : 2.8f)
 			   : 0.0f;
 	float target_menu = g_app.mode_menu_open ? 1.0f : 0.0f;
 	float target_np = g_app.now_playing_open ? 1.0f : 0.0f;
@@ -8748,6 +8753,24 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp,
 						g_app.max_scroll;
 				sync_anim_timer();
 			}
+		} else if (g_app.np_split_mode && g_app.lyrics.count > 0 &&
+			   win_pt_in_rect(cx, cy, g_app.rc_np_lyrics)) {
+			float step_h = current_lyric_step_h();
+			float view_h = g_app.rc_np_lyrics.bottom -
+				       g_app.rc_np_lyrics.top;
+			float max_ls = (float)g_app.lyrics.count * step_h -
+				       view_h * 0.5f;
+
+			if (max_ls < 0.0f)
+				max_ls = 0.0f;
+			g_app.lyric_target_y -=
+				((float)delta / 120.0f) * (step_h * 2.0f);
+			if (g_app.lyric_target_y < 0.0f)
+				g_app.lyric_target_y = 0.0f;
+			if (g_app.lyric_target_y > max_ls)
+				g_app.lyric_target_y = max_ls;
+			g_app.lyric_manual_until_ms = GetTickCount() + 4000;
+			sync_anim_timer();
 		}
 		return 0;
 	}

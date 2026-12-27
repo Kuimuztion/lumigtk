@@ -431,6 +431,11 @@ class LyricsManager(private val context: Context) {
                 var biliNeedsCookie = false
                 val srcUrl = getTrackSource(trackFileName)
 
+                var ok = false
+                var totalLines = 0
+                var transLines = 0
+                var srcLabel = ""
+
                 // 1. 优先尝试来源视频平台字幕（B 站 CC / YouTube 字幕）
                 if (srcUrl.isNotEmpty()) {
                         val bili = parseBiliRef(srcUrl)
@@ -442,11 +447,13 @@ class LyricsManager(private val context: Context) {
                                 )
                                 if (locked) biliNeedsCookie = true
                                 if (hit) {
-                                        return Pair(true, "已匹配同步歌词（视频字幕）")
+                                        ok = true
+                                        srcLabel = "视频字幕"
                                 }
                         } else if ("youtube.com" in srcUrl || "youtu.be" in srcUrl) {
                                 if (tryFetchYouTubeCaptions(srcUrl, dst)) {
-                                        return Pair(true, "已匹配同步歌词（视频字幕）")
+                                        ok = true
+                                        srcLabel = "视频字幕"
                                 }
                         }
                 } else {
@@ -454,26 +461,69 @@ class LyricsManager(private val context: Context) {
                         val (hit, locked) = tryFetchBiliSubBySearch(query, trackFileName)
                         if (locked) biliNeedsCookie = true
                         if (hit) {
-                                return Pair(true, "已匹配同步歌词（视频字幕）")
+                                ok = true
+                                srcLabel = "视频字幕"
                         }
                 }
 
-                // 3. 网易云音乐公开同步歌词接口（中文/日文/游戏原声/翻唱高命中）
-                val neCount1 = tryFetchNetEase(query, dst)
-                if (neCount1 >= 3) {
-                        return Pair(true, "已匹配同步歌词（网易云音乐，$neCount1 句）")
+                // 3. 网易云音乐公开同步歌词接口（含官方 tlyric 中文翻译自动合并）
+                if (!ok) {
+                        val (lc, tc) = tryFetchNetEase(query, dst)
+                        if (lc >= 3) {
+                                ok = true
+                                totalLines = lc
+                                transLines = tc
+                                srcLabel = if (tc > 0) "网易云音乐·双语" else "网易云音乐"
+                        }
                 }
-                if (!query.equals(rawTitle.trim(), ignoreCase = true)) {
-                        val neCount2 = tryFetchNetEase(rawTitle.trim(), dst)
-                        if (neCount2 >= 3) {
-                                return Pair(true, "已匹配同步歌词（网易云音乐，$neCount2 句）")
+                if (!ok && !query.equals(rawTitle.trim(), ignoreCase = true)) {
+                        val (lc, tc) = tryFetchNetEase(rawTitle.trim(), dst)
+                        if (lc >= 3) {
+                                ok = true
+                                totalLines = lc
+                                transLines = tc
+                                srcLabel = if (tc > 0) "网易云音乐·双语" else "网易云音乐"
                         }
                 }
 
                 // 4. 回退 LRCLIB 国际公开同步歌词库
-                val lrcCount = tryFetchLrclib(query, dst)
-                if (lrcCount >= 3) {
-                        return Pair(true, "已匹配同步歌词（LRCLIB，$lrcCount 句）")
+                if (!ok) {
+                        val lc = tryFetchLrclib(query, dst)
+                        if (lc >= 3) {
+                                ok = true
+                                totalLines = lc
+                                srcLabel = "LRCLIB"
+                        }
+                }
+
+                // 5. 若为外语歌词且无译文（含旧版本曲库已存 .lrc），自动免 Key 补全中文翻译
+                if (ok && transLines == 0) {
+                        val autoTr = ensureBilingualFile(dst)
+                        if (autoTr > 0) {
+                                transLines = autoTr
+                                srcLabel = "在线翻译·双语"
+                        }
+                } else if (!ok) {
+                        val autoTr = ensureBilingualFile(dst)
+                        if (autoTr > 0) {
+                                ok = true
+                                transLines = autoTr
+                                srcLabel = "现有歌词·已补翻译"
+                        }
+                }
+
+                if (ok) {
+                        val msg = when {
+                                totalLines > 0 && transLines > 0 ->
+                                        "已匹配双语歌词（$srcLabel，$totalLines 句 / $transLines 译）"
+                                totalLines > 0 ->
+                                        "已匹配同步歌词（$srcLabel，$totalLines 句）"
+                                transLines > 0 ->
+                                        "已补充双语翻译（$srcLabel，$transLines 句）"
+                                else ->
+                                        "已匹配同步歌词（$srcLabel）"
+                        }
+                        return Pair(true, msg)
                 }
 
                 if (biliNeedsCookie) {
@@ -723,40 +773,246 @@ class LyricsManager(private val context: Context) {
                 return convertSrtTextToLrc(vtt, dst)
         }
 
-        private fun tryFetchNetEase(query: String, dst: File): Int {
+        private fun normalizeTitle(s: String): String {
+                val sb = StringBuilder(s.length)
+                for (ch in s) {
+                        if (ch.code > 0x20 && ch !in "()[]【】（）-—_·.,!?\"'") {
+                                sb.append(ch.lowercaseChar())
+                        }
+                }
+                return sb.toString()
+        }
+
+        private fun isTitleRelevant(query: String, songName: String): Boolean {
+                val ql = normalizeTitle(query)
+                val nl = normalizeTitle(songName)
+                if (ql.isEmpty() || nl.isEmpty()) return false
+                if (ql in nl || nl in ql) return true
+                if (ql.length >= 2 && nl.length >= 2) {
+                        for (i in 0 until nl.length - 1) {
+                                if (ql.contains(nl.substring(i, i + 2))) {
+                                        return true
+                                }
+                        }
+                }
+                return false
+        }
+
+        private fun tryFetchNetEase(query: String, dst: File): Pair<Int, Int> {
                 val enc = URLEncoder.encode(query, "UTF-8")
                 val sbody = httpGet(
                         "https://music.163.com/api/search/get/web" +
                                 "?s=$enc&type=1&limit=5",
                         referer = "https://music.163.com/",
-                ) ?: return 0
-                val ids = ArrayList<Long>(5)
+                ) ?: return Pair(0, 0)
+                val primaryIds = ArrayList<Long>(5)
+                val fallbackIds = ArrayList<Long>(5)
+                val qLower = query.lowercase()
+                val wantsInst = "instrumental" in qLower || "伴奏" in query || "纯音乐" in query
                 runCatching {
                         val songs = JSONObject(sbody)
                                 .optJSONObject("result")
                                 ?.optJSONArray("songs") ?: return@runCatching
                         for (i in 0 until minOf(5, songs.length())) {
-                                val id = songs.optJSONObject(i)?.optLong("id", 0L)
-                                        ?: 0L
-                                if (id > 0L) ids.add(id)
+                                val obj = songs.optJSONObject(i) ?: continue
+                                val id = obj.optLong("id", 0L)
+                                if (id <= 0L) continue
+                                val rawName = obj.optString("name", "")
+                                if (!isTitleRelevant(query, rawName)) continue
+                                val nm = rawName.lowercase()
+                                val isInst = "instrumental" in nm || "伴奏" in nm || "纯音乐" in nm
+                                if (!wantsInst && isInst) {
+                                        fallbackIds.add(id)
+                                } else {
+                                        primaryIds.add(id)
+                                }
                         }
                 }
-                for (id in ids) {
+                for (id in (primaryIds + fallbackIds)) {
                         val lbody = httpGet(
                                 "https://music.163.com/api/song/lyric" +
                                         "?os=pc&id=$id&lv=-1&kv=-1&tv=-1",
                                 referer = "https://music.163.com/",
                         ) ?: continue
-                        val lyric = runCatching {
-                                JSONObject(lbody)
-                                        .optJSONObject("lrc")
-                                        ?.optString("lyric", "")
-                        }.getOrNull().orEmpty()
+                        val (lyric, tlyric) = runCatching {
+                                val root = JSONObject(lbody)
+                                val l = root.optJSONObject("lrc")
+                                        ?.optString("lyric", "").orEmpty()
+                                val t = root.optJSONObject("tlyric")
+                                        ?.optString("lyric", "").orEmpty()
+                                Pair(l, t)
+                        }.getOrNull() ?: continue
                         if (lyric.isBlank()) continue
                         val parsed = parseLrcText(lyric)
-                        if (parsed.size >= 3 && writeLrcAtomic(dst, lyric)) {
-                                return parsed.size
+                        if (parsed.size < 3) continue
+                        val (mergedText, transCount) = if (tlyric.isNotBlank()) {
+                                mergeTlyric(parsed, tlyric)
+                        } else {
+                                Pair(lyric, 0)
                         }
+                        if (writeLrcAtomic(dst, mergedText)) {
+                                return Pair(parsed.size, transCount)
+                        }
+                }
+                return Pair(0, 0)
+        }
+
+        private fun mergeTlyric(
+                orig: List<LyricLine>,
+                tlyricText: String,
+        ): Pair<String, Int> {
+                val tLines = parseLrcText(tlyricText)
+                if (tLines.isEmpty()) return Pair(serializeBilingual(orig), 0)
+                var merged = 0
+                val out = orig.map { ln ->
+                        if (ln.trans.isNotEmpty() || ln.text.isBlank()) return@map ln
+                        var bestDiff = 201L
+                        var bestText = ""
+                        for (tl in tLines) {
+                                if (tl.text.isBlank()) continue
+                                val diff = kotlin.math.abs(tl.timeMs - ln.timeMs)
+                                if (diff < bestDiff) {
+                                        bestDiff = diff
+                                        bestText = tl.text
+                                        if (diff == 0L) break
+                                }
+                        }
+                        if (bestText.isNotEmpty() && bestText != ln.text) {
+                                merged++
+                                ln.copy(trans = bestText)
+                        } else {
+                                ln
+                        }
+                }
+                return Pair(serializeBilingual(out), merged)
+        }
+
+        private fun serializeBilingual(lines: List<LyricLine>): String {
+                val sb = StringBuilder(lines.size * 64)
+                for (ln in lines) {
+                        val ms = ln.timeMs.coerceAtLeast(0L)
+                        val mins = ms / 60_000L
+                        val secs = (ms / 1000L) % 60L
+                        val rem = ms % 1000L
+                        sb.append(String.format("[%02d:%02d.%03d]%s", mins, secs, rem, ln.text))
+                        if (ln.trans.isNotEmpty()) {
+                                sb.append(" // ").append(ln.trans)
+                        }
+                        sb.append('\n')
+                }
+                return sb.toString()
+        }
+
+        private fun hasCjkHanzi(s: String): Boolean =
+                s.any { it in '\u4E00'..'\u9FFF' }
+
+        private fun isMetaLyricLine(s: String): Boolean {
+                val t = s.trim()
+                if (t.isEmpty()) return true
+                if (t.contains("作词") || t.contains("作曲") || t.contains("编曲") ||
+                        t.contains("混音") || t.contains("母带") || t.contains("制作人") ||
+                        t.contains("翻译") || t.contains("演唱")
+                ) return true
+                return t.startsWith("Lyric") || t.startsWith("Composer") ||
+                        t.startsWith("Arrang") || t.startsWith("Vocal")
+        }
+
+        private fun detectForeignLang(lines: List<LyricLine>): String? {
+                var total = 0
+                var foreign = 0
+                var jaHits = 0
+                var koHits = 0
+                var enHits = 0
+                for (ln in lines) {
+                        val txt = ln.text
+                        if (isMetaLyricLine(txt)) continue
+                        total++
+                        if (ln.trans.isNotEmpty()) continue
+                        val hasCjk = hasCjkHanzi(txt)
+                        val hasJa = txt.any { it in '\u3040'..'\u30FF' }
+                        val hasKo = txt.any {
+                                it in '\uAC00'..'\uD7AF' || it in '\u1100'..'\u11FF'
+                        }
+                        val hasEn = txt.any { it in 'a'..'z' || it in 'A'..'Z' }
+                        if (hasCjk && !hasJa && !hasKo) continue
+                        when {
+                                hasJa -> { foreign++; jaHits++ }
+                                hasKo -> { foreign++; koHits++ }
+                                hasEn && !hasCjk -> { foreign++; enHits++ }
+                        }
+                }
+                if (foreign < 3 || total <= 0 || foreign * 10 < total * 5) return null
+                return when {
+                        jaHits >= koHits && jaHits >= enHits && jaHits > 0 -> "ja"
+                        koHits >= jaHits && koHits >= enHits && koHits > 0 -> "ko"
+                        else -> "en"
+                }
+        }
+
+        private fun translateBatchMyMemory(lang: String, joined: String): String? {
+                val enc = URLEncoder.encode(joined, "UTF-8")
+                val url = "https://api.mymemory.translated.net/get?q=$enc&langpair=$lang%7Czh-CN"
+                val body = httpGet(url) ?: return null
+                return runCatching {
+                        val txt = JSONObject(body)
+                                .optJSONObject("responseData")
+                                ?.optString("translatedText", "").orEmpty()
+                        if (txt.isBlank() ||
+                                txt.contains("MYMEMORY WARNING") ||
+                                txt.contains("PLEASE SELECT TWO DISTINCT") ||
+                                txt.contains("QUERY LENGTH LIMIT")
+                        ) null else txt
+                }.getOrNull()
+        }
+
+        private fun ensureBilingualFile(dst: File): Int {
+                if (!dst.isFile) return 0
+                val raw = runCatching { dst.readText(Charsets.UTF_8) }.getOrNull() ?: return 0
+                val lines = parseLrcText(raw).toMutableList()
+                if (lines.isEmpty() || lines.any { it.trans.isNotEmpty() }) return 0
+                val lang = detectForeignLang(lines) ?: return 0
+                var i = 0
+                var chunksDone = 0
+                var totalTr = 0
+                while (i < lines.size && chunksDone < 25) {
+                        val idxs = ArrayList<Int>(10)
+                        val chunk = StringBuilder()
+                        var bytes = 0
+                        while (i < lines.size && idxs.size < 10) {
+                                val txt = lines[i].text
+                                if (txt.isBlank() || lines[i].trans.isNotEmpty() ||
+                                        hasCjkHanzi(txt) || isMetaLyricLine(txt)
+                                ) {
+                                        i++
+                                        continue
+                                }
+                                val blen = txt.toByteArray(Charsets.UTF_8).size
+                                if (idxs.isNotEmpty() && bytes + blen + 1 > 340) break
+                                if (idxs.isNotEmpty()) {
+                                        chunk.append('\n')
+                                        bytes++
+                                }
+                                chunk.append(txt)
+                                bytes += blen
+                                idxs.add(i++)
+                        }
+                        if (idxs.isEmpty()) break
+                        chunksDone++
+                        val translated = translateBatchMyMemory(lang, chunk.toString()) ?: continue
+                        val parts = translated.split('\n').map { it.trimEnd('\r').trim() }
+                        if (parts.size == idxs.size) {
+                                for (k in idxs.indices) {
+                                        val tr = parts[k]
+                                        val idx = idxs[k]
+                                        if (tr.isNotEmpty() && tr != lines[idx].text) {
+                                                lines[idx] = lines[idx].copy(trans = tr)
+                                                totalTr++
+                                        }
+                                }
+                        }
+                }
+                if (totalTr > 0 && writeLrcAtomic(dst, serializeBilingual(lines))) {
+                        return totalTr
                 }
                 return 0
         }

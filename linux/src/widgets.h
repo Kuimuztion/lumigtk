@@ -17,6 +17,7 @@ GtkWidget *lumi_wavy_scrubber_new(scrubber_drag_fn on_drag,
 				  scrubber_seek_fn on_seek, void *data);
 void lumi_wavy_scrubber_set_state(GtkWidget *w, double frac, bool playing,
 				  bool enabled);
+void lumi_wavy_scrubber_set_energy(GtkWidget *w, double energy, bool reactive);
 void lumi_wavy_scrubber_set_palette(GtkWidget *w,
 				    const struct monet_palette *pal);
 void lumi_wavy_scrubber_set_waveform(GtkWidget *w, const float *bars,

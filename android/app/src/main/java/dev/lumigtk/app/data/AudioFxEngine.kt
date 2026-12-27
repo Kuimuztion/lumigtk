@@ -68,17 +68,35 @@ class AudioFxEngine(private val context: Context) {
         fun sampleWaveform(barCount: Int): List<Float> {
                 val env = activeEnvelope ?: return emptyList()
                 if (env.isEmpty() || barCount <= 0) return emptyList()
-                val out = ArrayList<Float>(barCount)
+                val raw = FloatArray(barCount)
                 val n = env.size
+                var minV = 1.0f
+                var maxV = 0.0f
                 for (i in 0 until barCount) {
                         val s0 = ((i.toLong() * n) / barCount).toInt().coerceIn(0, n - 1)
                         val s1 = (((i + 1L) * n) / barCount).toInt().coerceIn(s0 + 1, n)
-                        var peak = 0
+                        var sumSq = 0.0
+                        var cnt = 0
                         for (k in s0 until s1) {
-                                val v = env[k].toInt() and 0xFF
-                                if (v > peak) peak = v
+                                val v = (env[k].toInt() and 0xFF) / 255.0
+                                sumSq += v * v
+                                cnt++
                         }
-                        out.add(peak / 255f)
+                        val rms = if (cnt > 0) sqrt(sumSq / cnt).toFloat() else 0f
+                        raw[i] = rms
+                        if (rms < minV) minV = rms
+                        if (rms > maxV) maxV = rms
+                }
+                val span = maxV - minV
+                val out = ArrayList<Float>(barCount)
+                for (i in 0 until barCount) {
+                        val v = if (span > 0.03f) {
+                                val nv = ((raw[i] - minV) / span).coerceIn(0f, 1f)
+                                0.08f + 0.92f * nv.toDouble().pow(1.35).toFloat()
+                        } else {
+                                raw[i]
+                        }
+                        out.add(v)
                 }
                 return out
         }

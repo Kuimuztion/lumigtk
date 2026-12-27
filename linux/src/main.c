@@ -108,6 +108,7 @@ struct app_state {
 	struct lyrics_doc	lyrics;
 	int			last_lyric_idx;
 	int			last_bot_lyric_idx;
+	int64_t			lyric_manual_until_us;
 	bool			show_lyrics;
 	bool			fetching_lyrics;
 
@@ -759,6 +760,7 @@ static void play_track_path(const char *path, int64_t start_ns, bool paused)
 	lyrics_load(app.playing, fn, &app.lyrics);
 	app.last_lyric_idx = -2;
 	app.last_bot_lyric_idx = -2;
+	app.lyric_manual_until_us = 0;
 	rebuild_lyrics_clickable();
 	apply_track_audio_fx(app.playing, fn);
 	sync_float_lyrics_now(start_ns);
@@ -896,7 +898,8 @@ static void highlight_active_lyric(int idx)
 		else
 			gtk_widget_remove_css_class(child, "active");
 	}
-	if (idx >= 0 && app.lyrics.count > 0 && app.np_open) {
+	if (idx >= 0 && app.lyrics.count > 0 && app.np_open &&
+	    g_get_monotonic_time() >= app.lyric_manual_until_us) {
 		GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(
 			GTK_SCROLLED_WINDOW(app.np_lyrics_scr));
 		double upper = gtk_adjustment_get_upper(adj);
@@ -978,26 +981,37 @@ static gboolean on_progress_tick(gpointer unused)
 	}
 
 	/* 全屏播放页覆盖主界面时暂停隐藏的底栏波浪动画，消除后台双绘 */
-	lumi_wavy_scrubber_set_state(app.bot_scrubber, frac,
-				     playing && !app.np_open,
-				     app.playing && dur > 0);
-	if (app.np_open) {
+	{
 		double en = (playing && app.cfg.audio_reactive && pos >= 0)
 			    ? audio_fx_sample_energy(pos / 1000000LL) : 0.0;
 
-		lumi_polar_ring_set_energy(app.np_polar, en,
-					   app.cfg.audio_reactive);
-		lumi_wavy_scrubber_set_state(app.np_scrubber, frac, playing,
+		lumi_wavy_scrubber_set_energy(app.bot_scrubber,
+					      app.np_open ? 0.0 : en,
+					      app.cfg.audio_reactive);
+		lumi_wavy_scrubber_set_state(app.bot_scrubber, frac,
+					     playing && !app.np_open,
 					     app.playing && dur > 0);
-		lumi_polar_ring_set_state(app.np_polar, frac, playing,
-					  app.cfg.wavy_ring_enabled,
-					  app.cfg.cover_vinyl_spin);
-	} else {
-		lumi_wavy_scrubber_set_state(app.np_scrubber, frac, false,
-					     app.playing && dur > 0);
-		lumi_polar_ring_set_state(app.np_polar, frac, false,
-					  app.cfg.wavy_ring_enabled,
-					  app.cfg.cover_vinyl_spin);
+		if (app.np_open) {
+			lumi_wavy_scrubber_set_energy(app.np_scrubber, en,
+						      app.cfg.audio_reactive);
+			lumi_polar_ring_set_energy(app.np_polar, en,
+						   app.cfg.audio_reactive);
+			lumi_wavy_scrubber_set_state(app.np_scrubber, frac,
+						     playing,
+						     app.playing && dur > 0);
+			lumi_polar_ring_set_state(app.np_polar, frac, playing,
+						  app.cfg.wavy_ring_enabled,
+						  app.cfg.cover_vinyl_spin);
+		} else {
+			lumi_wavy_scrubber_set_energy(app.np_scrubber, 0.0,
+						      app.cfg.audio_reactive);
+			lumi_wavy_scrubber_set_state(app.np_scrubber, frac,
+						     false,
+						     app.playing && dur > 0);
+			lumi_polar_ring_set_state(app.np_polar, frac, false,
+						  app.cfg.wavy_ring_enabled,
+						  app.cfg.cover_vinyl_spin);
+		}
 	}
 
 	if (playing) {
@@ -2093,7 +2107,7 @@ static void open_track_popover(GtkWidget *anchor, const char *path,
 	add_menu_btn(box, "更换封面", 2, c, false);
 	add_menu_btn(box, "恢复默认封面", 3, c, false);
 	add_menu_btn(box, "导入歌词 (.lrc)", 4, c, false);
-	add_menu_btn(box, "尝试匹配在线歌词", 5, c, false);
+	add_menu_btn(box, "匹配/翻译双语歌词", 5, c, false);
 	add_menu_btn(box, "编辑标签 (#标签)", 15, c, false);
 	add_menu_btn(box, "无损裁剪片头/片尾", 16, c, false);
 	add_menu_btn(box, "重命名曲目", 7, c, false);
@@ -4724,6 +4738,17 @@ static void on_np_fav_click(GtkWidget *w, gpointer u)
 		rebuild_current_view();
 }
 
+static gboolean on_np_lyrics_scroll(GtkEventControllerScroll *ctrl,
+				    double dx, double dy, gpointer unused)
+{
+	(void)ctrl;
+	(void)dx;
+	(void)dy;
+	(void)unused;
+	app.lyric_manual_until_us = g_get_monotonic_time() + 4000000LL;
+	return FALSE;
+}
+
 static void on_np_lyrics_act(GtkWidget *btn, gpointer p)
 {
 	int act = GPOINTER_TO_INT(p);
@@ -4786,7 +4811,7 @@ static void open_lyrics_popover(GtkWidget *anchor, gpointer u)
 	}
 	{
 		GtkWidget *b2 = gtk_button_new_with_label("导入歌词 (.lrc)");
-		GtkWidget *b3 = gtk_button_new_with_label("尝试在线匹配歌词");
+		GtkWidget *b3 = gtk_button_new_with_label("匹配/翻译双语歌词");
 
 		gtk_widget_add_css_class(b2, "menu-item");
 		gtk_widget_add_css_class(b3, "menu-item");
@@ -5153,6 +5178,16 @@ static GtkWidget *build_now_playing_shell(void)
 	gtk_widget_set_margin_bottom(app.np_lyrics_box, 40);
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(app.np_lyrics_scr),
 				      app.np_lyrics_box);
+	{
+		GtkEventController *sc = gtk_event_controller_scroll_new(
+			GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+
+		gtk_event_controller_set_propagation_phase(
+			sc, GTK_PHASE_CAPTURE);
+		g_signal_connect(sc, "scroll",
+				 G_CALLBACK(on_np_lyrics_scroll), NULL);
+		gtk_widget_add_controller(app.np_lyrics_scr, sc);
+	}
 	gtk_widget_set_visible(app.np_lyrics_scr, FALSE);
 
 	gtk_box_append(GTK_BOX(app.np_stage_box), app.np_polar);

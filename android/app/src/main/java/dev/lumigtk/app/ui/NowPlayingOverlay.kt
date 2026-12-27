@@ -2,6 +2,7 @@
 package dev.lumigtk.app.ui
 
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -59,16 +60,21 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.SpanStyle
@@ -394,6 +400,8 @@ private fun NowPlayingBody(
                                 abAMs = state.abAMs,
                                 abBMs = state.abBMs,
                                 isPlaying = state.isPlaying,
+                                audioReactive = state.settings.audioReactive,
+                                energy = state.currentEnergy,
                                 playMode = state.settings.playMode,
                                 pal = pal,
                                 onToggleFavorite = {
@@ -546,9 +554,27 @@ private fun CenteredLyricsView(
                 LyricsManager.activeIndex(lines, positionMs)
         }
         val listState = rememberLazyListState()
+        var manualUntilMs by remember(lines) { mutableLongStateOf(0L) }
+        val scrollGuard = remember {
+                object : NestedScrollConnection {
+                        override fun onPreScroll(
+                                available: Offset,
+                                source: NestedScrollSource,
+                        ): Offset {
+                                if (source == NestedScrollSource.UserInput &&
+                                        available.y != 0f
+                                ) {
+                                        manualUntilMs = SystemClock.elapsedRealtime() + 4000L
+                                }
+                                return Offset.Zero
+                        }
+                }
+        }
 
         LaunchedEffect(activeIdx) {
-                if (activeIdx >= 0 && activeIdx < lines.size) {
+                if (activeIdx >= 0 && activeIdx < lines.size &&
+                        SystemClock.elapsedRealtime() >= manualUntilMs
+                ) {
                         val target = (activeIdx - 2).coerceAtLeast(0)
                         listState.animateScrollToItem(target)
                 }
@@ -560,7 +586,7 @@ private fun CenteredLyricsView(
                 contentPadding = PaddingValues(vertical = 28.dp, horizontal = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = modifier,
+                modifier = modifier.nestedScroll(scrollGuard),
         ) {
                 itemsIndexed(lines) { idx, line ->
                         val active = idx == activeIdx
@@ -649,6 +675,8 @@ private fun NowPlayingBottomDeck(
         abAMs: Long,
         abBMs: Long,
         isPlaying: Boolean,
+        audioReactive: Boolean,
+        energy: Float,
         playMode: PlayMode,
         pal: MonetPalette,
         onToggleFavorite: () -> Unit,
@@ -778,6 +806,8 @@ private fun NowPlayingBottomDeck(
                         abAFraction = abAFrac,
                         abBFraction = abBFrac,
                         abAccentColor = pal.tertiary,
+                        audioReactive = audioReactive,
+                        energy = energy,
                         onDragStart = { onSeekMute(true) },
                         onDragFraction = onDragFraction,
                         onSeekCommit = onSeekCommit,
@@ -1072,7 +1102,7 @@ private fun LyricsActionPopup(
                                 },
                         )
                         PopupMenuPillItem(
-                                label = "尝试在线匹配歌词",
+                                label = "匹配/翻译双语歌词",
                                 active = false,
                                 pal = pal,
                                 onClick = {

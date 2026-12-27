@@ -1964,8 +1964,523 @@ static bool try_fetch_yt_sub_by_url(const wchar_t *src_url,
 	return ok;
 }
 
+static bool json_extract_nested_lyric(const char *json, const char *section,
+				      char **out_lrc)
+{
+	char needle[32];
+	const char *sec;
+	const char *obj;
+	const char *oend;
+	const char *p;
+
+	if (!json || !section || !out_lrc)
+		return false;
+	*out_lrc = NULL;
+	snprintf(needle, sizeof(needle), "\"%s\"", section);
+	sec = strstr(json, needle);
+	if (!sec)
+		return false;
+	obj = strchr(sec + strlen(needle), '{');
+	if (!obj)
+		return false;
+	oend = match_bracket(obj, '{', '}');
+	if (!oend)
+		return false;
+	p = obj;
+	while (p < oend) {
+		const char *lk = strstr(p, "\"lyric\"");
+
+		if (!lk || lk >= oend)
+			break;
+		lk += 7;
+		while (lk < oend && (*lk == ' ' || *lk == ':' || *lk == '\t'))
+			++lk;
+		if (lk < oend && *lk == '"')
+			return decode_json_str_dyn(lk, out_lrc) != NULL &&
+			       *out_lrc != NULL;
+		p = lk;
+	}
+	return false;
+}
+
+static bool has_cjk_hanzi_w(const wchar_t *s)
+{
+	for (; s && *s; ++s) {
+		if (*s >= 0x4E00 && *s <= 0x9FFF)
+			return true;
+	}
+	return false;
+}
+
+static bool is_meta_lyric_line_w(const wchar_t *s)
+{
+	if (!s || !*s)
+		return true;
+	if (wcsstr(s, L"作词") || wcsstr(s, L"作曲") || wcsstr(s, L"编曲") ||
+	    wcsstr(s, L"混音") || wcsstr(s, L"母带") || wcsstr(s, L"制作人") ||
+	    wcsstr(s, L"翻译") || wcsstr(s, L"演唱"))
+		return true;
+	if (wcsncmp(s, L"Lyric", 5) == 0 || wcsncmp(s, L"Composer", 8) == 0 ||
+	    wcsncmp(s, L"Arrang", 6) == 0 || wcsncmp(s, L"Vocal", 5) == 0)
+		return true;
+	return false;
+}
+
+static const char *detect_foreign_lang(const struct win_lyrics_doc *doc)
+{
+	int total = 0;
+	int foreign = 0;
+	int ja_hits = 0;
+	int ko_hits = 0;
+	int en_hits = 0;
+	int i;
+
+	if (!doc || doc->count <= 0)
+		return NULL;
+	for (i = 0; i < doc->count; ++i) {
+		const wchar_t *txt = doc->lines[i].text;
+		const wchar_t *p;
+		bool has_cjk = false;
+		bool has_ja = false;
+		bool has_ko = false;
+		bool has_en = false;
+
+		if (!txt || !*txt || is_meta_lyric_line_w(txt))
+			continue;
+		++total;
+		if (doc->lines[i].trans[0] != L'\0')
+			continue;
+		for (p = txt; *p; ++p) {
+			if (*p >= 0x4E00 && *p <= 0x9FFF)
+				has_cjk = true;
+			else if ((*p >= 0x3040 && *p <= 0x30FF))
+				has_ja = true;
+			else if ((*p >= 0xAC00 && *p <= 0xD7AF) ||
+				 (*p >= 0x1100 && *p <= 0x11FF))
+				has_ko = true;
+			else if ((*p >= L'a' && *p <= L'z') ||
+				 (*p >= L'A' && *p <= L'Z'))
+				has_en = true;
+		}
+		if (has_cjk && !has_ja && !has_ko)
+			continue;
+		if (has_ja) {
+			++foreign;
+			++ja_hits;
+		} else if (has_ko) {
+			++foreign;
+			++ko_hits;
+		} else if (has_en && !has_cjk) {
+			++foreign;
+			++en_hits;
+		}
+	}
+	if (foreign < 3 || total <= 0 || foreign * 10 < total * 5)
+		return NULL;
+	if (ja_hits >= ko_hits && ja_hits >= en_hits && ja_hits > 0)
+		return "ja";
+	if (ko_hits >= ja_hits && ko_hits >= en_hits && ko_hits > 0)
+		return "ko";
+	return "en";
+}
+
+static bool doc_has_any_trans(const struct win_lyrics_doc *doc)
+{
+	int i;
+
+	for (i = 0; doc && i < doc->count; ++i) {
+		if (doc->lines[i].trans[0] != L'\0')
+			return true;
+	}
+	return false;
+}
+
+static bool append_lrc_buf(char **buf, size_t *len, size_t *cap,
+			   const char *s, size_t slen)
+{
+	if (*len + slen + 1 > *cap) {
+		size_t ncap = (*cap == 0 ? 4096 : *cap * 2);
+		char *nb;
+
+		while (ncap < *len + slen + 1)
+			ncap *= 2;
+		nb = realloc(*buf, ncap);
+		if (!nb)
+			return false;
+		*buf = nb;
+		*cap = ncap;
+	}
+	memcpy(*buf + *len, s, slen);
+	*len += slen;
+	(*buf)[*len] = '\0';
+	return true;
+}
+
+static bool serialize_bilingual_doc(const struct win_lyrics_doc *doc,
+				    char **out_lrc)
+{
+	char *buf = NULL;
+	size_t len = 0;
+	size_t cap = 0;
+	int i;
+
+	if (!doc || doc->count <= 0 || !out_lrc)
+		return false;
+	*out_lrc = NULL;
+	for (i = 0; i < doc->count; ++i) {
+		int64_t ms = doc->lines[i].time_ms;
+		int64_t mins = ms / 60000;
+		int64_t secs = (ms / 1000) % 60;
+		int64_t rem = ms % 1000;
+		char hdr[48];
+		char *t_u8 = win_wide_to_utf8(doc->lines[i].text);
+		char *tr_u8 = doc->lines[i].trans[0]
+				      ? win_wide_to_utf8(doc->lines[i].trans)
+				      : NULL;
+		int hlen;
+
+		if (ms < 0)
+			ms = 0;
+		hlen = snprintf(hdr, sizeof(hdr), "[%02lld:%02lld.%03lld]",
+				(long long)mins, (long long)secs,
+				(long long)rem);
+		if (hlen <= 0 || !append_lrc_buf(&buf, &len, &cap,
+						 hdr, (size_t)hlen)) {
+			free(t_u8);
+			free(tr_u8);
+			free(buf);
+			return false;
+		}
+		if (t_u8 && *t_u8 &&
+		    !append_lrc_buf(&buf, &len, &cap, t_u8, strlen(t_u8))) {
+			free(t_u8);
+			free(tr_u8);
+			free(buf);
+			return false;
+		}
+		if (tr_u8 && *tr_u8) {
+			if (!append_lrc_buf(&buf, &len, &cap, " // ", 4) ||
+			    !append_lrc_buf(&buf, &len, &cap,
+					    tr_u8, strlen(tr_u8))) {
+				free(t_u8);
+				free(tr_u8);
+				free(buf);
+				return false;
+			}
+		}
+		free(t_u8);
+		free(tr_u8);
+		if (!append_lrc_buf(&buf, &len, &cap, "\n", 1)) {
+			free(buf);
+			return false;
+		}
+	}
+	*out_lrc = buf;
+	return buf != NULL && *buf != '\0';
+}
+
+static int merge_tlyric_into_doc(struct win_lyrics_doc *orig,
+				 const char *tlyric_utf8)
+{
+	struct win_lyrics_doc tdoc = { 0 };
+	int merged = 0;
+	int i;
+
+	if (!orig || !tlyric_utf8 || !*tlyric_utf8)
+		return 0;
+	if (!parse_lrc_text(tlyric_utf8, &tdoc) || tdoc.count <= 0) {
+		win_lyrics_free(&tdoc);
+		return 0;
+	}
+	for (i = 0; i < orig->count; ++i) {
+		int64_t lms = orig->lines[i].time_ms;
+		int64_t best_diff = 201;
+		int best_j = -1;
+		int j;
+
+		if (orig->lines[i].trans[0] != L'\0' ||
+		    !orig->lines[i].text[0])
+			continue;
+		for (j = 0; j < tdoc.count; ++j) {
+			int64_t diff = tdoc.lines[j].time_ms - lms;
+
+			if (diff < 0)
+				diff = -diff;
+			if (!tdoc.lines[j].text[0])
+				continue;
+			if (diff < best_diff) {
+				best_diff = diff;
+				best_j = j;
+				if (diff == 0)
+					break;
+			}
+		}
+		if (best_j >= 0 &&
+		    wcscmp(tdoc.lines[best_j].text, orig->lines[i].text) != 0) {
+			win_swprintf(orig->lines[i].trans, 256, L"%ls",
+				     tdoc.lines[best_j].text);
+			++merged;
+		}
+	}
+	win_lyrics_free(&tdoc);
+	return merged;
+}
+
+static bool is_bad_mymem_text(const char *s)
+{
+	if (!s || !*s)
+		return true;
+	if (strstr(s, "MYMEMORY WARNING") ||
+	    strstr(s, "PLEASE SELECT TWO DISTINCT") ||
+	    strstr(s, "QUERY LENGTH LIMIT"))
+		return true;
+	return false;
+}
+
+static bool mymem_translate_chunk(const char *lang, const char *joined_u8,
+				  char **out_u8)
+{
+	wchar_t *enc;
+	wchar_t *url;
+	char *json;
+	const char *rd;
+	const char *obj;
+	const char *oend;
+	const char *tt;
+	char *decoded = NULL;
+	bool ok = false;
+
+	if (!lang || !joined_u8 || !*joined_u8 || !out_u8)
+		return false;
+	*out_u8 = NULL;
+	enc = calloc(2048, sizeof(wchar_t));
+	url = calloc(2560, sizeof(wchar_t));
+	if (!enc || !url) {
+		free(enc);
+		free(url);
+		return false;
+	}
+	url_encode_utf8(joined_u8, enc, 2048);
+	win_swprintf(url, 2560,
+		     L"https://api.mymemory.translated.net/get"
+		     L"?q=%ls&langpair=%hs%%7Czh-CN",
+		     enc, lang);
+	free(enc);
+	json = curl_https_get(url, NULL, NULL);
+	free(url);
+	if (!json)
+		return false;
+	rd = strstr(json, "\"responseData\"");
+	obj = rd ? strchr(rd, '{') : NULL;
+	oend = obj ? match_bracket(obj, '{', '}') : NULL;
+	tt = oend ? strstr(obj, "\"translatedText\"") : NULL;
+	if (tt && tt < oend) {
+		tt += 16;
+		while (tt < oend && (*tt == ' ' || *tt == ':' || *tt == '\t'))
+			++tt;
+		if (tt < oend && *tt == '"' &&
+		    decode_json_str_dyn(tt, &decoded) && decoded &&
+		    !is_bad_mymem_text(decoded)) {
+			*out_u8 = decoded;
+			decoded = NULL;
+			ok = true;
+		}
+	}
+	free(decoded);
+	free(json);
+	return ok;
+}
+
+static int translate_doc_mymemory(struct win_lyrics_doc *doc, const char *lang)
+{
+	int idxs[12];
+	char chunk[512];
+	int total_tr = 0;
+	int chunks_done = 0;
+	int i = 0;
+
+	if (!doc || !lang)
+		return 0;
+	while (i < doc->count && chunks_done < 25) {
+		int cnt = 0;
+		size_t used = 0;
+		char *tr_block = NULL;
+
+		chunk[0] = '\0';
+		while (i < doc->count && cnt < 10) {
+			const wchar_t *txt = doc->lines[i].text;
+			char *u8;
+			size_t ulen;
+
+			if (!txt || !*txt || doc->lines[i].trans[0] != L'\0' ||
+			    has_cjk_hanzi_w(txt) || is_meta_lyric_line_w(txt)) {
+				++i;
+				continue;
+			}
+			u8 = win_wide_to_utf8(txt);
+			if (!u8 || !*u8) {
+				free(u8);
+				++i;
+				continue;
+			}
+			ulen = strlen(u8);
+			if (cnt > 0 && used + ulen + 1 > 340) {
+				free(u8);
+				break;
+			}
+			if (used + ulen + 2 >= sizeof(chunk)) {
+				free(u8);
+				++i;
+				continue;
+			}
+			if (cnt > 0)
+				chunk[used++] = '\n';
+			memcpy(chunk + used, u8, ulen);
+			used += ulen;
+			chunk[used] = '\0';
+			free(u8);
+			idxs[cnt++] = i++;
+		}
+		if (cnt == 0)
+			break;
+		++chunks_done;
+		if (!mymem_translate_chunk(lang, chunk, &tr_block) || !tr_block) {
+			free(tr_block);
+			continue;
+		}
+		{
+			char *lines_ptr[12];
+			int nlines = 0;
+			char *cur = tr_block;
+
+			while (cur && nlines < 12) {
+				char *nl = strchr(cur, '\n');
+
+				if (nl) {
+					if (nl > cur && nl[-1] == '\r')
+						nl[-1] = '\0';
+					*nl = '\0';
+				}
+				lines_ptr[nlines++] = cur;
+				cur = nl ? nl + 1 : NULL;
+			}
+			if (nlines == cnt) {
+				int k;
+
+				for (k = 0; k < cnt; ++k) {
+					wchar_t *wtr = win_utf8_to_wide(
+						lines_ptr[k]);
+
+					if (wtr && *wtr &&
+					    wcscmp(wtr,
+						   doc->lines[idxs[k]].text) != 0) {
+						win_swprintf(
+							doc->lines[idxs[k]].trans,
+							256, L"%ls", wtr);
+						++total_tr;
+					}
+					free(wtr);
+				}
+			}
+		}
+		free(tr_block);
+	}
+	return total_tr;
+}
+
+static bool is_title_relevant(const wchar_t *query, const char *obj,
+			      const char *oend)
+{
+	char name_u8[256];
+	wchar_t *wname;
+	wchar_t ql[256];
+	wchar_t nl[256];
+	size_t qi = 0;
+	size_t ni = 0;
+	const wchar_t *p;
+
+	if (!query || !*query)
+		return false;
+	if (!json_find_str_in(obj, oend, "name", name_u8, sizeof(name_u8)))
+		return false;
+	wname = win_utf8_to_wide(name_u8);
+	if (!wname || !*wname) {
+		free(wname);
+		return false;
+	}
+	/* 归一化（去空白标点并转小写）后要求有子串包含或 >=2 字共同词元 */
+	for (p = query; *p && qi + 1 < 256; ++p) {
+		if (*p > 0x20 && !wcschr(L"()[]【】（）-—_·.,!?\"'", *p))
+			ql[qi++] = (wchar_t)towlower(*p);
+	}
+	ql[qi] = L'\0';
+	for (p = wname; *p && ni + 1 < 256; ++p) {
+		if (*p > 0x20 && !wcschr(L"()[]【】（）-—_·.,!?\"'", *p))
+			nl[ni++] = (wchar_t)towlower(*p);
+	}
+	nl[ni] = L'\0';
+	free(wname);
+	if (qi == 0 || ni == 0)
+		return false;
+	if (wcsstr(nl, ql) || wcsstr(ql, nl))
+		return true;
+	/* 长度 >= 2 时要求至少命中一个 2 字符连续切片（防止无关模糊结果覆盖本地歌词） */
+	if (qi >= 2 && ni >= 2) {
+		size_t i;
+
+		for (i = 0; i + 1 < ni; ++i) {
+			wchar_t bi[3] = { nl[i], nl[i + 1], L'\0' };
+
+			if (wcsstr(ql, bi))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool is_instrumental_name(const char *obj, const char *oend)
+{
+	char name[256];
+
+	if (!json_find_str_in(obj, oend, "name", name, sizeof(name)))
+		return false;
+	return strstr(name, "Instrumental") || strstr(name, "instrumental") ||
+	       strstr(name, "\xE4\xBC\xB4\xE5\xA5\x8F") ||
+	       strstr(name, "\xE7\xBA\xAF\xE9\x9F\xB3\xE4\xB9\x90");
+}
+
+static int ensure_managed_lrc_bilingual(const wchar_t *track_fname)
+{
+	wchar_t path[WIN_PATH_CAP];
+	struct win_lyrics_doc doc = { 0 };
+	const char *lang;
+	int added;
+	char *merged = NULL;
+
+	if (!managed_lrc_path(track_fname, path, WIN_PATH_CAP) ||
+	    !win_is_regular_file(path) || !parse_lrc_file(path, &doc))
+		return 0;
+	if (doc_has_any_trans(&doc)) {
+		win_lyrics_free(&doc);
+		return 0;
+	}
+	lang = detect_foreign_lang(&doc);
+	if (!lang) {
+		win_lyrics_free(&doc);
+		return 0;
+	}
+	added = translate_doc_mymemory(&doc, lang);
+	if (added > 0 && serialize_bilingual_doc(&doc, &merged) && merged) {
+		if (!write_managed_lrc_atomic(track_fname, merged, true))
+			added = 0;
+	}
+	free(merged);
+	win_lyrics_free(&doc);
+	return added;
+}
+
 static bool try_fetch_netease(const wchar_t *query, const wchar_t *track_fname,
-			      int *out_lines)
+			      int *out_lines, int *out_trans)
 {
 	char *u8 = win_wide_to_utf8(query);
 	wchar_t enc[512];
@@ -1974,14 +2489,20 @@ static bool try_fetch_netease(const wchar_t *query, const wchar_t *track_fname,
 	const char *songs;
 	const char *arr;
 	const char *aend;
-	const char *p;
-	int tried = 0;
+	int pass;
+	bool query_wants_inst;
 	bool ok = false;
 
+	if (out_trans)
+		*out_trans = 0;
 	if (!u8 || !*u8) {
 		free(u8);
 		return false;
 	}
+	query_wants_inst = strstr(u8, "Instrumental") != NULL ||
+			   strstr(u8, "instrumental") != NULL ||
+			   strstr(u8, "\xE4\xBC\xB4\xE5\xA5\x8F") != NULL ||
+			   strstr(u8, "\xE7\xBA\xAF\xE9\x9F\xB3\xE4\xB9\x90") != NULL;
 	url_encode_utf8(u8, enc, 512);
 	free(u8);
 	win_swprintf(url, 1024,
@@ -1994,102 +2515,123 @@ static bool try_fetch_netease(const wchar_t *query, const wchar_t *track_fname,
 	songs = strstr(sjson, "\"songs\"");
 	arr = songs ? strchr(songs, '[') : NULL;
 	aend = arr ? match_bracket(arr, '[', ']') : NULL;
-	p = arr ? arr + 1 : NULL;
-	while (p && aend && p < aend && tried < 5) {
-		const char *obj = strchr(p, '{');
-		const char *oend;
-		double id_d = 0.0;
-		int64_t sid;
-		char *ljson;
-		const char *lrc_key;
-		const char *ly_key;
+	/* 第 0 轮优先非纯音乐/非伴奏版本；第 1 轮放宽兜底 */
+	for (pass = 0; pass < 2 && !ok; ++pass) {
+		const char *p = arr ? arr + 1 : NULL;
+		int tried = 0;
 
-		if (!obj || obj >= aend)
-			break;
-		oend = match_bracket(obj, '{', '}');
-		if (!oend || oend > aend)
-			break;
-		/* 取歌曲顶层 id：网易云 song 对象末尾包含 "id":<songId> */
-		if (json_find_num_in(obj, oend, "id", &id_d)) {
-			const char *scan = obj;
+		while (p && aend && p < aend && tried < 5) {
+			const char *obj = strchr(p, '{');
+			const char *oend;
+			double id_d = 0.0;
+			int64_t sid;
+			char *ljson;
+			char *lrc = NULL;
+			char *tlrc = NULL;
 
-			/* 跳过嵌套 album/artists 中的 id，取最后一个外层 id */
-			while (scan < oend) {
-				const char *hit = strstr(scan, "\"id\"");
+			if (!obj || obj >= aend)
+				break;
+			oend = match_bracket(obj, '{', '}');
+			if (!oend || oend > aend)
+				break;
+			p = oend + 1;
+			if (!is_title_relevant(query, obj, oend))
+				continue;
+			if (pass == 0 && !query_wants_inst &&
+			    is_instrumental_name(obj, oend))
+				continue;
+			/* 取歌曲顶层 id：跳过嵌套 album/artists 中的 id */
+			if (json_find_num_in(obj, oend, "id", &id_d)) {
+				const char *scan = obj;
 
-				if (!hit || hit >= oend)
-					break;
-				{
-					int depth = 0;
-					bool in_s = false;
-					const char *q;
+				while (scan < oend) {
+					const char *hit = strstr(scan, "\"id\"");
 
-					for (q = obj; q < hit; ++q) {
-						if (in_s) {
-							if (*q == '\\' && q[1])
-								++q;
-							else if (*q == '"')
-								in_s = false;
-						} else if (*q == '"') {
-							in_s = true;
-						} else if (*q == '{' ||
-							   *q == '[') {
-							++depth;
-						} else if (*q == '}' ||
-							   *q == ']') {
-							--depth;
+					if (!hit || hit >= oend)
+						break;
+					{
+						int depth = 0;
+						bool in_s = false;
+						const char *q;
+
+						for (q = obj; q < hit; ++q) {
+							if (in_s) {
+								if (*q == '\\' && q[1])
+									++q;
+								else if (*q == '"')
+									in_s = false;
+							} else if (*q == '"') {
+								in_s = true;
+							} else if (*q == '{' ||
+								   *q == '[') {
+								++depth;
+							} else if (*q == '}' ||
+								   *q == ']') {
+								--depth;
+							}
+						}
+						if (depth == 1) {
+							json_find_num_in(
+								hit, oend,
+								"id", &id_d);
+							break;
 						}
 					}
-					if (depth == 1) {
-						json_find_num_in(hit, oend,
-								 "id", &id_d);
-						break;
-					}
+					scan = hit + 4;
 				}
-				scan = hit + 4;
 			}
-		}
-		sid = (int64_t)id_d;
-		p = oend + 1;
-		if (sid <= 0)
-			continue;
-		++tried;
+			sid = (int64_t)id_d;
+			if (sid <= 0)
+				continue;
+			++tried;
 
-		win_swprintf(url, 1024,
-			   L"https://music.163.com/api/song/lyric"
-			   L"?os=pc&id=%lld&lv=-1&kv=-1&tv=-1",
-			   (long long)sid);
-		ljson = curl_https_get(url, L"https://music.163.com/", NULL);
-		if (!ljson)
-			continue;
-		lrc_key = strstr(ljson, "\"lrc\"");
-		ly_key = lrc_key ? strstr(lrc_key, "\"lyric\"") : NULL;
-		if (ly_key) {
-			const char *q = ly_key + 7;
+			win_swprintf(url, 1024,
+				   L"https://music.163.com/api/song/lyric"
+				   L"?os=pc&id=%lld&lv=-1&kv=-1&tv=-1",
+				   (long long)sid);
+			ljson = curl_https_get(url, L"https://music.163.com/",
+					       NULL);
+			if (!ljson)
+				continue;
+			if (json_extract_nested_lyric(ljson, "lrc", &lrc) &&
+			    lrc && *lrc) {
+				struct win_lyrics_doc check = { 0 };
 
-			while (*q && (*q == ' ' || *q == ':' || *q == '\t'))
-				++q;
-			if (*q == '"') {
-				char *lrc = NULL;
+				if (parse_lrc_text(lrc, &check) &&
+				    check.count >= 3) {
+					int tcnt = 0;
+					char *merged = NULL;
+					const char *save_txt = lrc;
 
-				if (decode_json_str_dyn(q, &lrc) && lrc) {
-					struct win_lyrics_doc check = { 0 };
-
-					if (parse_lrc_text(lrc, &check) &&
-					    check.count >= 3 &&
-					    write_managed_lrc_atomic(
-						    track_fname, lrc, true)) {
+					if (json_extract_nested_lyric(
+						    ljson, "tlyric", &tlrc) &&
+					    tlrc && *tlrc) {
+						tcnt = merge_tlyric_into_doc(
+							&check, tlrc);
+						if (tcnt > 0 &&
+						    serialize_bilingual_doc(
+							    &check, &merged) &&
+						    merged)
+							save_txt = merged;
+					}
+					if (write_managed_lrc_atomic(
+						    track_fname, save_txt,
+						    true)) {
 						*out_lines = check.count;
+						if (out_trans)
+							*out_trans = tcnt;
 						ok = true;
 					}
-					win_lyrics_free(&check);
-					free(lrc);
+					free(merged);
+					free(tlrc);
 				}
+				win_lyrics_free(&check);
 			}
+			free(lrc);
+			free(ljson);
+			if (ok)
+				break;
 		}
-		free(ljson);
-		if (ok)
-			break;
 	}
 	free(sjson);
 	return ok;
@@ -2151,6 +2693,7 @@ static DWORD WINAPI lyrics_fetch_worker(LPVOID arg)
 	wchar_t bvid[16] = { 0 };
 	int page = 1;
 	int lines = 0;
+	int trans_lines = 0;
 	bool ok = false;
 	bool bili_needs_cookie = false;
 	const wchar_t *source_label = NULL;
@@ -2180,15 +2723,19 @@ static DWORD WINAPI lyrics_fetch_worker(LPVOID arg)
 			source_label = L"视频字幕";
 	}
 
-	/* 3. 网易云音乐公开同步歌词接口（中文/日文/游戏原声/翻唱高命中） */
-	if (!ok && try_fetch_netease(query, job->track_fname, &lines)) {
+	/* 3. 网易云音乐公开同步歌词接口（含官方 tlyric 中文翻译自动合并） */
+	if (!ok && try_fetch_netease(query, job->track_fname, &lines,
+				     &trans_lines)) {
 		ok = true;
-		source_label = L"网易云音乐";
+		source_label = trans_lines > 0 ? L"网易云音乐·双语"
+					       : L"网易云音乐";
 	}
 	if (!ok && _wcsicmp(query, job->title) != 0 &&
-	    try_fetch_netease(job->title, job->track_fname, &lines)) {
+	    try_fetch_netease(job->title, job->track_fname, &lines,
+			      &trans_lines)) {
 		ok = true;
-		source_label = L"网易云音乐";
+		source_label = trans_lines > 0 ? L"网易云音乐·双语"
+					       : L"网易云音乐";
 	}
 
 	/* 4. 回退 LRCLIB 国际公开同步歌词库 */
@@ -2197,13 +2744,41 @@ static DWORD WINAPI lyrics_fetch_worker(LPVOID arg)
 		source_label = L"LRCLIB";
 	}
 
+	/* 5. 若为外语歌词且无译文（含旧版本曲库已存 .lrc），自动免 Key 补全中文翻译 */
+	if (ok && trans_lines == 0) {
+		int auto_tr = ensure_managed_lrc_bilingual(job->track_fname);
+
+		if (auto_tr > 0) {
+			trans_lines = auto_tr;
+			source_label = L"在线翻译·双语";
+		}
+	} else if (!ok) {
+		int auto_tr = ensure_managed_lrc_bilingual(job->track_fname);
+
+		if (auto_tr > 0) {
+			ok = true;
+			trans_lines = auto_tr;
+			source_label = L"现有歌词·已补翻译";
+		}
+	}
+
 	res->ok = ok;
 	if (ok) {
-		if (lines > 0)
+		if (lines > 0 && trans_lines > 0)
+			win_swprintf(res->message, 256,
+				   L"已匹配双语歌词（%ls，%d 句 / %d 译）",
+				   source_label ? source_label : L"在线",
+				   lines, trans_lines);
+		else if (lines > 0)
 			win_swprintf(res->message, 256,
 				   L"已匹配同步歌词（%ls，%d 句）",
 				   source_label ? source_label : L"在线",
 				   lines);
+		else if (trans_lines > 0)
+			win_swprintf(res->message, 256,
+				   L"已补充双语翻译（%ls，%d 句）",
+				   source_label ? source_label : L"在线",
+				   trans_lines);
 		else
 			win_swprintf(res->message, 256,
 				   L"已匹配同步歌词（%ls）",

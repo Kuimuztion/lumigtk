@@ -1587,8 +1587,466 @@ static bool try_fetch_yt_sub_by_url(const char *src_url,
 	return ok;
 }
 
+static bool json_extract_nested_lyric(const char *json, const char *section,
+				      char **out_lrc)
+{
+	char needle[32];
+	const char *sec;
+	const char *obj;
+	const char *oend;
+	const char *p;
+
+	if (!json || !section || !out_lrc)
+		return false;
+	*out_lrc = NULL;
+	g_snprintf(needle, sizeof(needle), "\"%s\"", section);
+	sec = strstr(json, needle);
+	if (!sec)
+		return false;
+	obj = strchr(sec + strlen(needle), '{');
+	if (!obj)
+		return false;
+	oend = match_bracket(obj, '{', '}');
+	if (!oend)
+		return false;
+	p = obj;
+	while (p < oend) {
+		const char *lk = strstr(p, "\"lyric\"");
+
+		if (!lk || lk >= oend)
+			break;
+		lk += 7;
+		while (lk < oend && (*lk == ' ' || *lk == ':' || *lk == '\t'))
+			++lk;
+		if (lk < oend && *lk == '"')
+			return decode_json_str_dyn(lk, out_lrc) != NULL &&
+			       *out_lrc != NULL;
+		p = lk;
+	}
+	return false;
+}
+
+static bool has_cjk_hanzi_u8(const char *s)
+{
+	const char *p;
+
+	if (!s || !g_utf8_validate(s, -1, NULL))
+		return false;
+	for (p = s; *p; p = g_utf8_next_char(p)) {
+		gunichar ch = g_utf8_get_char(p);
+
+		if (ch >= 0x4E00 && ch <= 0x9FFF)
+			return true;
+	}
+	return false;
+}
+
+static bool is_meta_lyric_line_u8(const char *s)
+{
+	if (!s || !*s)
+		return true;
+	if (strstr(s, "作词") || strstr(s, "作曲") || strstr(s, "编曲") ||
+	    strstr(s, "混音") || strstr(s, "母带") || strstr(s, "制作人") ||
+	    strstr(s, "翻译") || strstr(s, "演唱"))
+		return true;
+	if (g_str_has_prefix(s, "Lyric") || g_str_has_prefix(s, "Composer") ||
+	    g_str_has_prefix(s, "Arrang") || g_str_has_prefix(s, "Vocal"))
+		return true;
+	return false;
+}
+
+static const char *detect_foreign_lang(const struct lyrics_doc *doc)
+{
+	int total = 0;
+	int foreign = 0;
+	int ja_hits = 0;
+	int ko_hits = 0;
+	int en_hits = 0;
+	int i;
+
+	if (!doc || doc->count <= 0)
+		return NULL;
+	for (i = 0; i < doc->count; ++i) {
+		const char *txt = doc->lines[i].text;
+		const char *p;
+		bool has_cjk = false;
+		bool has_ja = false;
+		bool has_ko = false;
+		bool has_en = false;
+
+		if (!txt || !*txt || is_meta_lyric_line_u8(txt))
+			continue;
+		++total;
+		if (doc->lines[i].trans && *doc->lines[i].trans)
+			continue;
+		if (!g_utf8_validate(txt, -1, NULL))
+			continue;
+		for (p = txt; *p; p = g_utf8_next_char(p)) {
+			gunichar ch = g_utf8_get_char(p);
+
+			if (ch >= 0x4E00 && ch <= 0x9FFF)
+				has_cjk = true;
+			else if (ch >= 0x3040 && ch <= 0x30FF)
+				has_ja = true;
+			else if ((ch >= 0xAC00 && ch <= 0xD7AF) ||
+				 (ch >= 0x1100 && ch <= 0x11FF))
+				has_ko = true;
+			else if ((ch >= 'a' && ch <= 'z') ||
+				 (ch >= 'A' && ch <= 'Z'))
+				has_en = true;
+		}
+		if (has_cjk && !has_ja && !has_ko)
+			continue;
+		if (has_ja) {
+			++foreign;
+			++ja_hits;
+		} else if (has_ko) {
+			++foreign;
+			++ko_hits;
+		} else if (has_en && !has_cjk) {
+			++foreign;
+			++en_hits;
+		}
+	}
+	if (foreign < 3 || total <= 0 || foreign * 10 < total * 5)
+		return NULL;
+	if (ja_hits >= ko_hits && ja_hits >= en_hits && ja_hits > 0)
+		return "ja";
+	if (ko_hits >= ja_hits && ko_hits >= en_hits && ko_hits > 0)
+		return "ko";
+	return "en";
+}
+
+static bool doc_has_any_trans(const struct lyrics_doc *doc)
+{
+	int i;
+
+	for (i = 0; doc && i < doc->count; ++i) {
+		if (doc->lines[i].trans && *doc->lines[i].trans)
+			return true;
+	}
+	return false;
+}
+
+static char *serialize_bilingual_doc(const struct lyrics_doc *doc)
+{
+	GString *gs;
+	int i;
+
+	if (!doc || doc->count <= 0)
+		return NULL;
+	gs = g_string_sized_new(4096);
+	for (i = 0; i < doc->count; ++i) {
+		int64_t ms = doc->lines[i].time_ms < 0 ? 0
+						       : doc->lines[i].time_ms;
+		int64_t mins = ms / 60000;
+		int64_t secs = (ms / 1000) % 60;
+		int64_t rem = ms % 1000;
+
+		g_string_append_printf(gs, "[%02lld:%02lld.%03lld]",
+				       (long long)mins, (long long)secs,
+				       (long long)rem);
+		if (doc->lines[i].text && *doc->lines[i].text)
+			g_string_append(gs, doc->lines[i].text);
+		if (doc->lines[i].trans && *doc->lines[i].trans) {
+			g_string_append(gs, " // ");
+			g_string_append(gs, doc->lines[i].trans);
+		}
+		g_string_append_c(gs, '\n');
+	}
+	return g_string_free(gs, FALSE);
+}
+
+static int merge_tlyric_into_doc(struct lyrics_doc *orig,
+				 const char *tlyric_utf8)
+{
+	struct lyrics_doc tdoc = { 0 };
+	int merged = 0;
+	int i;
+
+	if (!orig || !tlyric_utf8 || !*tlyric_utf8)
+		return 0;
+	if (!parse_lrc_text(tlyric_utf8, &tdoc) || tdoc.count <= 0) {
+		lyrics_free(&tdoc);
+		return 0;
+	}
+	for (i = 0; i < orig->count; ++i) {
+		int64_t lms = orig->lines[i].time_ms;
+		int64_t best_diff = 201;
+		int best_j = -1;
+		int j;
+
+		if ((orig->lines[i].trans && *orig->lines[i].trans) ||
+		    !orig->lines[i].text || !*orig->lines[i].text)
+			continue;
+		for (j = 0; j < tdoc.count; ++j) {
+			int64_t diff = tdoc.lines[j].time_ms - lms;
+
+			if (diff < 0)
+				diff = -diff;
+			if (!tdoc.lines[j].text || !*tdoc.lines[j].text)
+				continue;
+			if (diff < best_diff) {
+				best_diff = diff;
+				best_j = j;
+				if (diff == 0)
+					break;
+			}
+		}
+		if (best_j >= 0 &&
+		    strcmp(tdoc.lines[best_j].text, orig->lines[i].text) != 0) {
+			g_free(orig->lines[i].trans);
+			orig->lines[i].trans = g_strdup(tdoc.lines[best_j].text);
+			++merged;
+		}
+	}
+	lyrics_free(&tdoc);
+	return merged;
+}
+
+static bool is_bad_mymem_text(const char *s)
+{
+	if (!s || !*s)
+		return true;
+	return strstr(s, "MYMEMORY WARNING") ||
+	       strstr(s, "PLEASE SELECT TWO DISTINCT") ||
+	       strstr(s, "QUERY LENGTH LIMIT");
+}
+
+static char *mymem_translate_chunk(const char *lang, const char *joined_u8)
+{
+	char *esc;
+	char *url;
+	char *json;
+	const char *rd;
+	const char *obj;
+	const char *oend;
+	const char *tt;
+	char *decoded = NULL;
+
+	if (!lang || !joined_u8 || !*joined_u8)
+		return NULL;
+	esc = g_uri_escape_string(joined_u8, NULL, FALSE);
+	url = g_strdup_printf(
+		"https://api.mymemory.translated.net/get"
+		"?q=%s&langpair=%s%%7Czh-CN",
+		esc, lang);
+	g_free(esc);
+	json = curl_https_get(url, NULL, NULL);
+	g_free(url);
+	if (!json)
+		return NULL;
+	rd = strstr(json, "\"responseData\"");
+	obj = rd ? strchr(rd, '{') : NULL;
+	oend = obj ? match_bracket(obj, '{', '}') : NULL;
+	tt = oend ? strstr(obj, "\"translatedText\"") : NULL;
+	if (tt && tt < oend) {
+		tt += 16;
+		while (tt < oend && (*tt == ' ' || *tt == ':' || *tt == '\t'))
+			++tt;
+		if (tt < oend && *tt == '"' &&
+		    decode_json_str_dyn(tt, &decoded) && decoded &&
+		    is_bad_mymem_text(decoded)) {
+			g_free(decoded);
+			decoded = NULL;
+		}
+	}
+	g_free(json);
+	return decoded;
+}
+
+static int translate_doc_mymemory(struct lyrics_doc *doc, const char *lang)
+{
+	int idxs[12];
+	GString *chunk;
+	int total_tr = 0;
+	int chunks_done = 0;
+	int i = 0;
+
+	if (!doc || !lang)
+		return 0;
+	chunk = g_string_sized_new(512);
+	while (i < doc->count && chunks_done < 25) {
+		int cnt = 0;
+		char *tr_block;
+
+		g_string_truncate(chunk, 0);
+		while (i < doc->count && cnt < 10) {
+			const char *txt = doc->lines[i].text;
+			size_t ulen;
+
+			if (!txt || !*txt ||
+			    (doc->lines[i].trans && *doc->lines[i].trans) ||
+			    has_cjk_hanzi_u8(txt) || is_meta_lyric_line_u8(txt)) {
+				++i;
+				continue;
+			}
+			ulen = strlen(txt);
+			if (cnt > 0 && chunk->len + ulen + 1 > 340)
+				break;
+			if (cnt > 0)
+				g_string_append_c(chunk, '\n');
+			g_string_append(chunk, txt);
+			idxs[cnt++] = i++;
+		}
+		if (cnt == 0)
+			break;
+		++chunks_done;
+		tr_block = mymem_translate_chunk(lang, chunk->str);
+		if (!tr_block)
+			continue;
+		{
+			char **parts = g_strsplit(tr_block, "\n", 16);
+			int nparts = (int)g_strv_length(parts);
+
+			if (nparts == cnt) {
+				int k;
+
+				for (k = 0; k < cnt; ++k) {
+					g_strstrip(parts[k]);
+					if (*parts[k] &&
+					    strcmp(parts[k],
+						   doc->lines[idxs[k]].text) != 0) {
+						g_free(doc->lines[idxs[k]].trans);
+						doc->lines[idxs[k]].trans =
+							g_strdup(parts[k]);
+						++total_tr;
+					}
+				}
+			}
+			g_strfreev(parts);
+		}
+		g_free(tr_block);
+	}
+	g_string_free(chunk, TRUE);
+	return total_tr;
+}
+
+static bool is_title_punct_u(gunichar ch)
+{
+	return ch == '(' || ch == ')' || ch == '[' || ch == ']' ||
+	       ch == 0x3010 || ch == 0x3011 || ch == 0xFF08 || ch == 0xFF09 ||
+	       ch == '-' || ch == 0x2014 || ch == '_' || ch == 0x00B7 ||
+	       ch == '.' || ch == ',' || ch == '!' || ch == '?' ||
+	       ch == '"' || ch == '\'';
+}
+
+static size_t norm_title_chars(const char *s, gunichar *out, size_t cap)
+{
+	const char *p;
+	size_t n = 0;
+
+	if (!s || !g_utf8_validate(s, -1, NULL))
+		return 0;
+	for (p = s; *p && n < cap; p = g_utf8_next_char(p)) {
+		gunichar ch = g_utf8_get_char(p);
+
+		if (ch > 0x20 && !is_title_punct_u(ch))
+			out[n++] = g_unichar_tolower(ch);
+	}
+	return n;
+}
+
+static bool has_unichar_sub(const gunichar *hay, size_t hlen,
+			    const gunichar *needle, size_t nlen)
+{
+	size_t i, j;
+
+	if (nlen == 0 || nlen > hlen)
+		return false;
+	for (i = 0; i + nlen <= hlen; ++i) {
+		for (j = 0; j < nlen; ++j) {
+			if (hay[i + j] != needle[j])
+				break;
+		}
+		if (j == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool is_title_relevant(const char *query, const char *obj,
+			      const char *oend)
+{
+	char name[256];
+	gunichar qbuf[192];
+	gunichar nbuf[192];
+	size_t qn, nn, i;
+
+	if (!query || !*query)
+		return false;
+	if (!json_find_str_in(obj, oend, "name", name, sizeof(name)))
+		return false;
+	qn = norm_title_chars(query, qbuf, G_N_ELEMENTS(qbuf));
+	nn = norm_title_chars(name, nbuf, G_N_ELEMENTS(nbuf));
+	if (qn == 0 || nn == 0)
+		return false;
+	if (has_unichar_sub(nbuf, nn, qbuf, qn) ||
+	    has_unichar_sub(qbuf, qn, nbuf, nn))
+		return true;
+	/* 长度 >= 2 时要求至少命中一个 2 字符连续切片，防止无关模糊结果覆盖本地歌词 */
+	if (qn >= 2 && nn >= 2) {
+		for (i = 0; i + 1 < nn; ++i) {
+			if (has_unichar_sub(qbuf, qn, &nbuf[i], 2))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool is_instrumental_name(const char *obj, const char *oend)
+{
+	char name[256];
+
+	if (!json_find_str_in(obj, oend, "name", name, sizeof(name)))
+		return false;
+	return strstr(name, "Instrumental") || strstr(name, "instrumental") ||
+	       strstr(name, "伴奏") || strstr(name, "纯音乐");
+}
+
+static int ensure_managed_lrc_bilingual(const char *track_fname)
+{
+	char *dst = managed_lrc_path(track_fname);
+	char *content = NULL;
+	gsize clen = 0;
+	struct lyrics_doc doc = { 0 };
+	const char *lang;
+	int added = 0;
+	char *merged;
+
+	if (!dst || !g_file_get_contents(dst, &content, &clen, NULL) ||
+	    !content) {
+		g_free(dst);
+		g_free(content);
+		return 0;
+	}
+	if (!parse_lrc_text(content, &doc) || doc_has_any_trans(&doc)) {
+		lyrics_free(&doc);
+		g_free(content);
+		g_free(dst);
+		return 0;
+	}
+	g_free(content);
+	lang = detect_foreign_lang(&doc);
+	if (!lang) {
+		lyrics_free(&doc);
+		g_free(dst);
+		return 0;
+	}
+	added = translate_doc_mymemory(&doc, lang);
+	if (added > 0) {
+		merged = serialize_bilingual_doc(&doc);
+		if (!merged || !atomic_write_file(dst, merged, strlen(merged)))
+			added = 0;
+		g_free(merged);
+	}
+	lyrics_free(&doc);
+	g_free(dst);
+	return added;
+}
+
 static bool try_fetch_netease(const char *query, const char *track_fname,
-			      int *out_lines)
+			      int *out_lines, int *out_trans)
 {
 	char *esc = g_uri_escape_string(query, NULL, FALSE);
 	char *url = g_strdup_printf(
@@ -1598,115 +2056,138 @@ static bool try_fetch_netease(const char *query, const char *track_fname,
 	const char *songs;
 	const char *arr;
 	const char *aend;
-	const char *p;
-	int tried = 0;
+	int pass;
+	bool query_wants_inst;
 	bool ok = false;
 
+	if (out_trans)
+		*out_trans = 0;
 	g_free(url);
 	g_free(esc);
 	if (!sjson)
 		return false;
 
+	query_wants_inst = strstr(query, "Instrumental") ||
+			   strstr(query, "instrumental") ||
+			   strstr(query, "伴奏") || strstr(query, "纯音乐");
 	songs = strstr(sjson, "\"songs\"");
 	arr = songs ? strchr(songs, '[') : NULL;
 	aend = arr ? match_bracket(arr, '[', ']') : NULL;
-	p = arr ? arr + 1 : NULL;
-	while (p && aend && p < aend && tried < 5) {
-		const char *obj = strchr(p, '{');
-		const char *oend;
-		double id_d = 0.0;
-		int64_t sid = 0;
-		const char *scan;
+	for (pass = 0; pass < 2 && !ok; ++pass) {
+		const char *p = arr ? arr + 1 : NULL;
+		int tried = 0;
 
-		if (!obj || obj >= aend)
-			break;
-		oend = match_bracket(obj, '{', '}');
-		if (!oend || oend > aend)
-			break;
-		scan = obj;
-		while (scan < oend) {
-			const char *hit = strstr(scan, "\"id\"");
-			int depth = 0;
-			bool in_s = false;
-			const char *q;
+		while (p && aend && p < aend && tried < 5) {
+			const char *obj = strchr(p, '{');
+			const char *oend;
+			double id_d = 0.0;
+			int64_t sid = 0;
+			const char *scan;
 
-			if (!hit || hit >= oend)
+			if (!obj || obj >= aend)
 				break;
-			for (q = obj; q < hit; ++q) {
-				if (in_s) {
-					if (*q == '\\' && q[1])
-						++q;
-					else if (*q == '"')
-						in_s = false;
-				} else if (*q == '"') {
-					in_s = true;
-				} else if (*q == '{' || *q == '[') {
-					++depth;
-				} else if (*q == '}' || *q == ']') {
-					--depth;
+			oend = match_bracket(obj, '{', '}');
+			if (!oend || oend > aend)
+				break;
+			p = oend + 1;
+			if (!is_title_relevant(query, obj, oend))
+				continue;
+			if (pass == 0 && !query_wants_inst &&
+			    is_instrumental_name(obj, oend))
+				continue;
+			scan = obj;
+			while (scan < oend) {
+				const char *hit = strstr(scan, "\"id\"");
+				int depth = 0;
+				bool in_s = false;
+				const char *q;
+
+				if (!hit || hit >= oend)
+					break;
+				for (q = obj; q < hit; ++q) {
+					if (in_s) {
+						if (*q == '\\' && q[1])
+							++q;
+						else if (*q == '"')
+							in_s = false;
+					} else if (*q == '"') {
+						in_s = true;
+					} else if (*q == '{' || *q == '[') {
+						++depth;
+					} else if (*q == '}' || *q == ']') {
+						--depth;
+					}
 				}
+				if (depth == 1 &&
+				    json_find_num_in(hit, oend, "id", &id_d)) {
+					sid = (int64_t)id_d;
+					break;
+				}
+				scan = hit + 4;
 			}
-			if (depth == 1 &&
-			    json_find_num_in(hit, oend, "id", &id_d)) {
-				sid = (int64_t)id_d;
-				break;
-			}
-			scan = hit + 4;
-		}
-		p = oend + 1;
-		if (sid <= 0)
-			continue;
-		++tried;
+			if (sid <= 0)
+				continue;
+			++tried;
 
-		{
-			char *lurl = g_strdup_printf(
-				"https://music.163.com/api/song/lyric"
-				"?os=pc&id=%lld&lv=-1&kv=-1&tv=-1",
-				(long long)sid);
-			char *ljson = curl_https_get(
-				lurl, "https://music.163.com/", NULL);
+			{
+				char *lurl = g_strdup_printf(
+					"https://music.163.com/api/song/lyric"
+					"?os=pc&id=%lld&lv=-1&kv=-1&tv=-1",
+					(long long)sid);
+				char *ljson = curl_https_get(
+					lurl, "https://music.163.com/", NULL);
+				char *lrc = NULL;
+				char *tlrc = NULL;
 
-			g_free(lurl);
-			if (ljson) {
-				const char *lk = strstr(ljson, "\"lrc\"");
-				const char *yk = lk ? strstr(lk, "\"lyric\"")
-						    : NULL;
+				g_free(lurl);
+				if (ljson &&
+				    json_extract_nested_lyric(ljson, "lrc",
+							      &lrc) &&
+				    lrc && *lrc) {
+					struct lyrics_doc check = { 0 };
+					char *dst = managed_lrc_path(
+						track_fname);
 
-				if (yk) {
-					const char *q = yk + 7;
-					char *lrc = NULL;
+					if (dst &&
+					    parse_lrc_text(lrc, &check) &&
+					    check.count >= 3) {
+						int tcnt = 0;
+						char *merged = NULL;
+						const char *save_txt = lrc;
 
-					while (*q == ' ' || *q == ':' ||
-					       *q == '\t')
-						++q;
-					if (*q == '"' &&
-					    decode_json_str_dyn(q, &lrc) &&
-					    lrc) {
-						struct lyrics_doc check = { 0 };
-						char *dst = managed_lrc_path(
-							track_fname);
-
-						if (dst &&
-						    parse_lrc_text(lrc,
-								   &check) &&
-						    check.count >= 3 &&
-						    atomic_write_file(
-							    dst, lrc,
-							    strlen(lrc))) {
-							*out_lines =
-								check.count;
+						if (json_extract_nested_lyric(
+							    ljson, "tlyric",
+							    &tlrc) &&
+						    tlrc && *tlrc) {
+							tcnt = merge_tlyric_into_doc(
+								&check, tlrc);
+							if (tcnt > 0) {
+								merged = serialize_bilingual_doc(
+									&check);
+								if (merged)
+									save_txt = merged;
+							}
+						}
+						if (atomic_write_file(
+							    dst, save_txt,
+							    strlen(save_txt))) {
+							*out_lines = check.count;
+							if (out_trans)
+								*out_trans = tcnt;
 							ok = true;
 						}
-						g_free(dst);
-						lyrics_free(&check);
-						g_free(lrc);
+						g_free(merged);
+						g_free(tlrc);
 					}
+					g_free(dst);
+					lyrics_free(&check);
+					g_free(lrc);
 				}
 				g_free(ljson);
 			}
+			if (ok)
+				break;
 		}
-		if (ok)
-			break;
 	}
 	g_free(sjson);
 	return ok;
@@ -1775,6 +2256,7 @@ static gpointer fetch_worker(gpointer p)
 	char bvid[16] = { 0 };
 	int page = 1;
 	int lines = 0;
+	int trans_lines = 0;
 	bool bili_needs_cookie = false;
 	const char *src_label = NULL;
 
@@ -1794,25 +2276,55 @@ static gpointer fetch_worker(gpointer p)
 			src_label = "视频字幕";
 	}
 
-	if (!c->ok && try_fetch_netease(clean, c->track_fname, &lines)) {
+	if (!c->ok && try_fetch_netease(clean, c->track_fname, &lines,
+					&trans_lines)) {
 		c->ok = true;
-		src_label = "网易云音乐";
+		src_label = trans_lines > 0 ? "网易云音乐·双语"
+					    : "网易云音乐";
 	}
 	if (!c->ok && strcmp(clean, c->title) != 0 &&
-	    try_fetch_netease(c->title, c->track_fname, &lines)) {
+	    try_fetch_netease(c->title, c->track_fname, &lines,
+			      &trans_lines)) {
 		c->ok = true;
-		src_label = "网易云音乐";
+		src_label = trans_lines > 0 ? "网易云音乐·双语"
+					    : "网易云音乐";
 	}
 	if (!c->ok && try_fetch_lrclib(clean, c->track_fname, &lines)) {
 		c->ok = true;
 		src_label = "LRCLIB";
 	}
 
+	if (c->ok && trans_lines == 0) {
+		int auto_tr = ensure_managed_lrc_bilingual(c->track_fname);
+
+		if (auto_tr > 0) {
+			trans_lines = auto_tr;
+			src_label = "在线翻译·双语";
+		}
+	} else if (!c->ok) {
+		int auto_tr = ensure_managed_lrc_bilingual(c->track_fname);
+
+		if (auto_tr > 0) {
+			c->ok = true;
+			trans_lines = auto_tr;
+			src_label = "现有歌词·已补翻译";
+		}
+	}
+
 	if (c->ok) {
-		if (lines > 0)
+		if (lines > 0 && trans_lines > 0)
+			c->message = g_strdup_printf(
+				"已匹配双语歌词（%s，%d 句 / %d 译）",
+				src_label ? src_label : "在线", lines,
+				trans_lines);
+		else if (lines > 0)
 			c->message = g_strdup_printf(
 				"已匹配同步歌词（%s，%d 句）",
 				src_label ? src_label : "在线", lines);
+		else if (trans_lines > 0)
+			c->message = g_strdup_printf(
+				"已补充双语翻译（%s，%d 句）",
+				src_label ? src_label : "在线", trans_lines);
 		else
 			c->message = g_strdup_printf(
 				"已匹配同步歌词（%s）",

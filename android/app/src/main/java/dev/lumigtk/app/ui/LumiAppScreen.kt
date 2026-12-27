@@ -2502,6 +2502,8 @@ private fun FramelessBottomPlayer(
                         abAFraction = abAF,
                         abBFraction = abBF,
                         abAccentColor = pal.tertiary,
+                        audioReactive = state.settings.audioReactive,
+                        energy = state.currentEnergy,
                         onDragStart = { onSeekMute(true) },
                         onDragFraction = { dragPreviewFrac = it },
                         onSeekCommit = { f ->

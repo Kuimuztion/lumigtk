@@ -49,6 +49,7 @@ import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -111,12 +112,12 @@ fun PolarWavyCoverRing(
 
         val targetWaveAmp = when {
                 !isPlaying || !wavyEnabled -> 0f
-                audioReactive -> 3.0f + energy.coerceIn(0f, 1f) * 6.5f
-                else -> 5.5f
+                audioReactive -> 1.3f + energy.coerceIn(0f, 1f).pow(1.55f) * 9.5f
+                else -> 5.2f
         }
         val waveAmpState = animateFloatAsState(
                 targetValue = targetWaveAmp,
-                animationSpec = tween(durationMillis = if (audioReactive) 120 else 280),
+                animationSpec = tween(durationMillis = if (audioReactive) 100 else 280),
                 label = "polarWaveAmp",
         )
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)

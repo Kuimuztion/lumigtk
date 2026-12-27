@@ -1171,7 +1171,7 @@ void win_draw_polar_wavy_ring(ID2D1HwndRenderTarget *rt,
 	float sweep;
 	float gap_ang;
 	float sw = active ? 5.2f : 4.2f;
-	float eff_amp = wavy ? (wave_amp * 1.45f) : 0.0f;
+	float eff_amp = wavy ? (wave_amp * 1.85f) : 0.0f;
 	D2D1_COLOR_F track_col = pal->outline_variant;
 	float head_ang;
 	float hx;
@@ -1541,6 +1541,7 @@ void win_draw_waveform_slider(ID2D1HwndRenderTarget *rt,
 			      ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
 			      const float *bars, int bar_count, double frac,
 			      double ab_a_frac, double ab_b_frac,
+			      float phase, float live_amp,
 			      bool active, const struct win_palette *pal)
 {
 	float w = rc.right - rc.left;
@@ -1591,15 +1592,33 @@ void win_draw_waveform_slider(ID2D1HwndRenderTarget *rt,
 		D2D1_COLOR_F col;
 		D2D1_ROUNDED_RECT r;
 
-		if (amp < 0.08f)
-			amp = 0.08f;
+		if (amp < 0.06f)
+			amp = 0.06f;
 		if (amp > 1.0f)
 			amp = 1.0f;
-		bh = (h - 6.0f) * (0.18f + 0.82f * amp);
+		/* 播放时叠加以播放头为中心的能量脉冲与行波呼吸，让波形随旋律律动 */
+		if (live_amp > 0.05f) {
+			float dist = fabsf((float)(bfrac - frac));
+			float prox = expf(-dist * 10.5f);
+			float en_n = live_amp / 5.5f;
+			float ripple;
+
+			if (en_n > 1.0f)
+				en_n = 1.0f;
+			ripple = 0.5f + 0.5f *
+				 sinf(phase * 1.6f - (float)i * 0.42f);
+			amp = amp * (0.86f + 0.22f * en_n * ripple) +
+			      prox * (0.14f + 0.30f * en_n *
+				      (0.55f + 0.45f * sinf(phase * 2.4f +
+							    (float)i * 0.7f)));
+			if (amp > 1.08f)
+				amp = 1.08f;
+		}
+		bh = (h - 4.0f) * (0.12f + 0.88f * amp);
 		if (active && fabsf((float)(bfrac - frac)) < 0.03f)
-			bh = (h - 4.0f) > bh ? (bh * 1.12f) : bh;
-		if (bh > h - 4.0f)
-			bh = h - 4.0f;
+			bh *= 1.12f;
+		if (bh > h - 2.0f)
+			bh = h - 2.0f;
 		r.rect.left = bx - bw * 0.5f;
 		r.rect.right = bx + bw * 0.5f;
 		r.rect.top = cy - bh * 0.5f;

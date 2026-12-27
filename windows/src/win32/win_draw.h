@@ -393,18 +393,21 @@ void win_draw_icon_library_big(ID2D1HwndRenderTarget *rt,
 			       D2D1_COLOR_F col);
 
 /*
- * win_draw_waveform_slider - 绘制 64 柱 M3 真实音频波形进度条（支持 A-B 区间高亮）
+ * win_draw_waveform_slider - 绘制 64 柱 M3 真实音频波形进度条（支持 A-B 区间高亮与播放律动）
  * @bars:       归一化波形振幅数组 [0.0, 1.0]
  * @bar_count:  波形柱数量
  * @frac:       当前播放进度 [0.0, 1.0]
  * @ab_a_frac:  A 点归一化进度（< 0 表示未设置）
  * @ab_b_frac:  B 点归一化进度（< 0 表示未设置）
+ * @phase:      动态波浪相位（rad）
+ * @live_amp:   实时能量振幅（0 表示静止/暂停）
  * @active:     悬停或拖拽中为 true
  */
 void win_draw_waveform_slider(ID2D1HwndRenderTarget *rt,
 			      ID2D1SolidColorBrush *br, D2D1_RECT_F rc,
 			      const float *bars, int bar_count, double frac,
 			      double ab_a_frac, double ab_b_frac,
+			      float phase, float live_amp,
 			      bool active, const struct win_palette *pal);
 
 #endif /* LUMIGTK_WIN_DRAW_H */

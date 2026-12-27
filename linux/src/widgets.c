@@ -265,17 +265,45 @@ static void scrubber_draw(GtkDrawingArea *area, cairo_t *cr, int width,
 		for (i = 0; i < d->wf_count; ++i) {
 			double bf = ((double)i + 0.5) / (double)d->wf_count;
 			double v = d->wf_bars[i];
+			double live_amp = d->playing
+					  ? (d->reactive
+						? (0.7 + pow(d->energy > 0.0
+							? d->energy : 0.0,
+							1.55) * 5.6)
+						: 2.8)
+					  : 0.0;
 			double bh;
 			double bx = x0 + (double)i * step + (step - bw) * 0.5;
 			bool in_ab = d->ab_a_frac >= 0.0 &&
 				     d->ab_b_frac > d->ab_a_frac &&
 				     bf >= d->ab_a_frac && bf <= d->ab_b_frac;
 
-			if (v < 0.08)
-				v = 0.08;
+			if (v < 0.06)
+				v = 0.06;
 			if (v > 1.0)
 				v = 1.0;
-			bh = max_h * (0.20 + 0.80 * v);
+			if (live_amp > 0.05) {
+				double dist = fabs(bf - f);
+				double prox = exp(-dist * 10.5);
+				double en_n = live_amp / 5.5;
+				double ripple;
+
+				if (en_n > 1.0)
+					en_n = 1.0;
+				ripple = 0.5 + 0.5 *
+					 sin(d->phase * 1.6 -
+					     (double)i * 0.42);
+				v = v * (0.86 + 0.22 * en_n * ripple) +
+				    prox * (0.14 + 0.30 * en_n *
+					    (0.55 + 0.45 *
+					     sin(d->phase * 2.4 +
+						 (double)i * 0.7)));
+				if (v > 1.08)
+					v = 1.08;
+			}
+			bh = max_h * (0.12 + 0.88 * v);
+			if (bh > (double)height - 2.0)
+				bh = (double)height - 2.0;
 			if (bf <= f)
 				cairo_set_source_rgba(cr, d->pal.primary.r,
 						      d->pal.primary.g,
@@ -472,6 +500,21 @@ void lumi_wavy_scrubber_set_state(GtkWidget *w, double frac, bool playing,
 		gtk_widget_queue_draw(w);
 }
 
+void lumi_wavy_scrubber_set_energy(GtkWidget *w, double energy, bool reactive)
+{
+	struct wavy_scrubber_data *d = g_object_get_data(G_OBJECT(w),
+							 "wavy-data");
+
+	if (!d)
+		return;
+	if (energy < 0.0)
+		energy = 0.0;
+	if (energy > 1.0)
+		energy = 1.0;
+	d->energy = energy;
+	d->reactive = reactive;
+}
+
 void lumi_wavy_scrubber_set_palette(GtkWidget *w,
 				    const struct monet_palette *pal)
 {
@@ -546,8 +589,9 @@ static gboolean polar_tick(GtkWidget *w, GdkFrameClock *clk, gpointer p)
 	struct polar_ring_data *d = p;
 	int64_t now = gdk_frame_clock_get_frame_time(clk);
 	double dt = d->last_us > 0 ? (double)(now - d->last_us) / 1e6 : 0.016;
+	double energy_dyn = d->energy > 0.0 ? pow(d->energy, 1.55) : 0.0;
 	double target_amp = (d->playing && d->wavy_enabled)
-			    ? (d->reactive ? (3.2 + d->energy * 6.8) : 6.0)
+			    ? (d->reactive ? (1.3 + energy_dyn * 10.2) : 5.2)
 			    : 0.0;
 
 	if (dt < 0.0)

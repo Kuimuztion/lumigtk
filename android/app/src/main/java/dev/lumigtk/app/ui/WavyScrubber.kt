@@ -31,6 +31,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.sin
 
 /**
@@ -53,6 +55,8 @@ fun WavyScrubber(
         abAFraction: Float = -1f,
         abBFraction: Float = -1f,
         abAccentColor: Color = activeColor,
+        audioReactive: Boolean = false,
+        energy: Float = 0f,
         modifier: Modifier = Modifier,
 ) {
         var dragging by remember { mutableStateOf(false) }
@@ -63,6 +67,16 @@ fun WavyScrubber(
         val latestCancel by rememberUpdatedState(onSeekCancel)
         val shownFrac = (if (dragging) dragFrac else fraction).coerceIn(0f, 1f)
 
+        val targetLiveAmp = when {
+                !isPlaying -> 0f
+                audioReactive -> 0.7f + energy.coerceIn(0f, 1f).pow(1.55f) * 5.6f
+                else -> 2.8f
+        }
+        val liveAmpState = animateFloatAsState(
+                targetValue = targetLiveAmp,
+                animationSpec = tween(durationMillis = if (audioReactive) 100 else 260),
+                label = "waveformLiveAmp",
+        )
         val waveAmpState = animateFloatAsState(
                 targetValue = if (isPlaying) 2.8f else 0f,
                 animationSpec = tween(durationMillis = 260),
@@ -118,6 +132,8 @@ fun WavyScrubber(
                                 shownFrac = shownFrac,
                                 abAFrac = abAFraction,
                                 abBFrac = abBFraction,
+                                phase = phaseState.floatValue,
+                                liveAmp = liveAmpState.value,
                                 activeColor = activeColor,
                                 inactiveColor = inactiveColor,
                                 abColor = abAccentColor,
@@ -202,6 +218,8 @@ private fun DrawScope.drawWaveformTrack(
         shownFrac: Float,
         abAFrac: Float,
         abBFrac: Float,
+        phase: Float,
+        liveAmp: Float,
         activeColor: Color,
         inactiveColor: Color,
         abColor: Color,
@@ -231,8 +249,18 @@ private fun DrawScope.drawWaveformTrack(
 
         for (i in 0 until count) {
                 val bf = (i + 0.5f) / count.toFloat()
-                val v = bars[i].coerceIn(0.08f, 1f)
-                val bh = maxH * (0.20f + 0.80f * v)
+                var v = bars[i].coerceIn(0.06f, 1f)
+                if (liveAmp > 0.05f) {
+                        val dist = abs(bf - shownFrac)
+                        val prox = exp(-dist * 10.5f)
+                        val enN = (liveAmp / 5.5f).coerceIn(0f, 1f)
+                        val ripple = 0.5f + 0.5f * sin(phase * 1.6f - i * 0.42f)
+                        v = (v * (0.86f + 0.22f * enN * ripple) +
+                                prox * (0.14f + 0.30f * enN *
+                                        (0.55f + 0.45f * sin(phase * 2.4f + i * 0.7f))))
+                                .coerceIn(0.06f, 1.08f)
+                }
+                val bh = (maxH * (0.12f + 0.88f * v)).coerceAtMost(size.height - 2.dp.toPx())
                 val bx = x0 + i * step + (step - bw) * 0.5f
                 val inAb = hasAb && bf in abAFrac..abBFrac
                 val col = when {
