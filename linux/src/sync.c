@@ -26,9 +26,25 @@
 #define SYNC_DISC_REQ		"LUMISYNC_DISC_V1"
 #define SYNC_MAX_FILE_BYTES	(256ULL * 1024ULL * 1024ULL)
 #define SYNC_PIN_LOCK_FAILS	5
-#define SYNC_PIN_STOP_FAILS	10
 #define SYNC_PIN_LOCK_US	(30LL * G_USEC_PER_SEC)
+#define SYNC_PIN_LOCK_MAX_US	(300LL * G_USEC_PER_SEC)
 #define SYNC_MAX_CLIENTS	8
+#define SYNC_MAX_PER_IP		4
+#define SYNC_IP_TRACK_MAX	16
+#define SYNC_HDR_DEADLINE_US	(5LL * G_USEC_PER_SEC)
+
+struct ip_state {
+	uint32_t	ip_nbo;
+	int		active;
+	int		fails;
+	gint64		lock_until_us;
+	gint64		last_seen_us;
+};
+
+struct client_ctx {
+	int		fd;
+	uint32_t	peer_ip;
+};
 
 struct pull_job {
 	char			host[128];
@@ -53,10 +69,40 @@ static GThread *disc_thread;
 static uint16_t srv_port;
 static char srv_ip[64];
 static char srv_pin[16];
-static int pin_fail_streak;
-static gint64 pin_lock_until_us;
+static struct ip_state ip_states[SYNC_IP_TRACK_MAX];
 
-static void generate_secure_pin6(char out[16])
+static struct ip_state *find_or_alloc_ip_locked(uint32_t ip_nbo, gint64 now)
+{
+	int i;
+	int oldest = 0;
+
+	for (i = 0; i < SYNC_IP_TRACK_MAX; ++i) {
+		if (ip_states[i].ip_nbo == ip_nbo &&
+		    (ip_states[i].active > 0 || ip_states[i].last_seen_us > 0))
+			return &ip_states[i];
+	}
+	for (i = 0; i < SYNC_IP_TRACK_MAX; ++i) {
+		if (ip_states[i].active == 0 &&
+		    ip_states[i].last_seen_us == 0) {
+			memset(&ip_states[i], 0, sizeof(ip_states[i]));
+			ip_states[i].ip_nbo = ip_nbo;
+			ip_states[i].last_seen_us = now;
+			return &ip_states[i];
+		}
+		if (ip_states[i].active == 0 &&
+		    (ip_states[oldest].active > 0 ||
+		     ip_states[i].last_seen_us < ip_states[oldest].last_seen_us))
+			oldest = i;
+	}
+	if (ip_states[oldest].active > 0)
+		return NULL;
+	memset(&ip_states[oldest], 0, sizeof(ip_states[oldest]));
+	ip_states[oldest].ip_nbo = ip_nbo;
+	ip_states[oldest].last_seen_us = now;
+	return &ip_states[oldest];
+}
+
+static bool generate_secure_pin6(char out[16])
 {
 	uint32_t rnd = 0;
 	FILE *fp = fopen("/dev/urandom", "rb");
@@ -66,9 +112,12 @@ static void generate_secure_pin6(char out[16])
 		got = fread(&rnd, 1, sizeof(rnd), fp) == sizeof(rnd);
 		fclose(fp);
 	}
-	if (!got)
-		rnd = g_random_int();
+	if (!got) {
+		out[0] = '\0';
+		return false;
+	}
 	g_snprintf(out, 16, "%06u", (unsigned int)(rnd % 1000000U));
+	return true;
 }
 
 static bool ct_eq_pin(const char *a, const char *b)
@@ -97,6 +146,17 @@ static bool is_private_lan_ipv4(const char *ip)
 		return false;
 	return a == 10 || a == 127 || (a == 192 && b == 168) ||
 	       (a == 172 && b >= 16 && b <= 31);
+}
+
+static bool is_private_lan_addr(uint32_t ip_nbo)
+{
+	char buf[64];
+	struct in_addr ia;
+
+	ia.s_addr = ip_nbo;
+	if (!inet_ntop(AF_INET, &ia, buf, sizeof(buf)))
+		return false;
+	return is_private_lan_ipv4(buf);
 }
 
 static void detect_lan_ip(char *out, size_t cap)
@@ -161,7 +221,13 @@ static bool url_decode(const char *src, char *dst, size_t cap)
 {
 	size_t o = 0;
 
-	while (*src && o + 1 < cap) {
+	if (!src || !dst || cap == 0)
+		return false;
+	while (*src) {
+		if (o + 1 >= cap) {
+			dst[0] = '\0';
+			return false;
+		}
 		if (*src == '%' && isxdigit((unsigned char)src[1]) &&
 		    isxdigit((unsigned char)src[2])) {
 			char hx[3] = { src[1], src[2], '\0' };
@@ -400,7 +466,7 @@ static void extract_pin_hdr(const char *req, char out[32])
 	}
 }
 
-static void handle_client_fd(int cli)
+static void handle_client_fd(int cli, uint32_t peer_ip)
 {
 	char req[4096];
 	size_t total = 0;
@@ -409,15 +475,30 @@ static void handle_client_fd(int cli)
 	char got_pin[32] = { 0 };
 	char pin_copy[16] = { 0 };
 	gint64 now;
+	gint64 deadline;
 	bool locked = false;
-	bool auto_stop = false;
-	struct timeval tv = { 5, 0 };
+	struct timeval tv = { 2, 0 };
 
+	deadline = g_get_monotonic_time() + SYNC_HDR_DEADLINE_US;
 	setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	while (total + 1 < sizeof(req)) {
-		ssize_t nr = recv(cli, req + total, sizeof(req) - 1 - total, 0);
+		gint64 cur = g_get_monotonic_time();
+		gint64 rem_us;
+		struct timeval rtv;
+		ssize_t nr;
 
+		if (cur >= deadline)
+			return;
+		rem_us = deadline - cur;
+		if (rem_us < 200000LL)
+			rem_us = 200000LL;
+		if (rem_us > 2LL * G_USEC_PER_SEC)
+			rem_us = 2LL * G_USEC_PER_SEC;
+		rtv.tv_sec = rem_us / G_USEC_PER_SEC;
+		rtv.tv_usec = rem_us % G_USEC_PER_SEC;
+		setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+		nr = recv(cli, req + total, sizeof(req) - 1 - total, 0);
 		if (nr <= 0)
 			break;
 		total += (size_t)nr;
@@ -425,7 +506,7 @@ static void handle_client_fd(int cli)
 		if (strstr(req, "\r\n\r\n") != NULL)
 			break;
 	}
-	if (total == 0)
+	if (total == 0 || strstr(req, "\r\n\r\n") == NULL)
 		return;
 	if (sscanf(req, "%15s %1023s", method, uri) != 2 ||
 	    strcmp(method, "GET") != 0) {
@@ -435,9 +516,13 @@ static void handle_client_fd(int cli)
 	}
 	now = g_get_monotonic_time();
 	g_mutex_lock(&sync_lock);
-	if (pin_lock_until_us > now)
-		locked = true;
-	g_snprintf(pin_copy, sizeof(pin_copy), "%s", srv_pin);
+	{
+		struct ip_state *st = find_or_alloc_ip_locked(peer_ip, now);
+
+		if (st && st->lock_until_us > now)
+			locked = true;
+		g_snprintf(pin_copy, sizeof(pin_copy), "%s", srv_pin);
+	}
 	g_mutex_unlock(&sync_lock);
 	if (locked) {
 		send_http_text(cli, 429, "Too Many Requests", "text/plain",
@@ -446,39 +531,49 @@ static void handle_client_fd(int cli)
 	}
 	extract_pin_hdr(req, got_pin);
 	if (!ct_eq_pin(got_pin, pin_copy)) {
-		int stop_fd = -1;
-		int stop_dfd = -1;
+		bool now_locked = false;
 
 		g_mutex_lock(&sync_lock);
-		++pin_fail_streak;
-		if (pin_fail_streak >= SYNC_PIN_STOP_FAILS) {
-			g_atomic_int_set(&srv_run, 0);
-			srv_pin[0] = '\0';
-			stop_fd = srv_fd;
-			srv_fd = -1;
-			stop_dfd = disc_fd;
-			disc_fd = -1;
-			auto_stop = true;
-		} else if (pin_fail_streak >= SYNC_PIN_LOCK_FAILS) {
-			pin_lock_until_us = g_get_monotonic_time() +
-					    SYNC_PIN_LOCK_US;
+		{
+			struct ip_state *st = find_or_alloc_ip_locked(
+				peer_ip, g_get_monotonic_time());
+
+			if (st) {
+				++st->fails;
+				st->last_seen_us = g_get_monotonic_time();
+				if (st->fails >= SYNC_PIN_LOCK_FAILS) {
+					int shift = st->fails -
+						    SYNC_PIN_LOCK_FAILS;
+					gint64 dur;
+
+					if (shift > 4)
+						shift = 4;
+					dur = SYNC_PIN_LOCK_US << shift;
+					if (dur > SYNC_PIN_LOCK_MAX_US)
+						dur = SYNC_PIN_LOCK_MAX_US;
+					st->lock_until_us =
+						st->last_seen_us + dur;
+					now_locked = true;
+				}
+			}
 		}
 		g_mutex_unlock(&sync_lock);
-		send_http_text(cli, 403, "Forbidden", "text/plain",
-			       auto_stop ? "service stopped" : "bad pin");
-		if (stop_fd >= 0) {
-			shutdown(stop_fd, SHUT_RDWR);
-			close(stop_fd);
-		}
-		if (stop_dfd >= 0) {
-			shutdown(stop_dfd, SHUT_RDWR);
-			close(stop_dfd);
-		}
+		send_http_text(cli, now_locked ? 429 : 403,
+			       now_locked ? "Too Many Requests" : "Forbidden",
+			       "text/plain",
+			       now_locked ? "pin locked" : "bad pin");
 		return;
 	}
 	g_mutex_lock(&sync_lock);
-	pin_fail_streak = 0;
-	pin_lock_until_us = 0;
+	{
+		struct ip_state *st = find_or_alloc_ip_locked(
+			peer_ip, g_get_monotonic_time());
+
+		if (st) {
+			st->fails = 0;
+			st->lock_until_us = 0;
+		}
+	}
 	g_mutex_unlock(&sync_lock);
 	if (strcmp(uri, "/api/ping") == 0) {
 		send_http_text(cli, 200, "OK", "application/json",
@@ -524,10 +619,22 @@ static void handle_client_fd(int cli)
 
 static gpointer client_worker(gpointer p)
 {
-	int cli = GPOINTER_TO_INT(p);
+	struct client_ctx *ctx = p;
+	int cli = ctx->fd;
+	uint32_t peer_ip = ctx->peer_ip;
 
-	handle_client_fd(cli);
+	g_free(ctx);
+	handle_client_fd(cli, peer_ip);
 	close(cli);
+	g_mutex_lock(&sync_lock);
+	{
+		struct ip_state *st = find_or_alloc_ip_locked(
+			peer_ip, g_get_monotonic_time());
+
+		if (st && st->active > 0)
+			--st->active;
+	}
+	g_mutex_unlock(&sync_lock);
 	g_atomic_int_add(&active_clients, -1);
 	return NULL;
 }
@@ -546,6 +653,9 @@ static gpointer disc_responder_worker(gpointer p)
 
 		if (nr <= 0)
 			break;
+		if (from.sin_family != AF_INET ||
+		    !is_private_lan_addr(from.sin_addr.s_addr))
+			continue;
 		buf[nr] = '\0';
 		if (strncmp(buf, SYNC_DISC_REQ, strlen(SYNC_DISC_REQ)) == 0) {
 			char reply[256];
@@ -572,10 +682,19 @@ static gpointer server_accept_worker(gpointer p)
 	int listen_fd = GPOINTER_TO_INT(p);
 
 	while (g_atomic_int_get(&srv_run)) {
-		int cli = accept(listen_fd, NULL, NULL);
+		struct sockaddr_in peer;
+		socklen_t plen = sizeof(peer);
+		int cli = accept(listen_fd, (struct sockaddr *)&peer, &plen);
+		struct client_ctx *ctx;
+		bool quota_ok = false;
 
 		if (cli < 0)
 			break;
+		if (peer.sin_family != AF_INET ||
+		    !is_private_lan_addr(peer.sin_addr.s_addr)) {
+			close(cli);
+			continue;
+		}
 		if (g_atomic_int_add(&active_clients, 1) + 1 >
 		    SYNC_MAX_CLIENTS) {
 			g_atomic_int_add(&active_clients, -1);
@@ -583,14 +702,47 @@ static gpointer server_accept_worker(gpointer p)
 			close(cli);
 			continue;
 		}
+		g_mutex_lock(&sync_lock);
+		{
+			struct ip_state *st = find_or_alloc_ip_locked(
+				peer.sin_addr.s_addr, g_get_monotonic_time());
+
+			if (st && st->active < SYNC_MAX_PER_IP) {
+				++st->active;
+				st->last_seen_us = g_get_monotonic_time();
+				quota_ok = true;
+			}
+		}
+		g_mutex_unlock(&sync_lock);
+		if (!quota_ok) {
+			g_atomic_int_add(&active_clients, -1);
+			send_http_text(cli, 429, "Too Many Requests",
+				       "text/plain", "too many connections");
+			close(cli);
+			continue;
+		}
+		ctx = g_new0(struct client_ctx, 1);
+		ctx->fd = cli;
+		ctx->peer_ip = peer.sin_addr.s_addr;
 		{
 			GThread *ct = g_thread_try_new(
-				"lumi-sync-cli", client_worker,
-				GINT_TO_POINTER(cli), NULL);
+				"lumi-sync-cli", client_worker, ctx, NULL);
 
 			if (ct) {
 				g_thread_unref(ct);
 			} else {
+				g_free(ctx);
+				g_mutex_lock(&sync_lock);
+				{
+					struct ip_state *st =
+						find_or_alloc_ip_locked(
+							peer.sin_addr.s_addr,
+							g_get_monotonic_time());
+
+					if (st && st->active > 0)
+						--st->active;
+				}
+				g_mutex_unlock(&sync_lock);
 				g_atomic_int_add(&active_clients, -1);
 				close(cli);
 			}
@@ -644,6 +796,11 @@ bool sync_server_start(struct sync_server_info *out_info)
 			sync_server_status(out_info);
 		return true;
 	}
+	detect_lan_ip(srv_ip, sizeof(srv_ip));
+	if (!generate_secure_pin6(srv_pin)) {
+		g_mutex_unlock(&sync_lock);
+		return false;
+	}
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		g_mutex_unlock(&sync_lock);
@@ -657,7 +814,8 @@ bool sync_server_start(struct sync_server_info *out_info)
 
 		memset(&addr, 0, sizeof(addr));
 		addr.sin_family = AF_INET;
-		addr.sin_addr.s_addr = htonl(INADDR_ANY);
+		if (inet_pton(AF_INET, srv_ip, &addr.sin_addr) != 1)
+			addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		addr.sin_port = htons(cand);
 		if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
 			port = cand;
@@ -669,10 +827,7 @@ bool sync_server_start(struct sync_server_info *out_info)
 		g_mutex_unlock(&sync_lock);
 		return false;
 	}
-	detect_lan_ip(srv_ip, sizeof(srv_ip));
-	generate_secure_pin6(srv_pin);
-	pin_fail_streak = 0;
-	pin_lock_until_us = 0;
+	memset(ip_states, 0, sizeof(ip_states));
 	srv_port = port;
 	srv_fd = fd;
 	g_atomic_int_set(&srv_run, 1);

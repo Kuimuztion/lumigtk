@@ -55,18 +55,35 @@ class LanSyncManager(
         private val metaStore: TrackMetaStore,
         private val playlistStore: PlaylistStore? = null,
 ) {
+        private data class IpState(
+                var active: Int = 0,
+                var fails: Int = 0,
+                var lockUntilMs: Long = 0L,
+                var lastSeenMs: Long = 0L,
+        )
+
         private val lock = Any()
         @Volatile
         private var running = false
         private val activeClients = AtomicInteger(0)
+        private val ipStates = HashMap<String, IpState>()
         private var serverSocket: ServerSocket? = null
         private var discSocket: DatagramSocket? = null
         private var curEndpoint = ""
         private var curPin = ""
         private var curPort = 0
         private var curIp = ""
-        private var pinFailStreak = 0
-        private var pinLockUntilMs = 0L
+
+        private fun getIpStateLocked(ip: String, now: Long): IpState {
+                ipStates[ip]?.let { return it }
+                if (ipStates.size >= 32) {
+                        val evict = ipStates.entries
+                                .filter { it.value.active == 0 }
+                                .minByOrNull { it.value.lastSeenMs }?.key
+                        if (evict != null) ipStates.remove(evict)
+                }
+                return IpState(lastSeenMs = now).also { ipStates[ip] = it }
+        }
 
         fun status(): LanSyncServerState = synchronized(lock) {
                 LanSyncServerState(running, curEndpoint, curPin)
@@ -75,16 +92,15 @@ class LanSyncManager(
         fun startServer(): LanSyncServerState {
                 synchronized(lock) {
                         if (running) return LanSyncServerState(true, curEndpoint, curPin)
-                        val ss = bindRandomPort() ?: return LanSyncServerState(false, "", "")
                         val ip = detectLanIpv4()
+                        val ss = bindRandomPort(ip) ?: return LanSyncServerState(false, "", "")
                         val pin = String.format("%06d", SecureRandom().nextInt(1_000_000))
+                        ipStates.clear()
                         serverSocket = ss
                         curIp = ip
                         curPort = ss.localPort
                         curEndpoint = "$ip:${ss.localPort}"
                         curPin = pin
-                        pinFailStreak = 0
-                        pinLockUntilMs = 0L
                         running = true
                         thread(name = "lumi-lan-sync", isDaemon = true) {
                                 acceptLoop(ss, pin)
@@ -123,6 +139,8 @@ class LanSyncManager(
                                 val pkt = DatagramPacket(buf, buf.size)
                                 val ok = runCatching { ds.receive(pkt); true }.getOrDefault(false)
                                 if (!ok) break
+                                val peerIp = pkt.address?.hostAddress.orEmpty()
+                                if (!isPrivateLanIpv4(peerIp)) continue
                                 val msg = String(pkt.data, 0, pkt.length, Charsets.US_ASCII)
                                 if (msg.startsWith(SYNC_DISC_REQ)) {
                                         val rep = "LUMISYNC_HERE_V1 $port $devName"
@@ -175,14 +193,16 @@ class LanSyncManager(
                 return out
         }
 
-        private fun bindRandomPort(): ServerSocket? {
+        private fun bindRandomPort(bindIp: String): ServerSocket? {
                 val rnd = SecureRandom()
+                val bindAddr = runCatching { InetAddress.getByName(bindIp) }
+                        .getOrElse { InetAddress.getLoopbackAddress() }
                 repeat(20) {
                         val port = 38500 + rnd.nextInt(500)
                         val ss = runCatching {
                                 ServerSocket().apply {
                                         reuseAddress = true
-                                        bind(InetSocketAddress(port))
+                                        bind(InetSocketAddress(bindAddr, port))
                                 }
                         }.getOrNull()
                         if (ss != null) return ss
@@ -193,6 +213,11 @@ class LanSyncManager(
         private fun acceptLoop(ss: ServerSocket, pin: String) {
                 while (running) {
                         val cli = runCatching { ss.accept() }.getOrNull() ?: break
+                        val peerIp = cli.inetAddress?.hostAddress.orEmpty()
+                        if (!isPrivateLanIpv4(peerIp)) {
+                                runCatching { cli.close() }
+                                continue
+                        }
                         if (activeClients.incrementAndGet() > MAX_CONCURRENT_CLIENTS) {
                                 activeClients.decrementAndGet()
                                 runCatching {
@@ -208,22 +233,52 @@ class LanSyncManager(
                                 }
                                 continue
                         }
+                        val allowed = synchronized(lock) {
+                                val st = getIpStateLocked(peerIp, System.currentTimeMillis())
+                                if (st.active >= MAX_PER_IP_CLIENTS) {
+                                        false
+                                } else {
+                                        st.active++
+                                        st.lastSeenMs = System.currentTimeMillis()
+                                        true
+                                }
+                        }
+                        if (!allowed) {
+                                activeClients.decrementAndGet()
+                                runCatching {
+                                        cli.use {
+                                                sendText(
+                                                        it.getOutputStream(),
+                                                        429,
+                                                        "Too Many Requests",
+                                                        "text/plain",
+                                                        "too many connections",
+                                                )
+                                        }
+                                }
+                                continue
+                        }
                         thread(name = "lumi-lan-cli", isDaemon = true) {
                                 try {
-                                        cli.soTimeout = 10_000
-                                        cli.use { handleClient(it, pin) }
+                                        cli.soTimeout = 2_000
+                                        cli.use { handleClient(it, peerIp, pin) }
                                 } catch (_: Throwable) {
                                 } finally {
+                                        synchronized(lock) {
+                                                ipStates[peerIp]?.let { st ->
+                                                        if (st.active > 0) st.active--
+                                                }
+                                        }
                                         activeClients.decrementAndGet()
                                 }
                         }
                 }
         }
 
-        private fun handleClient(cli: Socket, expectedPin: String) {
+        private fun handleClient(cli: Socket, peerIp: String, expectedPin: String) {
                 val ins = BufferedInputStream(cli.getInputStream())
                 val out = cli.getOutputStream()
-                val reqLines = readHttpHeaders(ins)
+                val reqLines = readHttpHeaders(ins, cli)
                 if (reqLines.isEmpty()) return
                 val parts = reqLines[0].split(' ')
                 if (parts.size < 2 || parts[0] != "GET") {
@@ -231,7 +286,10 @@ class LanSyncManager(
                         return
                 }
                 val now = System.currentTimeMillis()
-                val isLocked = synchronized(lock) { pinLockUntilMs > now }
+                val isLocked = synchronized(lock) {
+                        val st = getIpStateLocked(peerIp, now)
+                        st.lockUntilMs > now
+                }
                 if (isLocked) {
                         sendText(out, 429, "Too Many Requests", "text/plain", "pin locked")
                         return
@@ -240,30 +298,33 @@ class LanSyncManager(
                         it.startsWith("X-Lumi-Pin:", ignoreCase = true)
                 }?.substringAfter(':')?.trim().orEmpty()
                 if (!constantTimeEq(gotPin, expectedPin)) {
-                        var stopped = false
+                        var nowLocked = false
                         synchronized(lock) {
-                                pinFailStreak++
-                                if (pinFailStreak >= 10) {
-                                        running = false
-                                        curPin = ""
-                                        runCatching { serverSocket?.close() }
-                                        serverSocket = null
-                                        runCatching { discSocket?.close() }
-                                        discSocket = null
-                                        stopped = true
-                                } else if (pinFailStreak >= 5) {
-                                        pinLockUntilMs = System.currentTimeMillis() + 30_000L
+                                val ts = System.currentTimeMillis()
+                                val st = getIpStateLocked(peerIp, ts)
+                                st.fails++
+                                st.lastSeenMs = ts
+                                if (st.fails >= 5) {
+                                        val shift = (st.fails - 5).coerceIn(0, 4)
+                                        val dur = (30_000L shl shift).coerceAtMost(300_000L)
+                                        st.lockUntilMs = ts + dur
+                                        nowLocked = true
                                 }
                         }
                         sendText(
-                                out, 403, "Forbidden", "text/plain",
-                                if (stopped) "service stopped" else "invalid pin",
+                                out,
+                                if (nowLocked) 429 else 403,
+                                if (nowLocked) "Too Many Requests" else "Forbidden",
+                                "text/plain",
+                                if (nowLocked) "pin locked" else "invalid pin",
                         )
                         return
                 }
                 synchronized(lock) {
-                        pinFailStreak = 0
-                        pinLockUntilMs = 0L
+                        ipStates[peerIp]?.let { st ->
+                                st.fails = 0
+                                st.lockUntilMs = 0L
+                        }
                 }
                 val uri = parts[1]
                 when {
@@ -409,6 +470,7 @@ class LanSyncManager(
         private fun listDirArray(dir: File, audioOnly: Boolean): JSONArray {
                 val arr = JSONArray()
                 dir.listFiles()?.forEach { f ->
+                        if (arr.length() >= MAX_MANIFEST_ITEMS) return@forEach
                         if (!f.isFile || !SafeFileOps.isSafeBaseName(f.name)) return@forEach
                         if (f.name.contains(".tmp")) return@forEach
                         if (audioOnly && !TrackLibrary.isSupportedAudio(f.name)) return@forEach
@@ -526,7 +588,7 @@ class LanSyncManager(
                                         "X-Lumi-Pin: $pin\r\nConnection: close\r\n\r\n"
                                 s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                                 val ins = BufferedInputStream(s.getInputStream())
-                                val hdrs = readHttpHeaders(ins)
+                                val hdrs = readHttpHeaders(ins, s)
                                 if (hdrs.isEmpty() || !hdrs[0].contains(" 200 ")) return null
                                 SafeFileOps.readTextBounded(ins, 4L * 1024L * 1024L)
                         }
@@ -557,7 +619,7 @@ class LanSyncManager(
                                         "X-Lumi-Pin: $pin\r\nConnection: close\r\n\r\n"
                                 s.getOutputStream().write(req.toByteArray(Charsets.US_ASCII))
                                 val ins = BufferedInputStream(s.getInputStream())
-                                val hdrs = readHttpHeaders(ins)
+                                val hdrs = readHttpHeaders(ins, s)
                                 if (hdrs.isEmpty() || !hdrs[0].contains(" 200 ")) return false
                                 val expectLen = parseContentLength(hdrs) ?: return false
                                 if (expectLen < 0L || expectLen > MAX_SYNC_FILE_BYTES) return false
@@ -582,20 +644,23 @@ class LanSyncManager(
                 }.onFailure { tmp.delete() }.getOrDefault(false)
         }
 
-        private fun readHttpHeaders(ins: InputStream): List<String> {
+        private fun readHttpHeaders(ins: InputStream, sock: Socket): List<String> {
                 val sb = StringBuilder()
-                var prev = 0
+                val deadline = System.currentTimeMillis() + HDR_DEADLINE_MS
                 var count = 0
                 while (count < 4096) {
+                        val rem = deadline - System.currentTimeMillis()
+                        if (rem <= 0L) return emptyList()
+                        runCatching { sock.soTimeout = rem.coerceIn(200L, 2_000L).toInt() }
                         val b = ins.read()
                         if (b < 0) break
                         sb.append(b.toChar())
                         count++
-                        if (sb.length >= 4 && sb.endsWith("\r\n\r\n")) break
-                        prev = b
+                        if (sb.length >= 4 && sb.endsWith("\r\n\r\n")) {
+                                return sb.toString().split("\r\n").filter { it.isNotEmpty() }
+                        }
                 }
-                val _unused = prev
-                return sb.toString().split("\r\n").filter { it.isNotEmpty() }
+                return emptyList()
         }
 
         private fun parseQuery(q: String): Map<String, String> {
@@ -659,6 +724,9 @@ class LanSyncManager(
                 private const val SYNC_DISC_PORT = 38499
                 private const val SYNC_DISC_REQ = "LUMISYNC_DISC_V1"
                 private const val MAX_CONCURRENT_CLIENTS = 8
+                private const val MAX_PER_IP_CLIENTS = 4
+                private const val HDR_DEADLINE_MS = 5_000L
+                private const val MAX_MANIFEST_ITEMS = 10_000
 
                 fun isPrivateLanIpv4(ip: String): Boolean {
                         val p = ip.split('.')

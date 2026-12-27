@@ -838,14 +838,20 @@ class BackupAndUpdateManager(
 
         private fun verifyApkPackageIdentity(apkFile: File) {
                 val pm = context.packageManager
+                val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                } else {
+                        @Suppress("DEPRECATION")
+                        android.content.pm.PackageManager.GET_SIGNATURES
+                }
                 @Suppress("DEPRECATION")
-                val arch = pm.getPackageArchiveInfo(apkFile.absolutePath, 0)
+                val arch = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
                         ?: throw IllegalStateException("无法解析 APK 安装包信息")
                 if (arch.packageName != context.packageName) {
                         throw SecurityException("APK 包名不匹配，已拒绝安装")
                 }
                 @Suppress("DEPRECATION")
-                val curInfo = pm.getPackageInfo(context.packageName, 0)
+                val curInfo = pm.getPackageInfo(context.packageName, sigFlag)
                 val curCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         curInfo.longVersionCode
                 } else {
@@ -860,6 +866,30 @@ class BackupAndUpdateManager(
                 }
                 if (newCode < curCode) {
                         throw SecurityException("检测到降级 APK（versionCode=$newCode < $curCode），已拒绝安装")
+                }
+                if (!verifySigningCertMatch(curInfo, arch)) {
+                        throw SecurityException("APK 签名证书与当前应用不匹配，已拒绝安装")
+                }
+        }
+
+        private fun verifySigningCertMatch(
+                curInfo: android.content.pm.PackageInfo,
+                archInfo: android.content.pm.PackageInfo,
+        ): Boolean {
+                return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val curSigs = curInfo.signingInfo?.apkContentsSigners
+                                ?.map { it.toCharsString() }?.toSet().orEmpty()
+                        val newSigs = archInfo.signingInfo?.apkContentsSigners
+                                ?.map { it.toCharsString() }?.toSet().orEmpty()
+                        curSigs.isNotEmpty() && curSigs == newSigs
+                } else {
+                        @Suppress("DEPRECATION")
+                        val curSigs = curInfo.signatures
+                                ?.map { it.toCharsString() }?.toSet().orEmpty()
+                        @Suppress("DEPRECATION")
+                        val newSigs = archInfo.signatures
+                                ?.map { it.toCharsString() }?.toSet().orEmpty()
+                        curSigs.isNotEmpty() && curSigs == newSigs
                 }
         }
 

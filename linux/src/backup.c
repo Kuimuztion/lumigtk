@@ -650,7 +650,9 @@ static bool fetch_https_json(const char *url, char **out)
 {
 	const char *argv[] = {
 		"curl", "-fsSL", "--proto", "=https", "--max-redirs", "0",
-		"--connect-timeout", "8", "--max-time", "12", url, NULL,
+		"--max-filesize", "4194304",
+		"--connect-timeout", "8", "--max-time", "12",
+		"--", url, NULL,
 	};
 	char *err = NULL;
 	bool ok = run_command(argv, out, &err) && out && *out && **out;

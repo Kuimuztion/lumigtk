@@ -5480,8 +5480,15 @@ static void mpris_cb_seek(int64_t off_us, void *u)
 
 	(void)u;
 	if (pos >= 0 && app.playing) {
-		int64_t target = pos + off_us * 1000LL;
+		int64_t max_off = (INT64_MAX - pos) / 1000LL;
+		int64_t min_off = -(pos / 1000LL);
+		int64_t target;
 
+		if (off_us > max_off)
+			off_us = max_off;
+		else if (off_us < min_off)
+			off_us = min_off;
+		target = pos + off_us * 1000LL;
 		if (target < 0)
 			target = 0;
 		player_seek(target);

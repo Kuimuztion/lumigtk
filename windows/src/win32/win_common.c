@@ -1439,7 +1439,29 @@ static bool is_public_hostname_w(const wchar_t *host, size_t len)
 		else if (!((c >= L'0' && c <= L'9') || c == L'-'))
 			return false;
 	}
-	return has_alpha && has_dot;
+	if (!has_alpha || !has_dot)
+		return false;
+	/* 拒绝十六进制 IPv4 绕过（如 0x7f.0.0.1），要求 TLD 至少含 2 个字母 */
+	{
+		size_t dot = len;
+		size_t tlen = 0;
+
+		while (dot > 0 && host[dot - 1] != L'.')
+			--dot;
+		if (dot == 0 || dot >= len)
+			return false;
+		while (dot + tlen < len) {
+			wchar_t c = host[dot + tlen];
+
+			if (!((c >= L'a' && c <= L'z') ||
+			      (c >= L'A' && c <= L'Z')))
+				return false;
+			++tlen;
+		}
+		if (tlen < 2)
+			return false;
+	}
+	return true;
 }
 
 bool win_extract_public_url_host(const wchar_t *url, bool require_https,

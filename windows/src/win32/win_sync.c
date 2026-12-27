@@ -10,6 +10,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +30,25 @@
 #define SYNC_DISC_REQ		"LUMISYNC_DISC_V1"
 #define SYNC_MAX_FILE_BYTES	(256ULL * 1024ULL * 1024ULL)
 #define SYNC_PIN_LOCK_FAILS	5
-#define SYNC_PIN_STOP_FAILS	10
 #define SYNC_PIN_LOCK_MS	30000ULL
+#define SYNC_PIN_LOCK_MAX_MS	300000ULL
 #define SYNC_MAX_CLIENTS	8
+#define SYNC_MAX_PER_IP		4
+#define SYNC_IP_TRACK_MAX	16
+#define SYNC_HDR_DEADLINE_MS	5000ULL
+
+struct ip_state {
+	uint32_t	ip_nbo;
+	int		active;
+	int		fails;
+	ULONGLONG	lock_until;
+	ULONGLONG	last_seen;
+};
+
+struct client_ctx {
+	SOCKET		sock;
+	uint32_t	peer_ip;
+};
 
 struct pull_job {
 	HWND	hwnd;
@@ -52,8 +69,39 @@ static HANDLE g_disc_thread;
 static uint16_t g_srv_port;
 static char g_srv_ip[64];
 static char g_srv_pin[16];
-static int g_pin_fail_streak;
-static ULONGLONG g_pin_lock_until;
+static struct ip_state g_ip_states[SYNC_IP_TRACK_MAX];
+
+static struct ip_state *find_or_alloc_ip_locked(uint32_t ip_nbo,
+						ULONGLONG now)
+{
+	int i;
+	int oldest = 0;
+
+	for (i = 0; i < SYNC_IP_TRACK_MAX; ++i) {
+		if (g_ip_states[i].ip_nbo == ip_nbo &&
+		    (g_ip_states[i].active > 0 || g_ip_states[i].last_seen > 0))
+			return &g_ip_states[i];
+	}
+	for (i = 0; i < SYNC_IP_TRACK_MAX; ++i) {
+		if (g_ip_states[i].active == 0 &&
+		    g_ip_states[i].last_seen == 0) {
+			memset(&g_ip_states[i], 0, sizeof(g_ip_states[i]));
+			g_ip_states[i].ip_nbo = ip_nbo;
+			g_ip_states[i].last_seen = now;
+			return &g_ip_states[i];
+		}
+		if (g_ip_states[i].active == 0 &&
+		    (g_ip_states[oldest].active > 0 ||
+		     g_ip_states[i].last_seen < g_ip_states[oldest].last_seen))
+			oldest = i;
+	}
+	if (g_ip_states[oldest].active > 0)
+		return NULL;
+	memset(&g_ip_states[oldest], 0, sizeof(g_ip_states[oldest]));
+	g_ip_states[oldest].ip_nbo = ip_nbo;
+	g_ip_states[oldest].last_seen = now;
+	return &g_ip_states[oldest];
+}
 
 static BOOL CALLBACK init_sync_cs(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -125,6 +173,17 @@ static bool is_private_lan_ipv4(const char *ip)
 	return false;
 }
 
+static bool is_private_lan_addr(uint32_t ip_nbo)
+{
+	char buf[64];
+	struct in_addr ia;
+
+	ia.s_addr = ip_nbo;
+	if (!inet_ntop(AF_INET, &ia, buf, sizeof(buf)))
+		return false;
+	return is_private_lan_ipv4(buf);
+}
+
 /* 通过无连接 UDP 路由表探测本机局域网出口 IPv4（不发任何数据包） */
 static void detect_local_lan_ip(char *out, size_t cap)
 {
@@ -152,36 +211,20 @@ static void detect_local_lan_ip(char *out, size_t cap)
 	closesocket(s);
 }
 
-/* 使用 Windows CNG BCryptGenRandom 生成密码学安全 6 位 PIN，杜绝可预测 LCG */
-static void generate_pin6(char out[16])
+/* 使用 Windows CNG BCryptGenRandom 生成密码学安全 6 位 PIN，失败时拒绝启动 */
+static bool generate_pin6(char out[16])
 {
-	typedef LONG (WINAPI *bcrypt_gen_fn)(PVOID, PUCHAR, ULONG, ULONG);
-	HMODULE hmod = LoadLibraryW(L"bcrypt.dll");
 	uint32_t rnd = 0;
-	bool got = false;
+	NTSTATUS st;
 
-	if (hmod) {
-		FARPROC fp = GetProcAddress(hmod, "BCryptGenRandom");
-		bcrypt_gen_fn fn = NULL;
-
-		if (fp) {
-			memcpy(&fn, &fp, sizeof(fn));
-			if (fn(NULL, (PUCHAR)&rnd, sizeof(rnd),
-			       0x00000002U) == 0)
-				got = true;
-		}
-		FreeLibrary(hmod);
-	}
-	if (!got) {
-		LARGE_INTEGER pc = { { 0 } };
-
-		QueryPerformanceCounter(&pc);
-		rnd = (uint32_t)pc.LowPart ^ (uint32_t)GetTickCount64() ^
-		      (uint32_t)GetCurrentProcessId() ^
-		      (uint32_t)(uintptr_t)out;
-		rnd = rnd * 1664525U + 1013904223U;
+	st = BCryptGenRandom(NULL, (PUCHAR)&rnd, sizeof(rnd),
+			     BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+	if (st != 0) {
+		out[0] = '\0';
+		return false;
 	}
 	snprintf(out, 16, "%06u", (unsigned int)(rnd % 1000000U));
+	return true;
 }
 
 static void send_all(SOCKET s, const void *buf, size_t len)
@@ -221,7 +264,13 @@ static bool url_decode(const char *src, char *dst, size_t cap)
 {
 	size_t o = 0;
 
-	while (*src && o + 1 < cap) {
+	if (!src || !dst || cap == 0)
+		return false;
+	while (*src) {
+		if (o + 1 >= cap) {
+			dst[0] = '\0';
+			return false;
+		}
 		if (*src == '%' && isxdigit((unsigned char)src[1]) &&
 		    isxdigit((unsigned char)src[2])) {
 			char hx[3] = { src[1], src[2], '\0' };
@@ -541,7 +590,7 @@ static void extract_pin_header(const char *req, char out[32])
 	}
 }
 
-static void handle_client(SOCKET cli)
+static void handle_client(SOCKET cli, uint32_t peer_ip)
 {
 	char req[4096];
 	int total = 0;
@@ -550,17 +599,30 @@ static void handle_client(SOCKET cli)
 	char got_pin[32] = { 0 };
 	char pin_copy[16] = { 0 };
 	ULONGLONG now;
+	ULONGLONG deadline;
 	bool locked = false;
-	bool auto_stop = false;
-	DWORD tv = 5000;
+	DWORD tv = 2000;
 
+	deadline = GetTickCount64() + SYNC_HDR_DEADLINE_MS;
 	setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
 	setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
 
 	while (total < (int)sizeof(req) - 1) {
-		int nr = recv(cli, req + total,
-			      (int)sizeof(req) - 1 - total, 0);
+		ULONGLONG cur = GetTickCount64();
+		DWORD rem;
+		int nr;
 
+		if (cur >= deadline)
+			return;
+		rem = (DWORD)(deadline - cur);
+		if (rem < 200)
+			rem = 200;
+		if (rem > 2000)
+			rem = 2000;
+		setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO,
+			   (const char *)&rem, sizeof(rem));
+		nr = recv(cli, req + total,
+			  (int)sizeof(req) - 1 - total, 0);
 		if (nr <= 0)
 			break;
 		total += nr;
@@ -568,7 +630,7 @@ static void handle_client(SOCKET cli)
 		if (strstr(req, "\r\n\r\n") != NULL)
 			break;
 	}
-	if (total <= 0)
+	if (total <= 0 || strstr(req, "\r\n\r\n") == NULL)
 		return;
 	if (sscanf(req, "%15s %1023s", method, uri) != 2 ||
 	    strcmp(method, "GET") != 0) {
@@ -579,9 +641,13 @@ static void handle_client(SOCKET cli)
 
 	now = GetTickCount64();
 	lock_sync();
-	if (g_pin_lock_until > now)
-		locked = true;
-	snprintf(pin_copy, sizeof(pin_copy), "%s", g_srv_pin);
+	{
+		struct ip_state *st = find_or_alloc_ip_locked(peer_ip, now);
+
+		if (st && st->lock_until > now)
+			locked = true;
+		snprintf(pin_copy, sizeof(pin_copy), "%s", g_srv_pin);
+	}
 	unlock_sync();
 
 	if (locked) {
@@ -592,36 +658,49 @@ static void handle_client(SOCKET cli)
 
 	extract_pin_header(req, got_pin);
 	if (!ct_eq_pin(got_pin, pin_copy)) {
-		SOCKET stop_sock = INVALID_SOCKET;
+		bool now_locked = false;
 
 		lock_sync();
-		++g_pin_fail_streak;
-		if (g_pin_fail_streak >= SYNC_PIN_STOP_FAILS) {
-			/* 连续爆破达上限：在锁内失效 PIN 并关闭监听套接字 */
-			InterlockedExchange(&g_srv_run, 0);
-			g_srv_pin[0] = '\0';
-			stop_sock = g_srv_sock;
-			g_srv_sock = INVALID_SOCKET;
-			if (g_disc_sock != INVALID_SOCKET) {
-				closesocket(g_disc_sock);
-				g_disc_sock = INVALID_SOCKET;
+		{
+			struct ip_state *st =
+				find_or_alloc_ip_locked(peer_ip,
+							GetTickCount64());
+
+			if (st) {
+				++st->fails;
+				st->last_seen = GetTickCount64();
+				if (st->fails >= SYNC_PIN_LOCK_FAILS) {
+					int shift = st->fails -
+						    SYNC_PIN_LOCK_FAILS;
+					ULONGLONG dur;
+
+					if (shift > 4)
+						shift = 4;
+					dur = SYNC_PIN_LOCK_MS << shift;
+					if (dur > SYNC_PIN_LOCK_MAX_MS)
+						dur = SYNC_PIN_LOCK_MAX_MS;
+					st->lock_until = st->last_seen + dur;
+					now_locked = true;
+				}
 			}
-			auto_stop = true;
-		} else if (g_pin_fail_streak >= SYNC_PIN_LOCK_FAILS) {
-			g_pin_lock_until = GetTickCount64() + SYNC_PIN_LOCK_MS;
 		}
 		unlock_sync();
-		send_http_text(cli, 403, "Forbidden", "text/plain",
-			       auto_stop ? "service stopped" : "invalid pin");
-		if (stop_sock != INVALID_SOCKET) {
-			shutdown(stop_sock, SD_BOTH);
-			closesocket(stop_sock);
-		}
+		send_http_text(cli, now_locked ? 429 : 403,
+			       now_locked ? "Too Many Requests" : "Forbidden",
+			       "text/plain",
+			       now_locked ? "pin locked" : "invalid pin");
 		return;
 	}
 	lock_sync();
-	g_pin_fail_streak = 0;
-	g_pin_lock_until = 0;
+	{
+		struct ip_state *st =
+			find_or_alloc_ip_locked(peer_ip, GetTickCount64());
+
+		if (st) {
+			st->fails = 0;
+			st->lock_until = 0;
+		}
+	}
 	unlock_sync();
 
 	if (strcmp(uri, "/api/ping") == 0) {
@@ -670,10 +749,22 @@ static void handle_client(SOCKET cli)
 
 static DWORD WINAPI client_worker(LPVOID arg)
 {
-	SOCKET cli = (SOCKET)(uintptr_t)arg;
+	struct client_ctx *ctx = arg;
+	SOCKET cli = ctx->sock;
+	uint32_t peer_ip = ctx->peer_ip;
 
-	handle_client(cli);
+	free(ctx);
+	handle_client(cli, peer_ip);
 	closesocket(cli);
+	lock_sync();
+	{
+		struct ip_state *st =
+			find_or_alloc_ip_locked(peer_ip, GetTickCount64());
+
+		if (st && st->active > 0)
+			--st->active;
+	}
+	unlock_sync();
 	InterlockedDecrement(&g_active_clients);
 	return 0;
 }
@@ -694,6 +785,9 @@ static DWORD WINAPI disc_responder_worker(LPVOID arg)
 
 		if (nr <= 0)
 			break;
+		if (from.sin_family != AF_INET ||
+		    !is_private_lan_addr(from.sin_addr.s_addr))
+			continue;
 		buf[nr] = '\0';
 		if (strncmp(buf, SYNC_DISC_REQ, strlen(SYNC_DISC_REQ)) == 0) {
 			char reply[256];
@@ -719,10 +813,22 @@ static DWORD WINAPI server_accept_worker(LPVOID arg)
 	SOCKET listen_sock = (SOCKET)(uintptr_t)arg;
 
 	while (InterlockedCompareExchange(&g_srv_run, 1, 1) == 1) {
-		SOCKET cli = accept(listen_sock, NULL, NULL);
+		struct sockaddr_in peer;
+		int plen = sizeof(peer);
+		SOCKET cli = accept(listen_sock, (struct sockaddr *)&peer,
+				    &plen);
+		struct client_ctx *ctx;
+		bool ip_ok;
+		bool quota_ok = false;
 
 		if (cli == INVALID_SOCKET)
 			break;
+		ip_ok = peer.sin_family == AF_INET &&
+			is_private_lan_addr(peer.sin_addr.s_addr);
+		if (!ip_ok) {
+			closesocket(cli);
+			continue;
+		}
 		if (InterlockedIncrement(&g_active_clients) >
 		    SYNC_MAX_CLIENTS) {
 			InterlockedDecrement(&g_active_clients);
@@ -730,14 +836,62 @@ static DWORD WINAPI server_accept_worker(LPVOID arg)
 			closesocket(cli);
 			continue;
 		}
+		lock_sync();
+		{
+			struct ip_state *st = find_or_alloc_ip_locked(
+				peer.sin_addr.s_addr, GetTickCount64());
+
+			if (st && st->active < SYNC_MAX_PER_IP) {
+				++st->active;
+				st->last_seen = GetTickCount64();
+				quota_ok = true;
+			}
+		}
+		unlock_sync();
+		if (!quota_ok) {
+			InterlockedDecrement(&g_active_clients);
+			send_http_text(cli, 429, "Too Many Requests",
+				       "text/plain", "too many connections");
+			closesocket(cli);
+			continue;
+		}
+		ctx = malloc(sizeof(*ctx));
+		if (!ctx) {
+			lock_sync();
+			{
+				struct ip_state *st = find_or_alloc_ip_locked(
+					peer.sin_addr.s_addr,
+					GetTickCount64());
+
+				if (st && st->active > 0)
+					--st->active;
+			}
+			unlock_sync();
+			InterlockedDecrement(&g_active_clients);
+			closesocket(cli);
+			continue;
+		}
+		ctx->sock = cli;
+		ctx->peer_ip = peer.sin_addr.s_addr;
 		{
 			HANDLE ct = CreateThread(NULL, 0, client_worker,
-						 (LPVOID)(uintptr_t)cli, 0,
-						 NULL);
+						 ctx, 0, NULL);
 
 			if (ct) {
 				CloseHandle(ct);
 			} else {
+				free(ctx);
+				lock_sync();
+				{
+					struct ip_state *st =
+						find_or_alloc_ip_locked(
+							peer.sin_addr.s_addr,
+							GetTickCount64());
+
+					if (st && st->active > 0)
+						--st->active;
+				}
+				unlock_sync();
 				InterlockedDecrement(&g_active_clients);
 				closesocket(cli);
 			}
@@ -797,6 +951,11 @@ bool win_sync_server_start(struct win_sync_server_info *out_info)
 		unlock_sync();
 		return false;
 	}
+	detect_local_lan_ip(g_srv_ip, sizeof(g_srv_ip));
+	if (!generate_pin6(g_srv_pin)) {
+		unlock_sync();
+		return false;
+	}
 	s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (s == INVALID_SOCKET) {
 		unlock_sync();
@@ -809,7 +968,8 @@ bool win_sync_server_start(struct win_sync_server_info *out_info)
 
 		memset(&addr, 0, sizeof(addr));
 		addr.sin_family = AF_INET;
-		addr.sin_addr.s_addr = htonl(INADDR_ANY);
+		if (inet_pton(AF_INET, g_srv_ip, &addr.sin_addr) != 1)
+			addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 		addr.sin_port = htons(cand);
 		if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
 			port = cand;
@@ -821,10 +981,7 @@ bool win_sync_server_start(struct win_sync_server_info *out_info)
 		unlock_sync();
 		return false;
 	}
-	detect_local_lan_ip(g_srv_ip, sizeof(g_srv_ip));
-	generate_pin6(g_srv_pin);
-	g_pin_fail_streak = 0;
-	g_pin_lock_until = 0;
+	memset(g_ip_states, 0, sizeof(g_ip_states));
 	g_srv_port = port;
 	g_srv_sock = s;
 	InterlockedExchange(&g_srv_run, 1);

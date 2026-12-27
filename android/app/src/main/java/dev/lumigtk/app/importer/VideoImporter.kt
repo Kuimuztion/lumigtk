@@ -1031,33 +1031,7 @@ class VideoImporter(
                 }.getOrNull()
         }
 
-        private fun isPublicHost(host: String): Boolean {
-                if (host.isBlank()) {
-                        return false
-                }
-                val addrs = runCatching { InetAddress.getAllByName(host) }
-                        .getOrNull() ?: return false
-                if (addrs.isEmpty()) {
-                        return false
-                }
-                return addrs.none { addr ->
-                        val b = addr.address
-                        val isIpv4Special = b.size == 4 && (
-                                (b[0].toInt() and 0xFF) == 0 ||
-                                        ((b[0].toInt() and 0xFF) == 100 &&
-                                                (b[1].toInt() and 0xC0) == 64)
-                                )
-                        val isIpv6Ula = b.size == 16 &&
-                                (b[0].toInt() and 0xFE) == 0xFC
-                        addr.isAnyLocalAddress ||
-                                addr.isLoopbackAddress ||
-                                addr.isLinkLocalAddress ||
-                                addr.isSiteLocalAddress ||
-                                addr.isMulticastAddress ||
-                                isIpv4Special ||
-                                isIpv6Ula
-                }
-        }
+        private fun isPublicHost(host: String): Boolean = SafeFileOps.isPublicHost(host)
 
         companion object {
                 private const val MAX_JSON_BYTES = 2 * 1024 * 1024

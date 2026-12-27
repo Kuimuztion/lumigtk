@@ -43,6 +43,59 @@ struct bak_list {
 	int			cap;
 };
 
+static wchar_t g_upd_verified_path[WIN_PATH_CAP];
+static wchar_t g_upd_verified_sha256[65];
+static volatile LONG g_upd_verified_lock;
+
+static void record_verified_installer(const wchar_t *path,
+				      const wchar_t *sha256)
+{
+	while (InterlockedCompareExchange(&g_upd_verified_lock, 1, 0) != 0)
+		Sleep(0);
+	win_swprintf(g_upd_verified_path, WIN_PATH_CAP, L"%ls",
+		     path ? path : L"");
+	win_swprintf(g_upd_verified_sha256, 65, L"%ls", sha256 ? sha256 : L"");
+	InterlockedExchange(&g_upd_verified_lock, 0);
+}
+
+static bool get_verified_installer_sha(const wchar_t *canon_path,
+				       wchar_t out_sha[65])
+{
+	bool match = false;
+
+	out_sha[0] = L'\0';
+	while (InterlockedCompareExchange(&g_upd_verified_lock, 1, 0) != 0)
+		Sleep(0);
+	if (g_upd_verified_path[0] && g_upd_verified_sha256[0] &&
+	    _wcsicmp(g_upd_verified_path, canon_path) == 0) {
+		win_swprintf(out_sha, 65, L"%ls", g_upd_verified_sha256);
+		match = true;
+	}
+	InterlockedExchange(&g_upd_verified_lock, 0);
+	return match;
+}
+
+static bool is_under_updates_dir(const wchar_t *canon_path)
+{
+	wchar_t local_app[WIN_PATH_CAP] = { 0 };
+	wchar_t upd_dir[WIN_PATH_CAP] = { 0 };
+	wchar_t upd_canon[WIN_PATH_CAP] = { 0 };
+	size_t dlen;
+
+	if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app,
+				    WIN_PATH_CAP) == 0)
+		return false;
+	if (win_swprintf(upd_dir, WIN_PATH_CAP, L"%ls\\lumigtk\\updates\\",
+			 local_app) <= 0)
+		return false;
+	if (GetFullPathNameW(upd_dir, WIN_PATH_CAP, upd_canon, NULL) == 0)
+		return false;
+	dlen = wcslen(upd_canon);
+	if (dlen == 0)
+		return false;
+	return _wcsnicmp(canon_path, upd_canon, dlen) == 0;
+}
+
 static bool write_be16(FILE *fp, uint16_t v)
 {
 	uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)(v & 0xFF) };
@@ -1511,6 +1564,16 @@ static DWORD WINAPI update_dl_worker(LPVOID arg)
 		win_swprintf(done->message, 256, L"准备安装文件失败");
 		goto finish;
 	}
+	{
+		wchar_t dst_canon[WIN_PATH_CAP] = { 0 };
+
+		if (GetFullPathNameW(dst_path, WIN_PATH_CAP, dst_canon, NULL) > 0)
+			record_verified_installer(dst_canon,
+						  job->expected_sha256);
+		else
+			record_verified_installer(dst_path,
+						  job->expected_sha256);
+	}
 
 	done->ok = true;
 	win_swprintf(done->installer_path, WIN_PATH_CAP, L"%ls", dst_path);
@@ -1584,17 +1647,37 @@ bool win_update_launch_installer(const wchar_t *installer_path)
 {
 	wchar_t *cmdline = NULL;
 	const size_t cmd_cap = WIN_PATH_CAP * 2 + 512;
+	wchar_t canon_path[WIN_PATH_CAP] = { 0 };
+	wchar_t expected_sha[65] = { 0 };
+	wchar_t actual_sha[65] = { 0 };
 	wchar_t exe_dir[WIN_PATH_CAP] = { 0 };
 	wchar_t local_app[WIN_PATH_CAP] = { 0 };
+	DWORD attrs;
 	wchar_t *slash;
 	const wchar_t *scope_flag = L"/CURRENTUSER";
 	STARTUPINFOW si;
 	PROCESS_INFORMATION pi;
 	bool ok = false;
 
-	if (!installer_path || !*installer_path ||
-	    !win_is_regular_file(installer_path) ||
-	    !is_valid_pe_exe(installer_path))
+	if (!installer_path || !*installer_path)
+		return false;
+	if (GetFullPathNameW(installer_path, WIN_PATH_CAP,
+			     canon_path, NULL) == 0)
+		return false;
+	if (!is_under_updates_dir(canon_path))
+		return false;
+	attrs = GetFileAttributesW(canon_path);
+	if (attrs == INVALID_FILE_ATTRIBUTES ||
+	    (attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+	    (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+		return false;
+	if (!win_is_regular_file(canon_path) ||
+	    !is_valid_pe_exe(canon_path))
+		return false;
+	if (!get_verified_installer_sha(canon_path, expected_sha))
+		return false;
+	if (!win_covers_sha256_file_full_hex(canon_path, actual_sha) ||
+	    !ct_eq_hex64_w(actual_sha, expected_sha))
 		return false;
 
 	if (GetModuleFileNameW(NULL, exe_dir, WIN_PATH_CAP) > 0) {
@@ -1620,7 +1703,7 @@ bool win_update_launch_installer(const wchar_t *installer_path)
 			    L"/NORESTART /SP- /CLOSEAPPLICATIONS "
 			    L"/FORCECLOSEAPPLICATIONS %ls "
 			    L"/DIR=\"%ls\" /launch=1",
-			    installer_path, scope_flag, exe_dir) <= 0) {
+			    canon_path, scope_flag, exe_dir) <= 0) {
 			free(cmdline);
 			return false;
 		}
@@ -1630,7 +1713,7 @@ bool win_update_launch_installer(const wchar_t *installer_path)
 			    L"\"%ls\" /VERYSILENT /SUPPRESSMSGBOXES "
 			    L"/NORESTART /SP- /CLOSEAPPLICATIONS "
 			    L"/FORCECLOSEAPPLICATIONS %ls /launch=1",
-			    installer_path, scope_flag) <= 0) {
+			    canon_path, scope_flag) <= 0) {
 			free(cmdline);
 			return false;
 		}
@@ -1640,12 +1723,12 @@ bool win_update_launch_installer(const wchar_t *installer_path)
 	memset(&si, 0, sizeof(si));
 	memset(&pi, 0, sizeof(pi));
 	si.cb = sizeof(si);
-	ok = CreateProcessW(installer_path, cmdline, NULL, NULL, FALSE,
+	ok = CreateProcessW(canon_path, cmdline, NULL, NULL, FALSE,
 			    CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS,
 			    NULL, NULL, &si, &pi) != 0;
 	if (!ok) {
 		memset(&pi, 0, sizeof(pi));
-		ok = CreateProcessW(installer_path, cmdline, NULL, NULL, FALSE,
+		ok = CreateProcessW(canon_path, cmdline, NULL, NULL, FALSE,
 				    DETACHED_PROCESS, NULL, NULL, &si,
 				    &pi) != 0;
 	}

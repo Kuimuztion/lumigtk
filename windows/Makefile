@@ -27,13 +27,13 @@ CFLAGS += -g -O0 -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 \
 	-Wstrict-prototypes -Wmissing-prototypes -Wmissing-declarations \
 	-Wundef -Wframe-larger-than=16384
 else
-CFLAGS += -O2 -Wall -Wextra -D_FORTIFY_SOURCE=2
+CFLAGS += -O2 -Wall -Wextra -D_FORTIFY_SOURCE=2 -fstack-protector-strong
 LDFLAGS += -s -Wl,--nxcompat -Wl,--dynamicbase -Wl,--high-entropy-va
 endif
 LDFLAGS += -municode -mwindows -static-libgcc
 LDLIBS += -ld2d1 -ldwrite -lwindowscodecs -ldwmapi \
 	-lmfplay -lmfplat -lmfuuid -lole32 -lshell32 -luuid \
-	-ladvapi32 -luser32 -lgdi32 -lws2_32 -lm
+	-ladvapi32 -luser32 -lgdi32 -lws2_32 -lbcrypt -lm
 
 all: $(TARGET)
 
